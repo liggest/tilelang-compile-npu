@@ -1,0 +1,24 @@
+# Local planning, reviews, and experiments
+/.dev/
+/tmp/
+
+# Python virtual environments
+/.venv*/
+/venv*/
+/env/
+/ENV/
+
+# Python and tool caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+.coverage.*
+/htmlcov/
+
+# Packaging and build outputs
+/build/
+/dist/
+*.egg-info/

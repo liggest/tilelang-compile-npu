@@ -1,0 +1,73 @@
+[project]
+name = "tilelang-compile-npu"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "ptoas==0.72",
+    "tilelang",
+    "torch==2.14.0+cpu",
+    "torch-npu==2.14.0",
+]
+
+[project.optional-dependencies]
+triton = [
+    "triton-ascend==3.6.0.post2",
+]
+
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+torch-npu = { index = "ascend-torch" }
+tilelang = { path = "../tilelang-pto-local", editable = true }
+triton-ascend = { index = "ascend" }
+ptoas = { url = "https://github.com/hw-native-sys/PTOAS/releases/download/v0.72/ptoas-0.72-cp312-cp312-manylinux_2_34_x86_64.whl" }
+
+[[tool.uv.index]]
+name = "ascend"
+url = "https://mirrors.huaweicloud.com/ascend/repos/pypi"
+explicit = true
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[[tool.uv.index]]
+name = "ascend-torch"
+url = "https://ascend.devcloud.huaweicloud.com/pypi/simple/"
+explicit = true
+
+[tool.uv]
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = ["npu: requires NPU and explicit TLCN_RUN_NPU=1"]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.2,<9",
+    "ruff==0.16.8",
+]
+
+[tool.uv.config-settings-package]
+tilelang = { "wheel.cmake" = "false", "wheel.platlib" = "true", "editable.rebuild" = "false" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+target-version = "py312"
+line-length = 88
+force-exclude = true
+extend-exclude = [".dev", "tmp", ".venv*", "venv*"]
+
+[tool.ruff.lint]
+select = ["E4", "E7", "E9", "F", "I", "UP", "B"]
+
+[tool.ruff.format]
+quote-style = "double"
+indent-style = "space"
