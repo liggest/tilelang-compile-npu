@@ -40,6 +40,7 @@ def test_native_loader_registers_codegen(monkeypatch):
     import torch._inductor.scheduler as scheduler
     import torch_npu._inductor as npu_inductor
     from torch._inductor.codegen import common, cpp_utils
+    from torch.utils import _triton
     from torch_npu.utils._dynamo import _InductorNpuRegistry
 
     from tilelang_compile_npu.scheduling import TileLangScheduling
@@ -52,6 +53,7 @@ def test_native_loader_registers_codegen(monkeypatch):
     )
     monkeypatch.setattr(cpp_utils, "DEVICE_TO_ATEN", cpp_utils.DEVICE_TO_ATEN.copy())
     monkeypatch.setattr(scheduler, "has_triton", lambda: False)
+    monkeypatch.setattr(_triton, "has_triton", lambda: False)
     monkeypatch.setattr(
         _InductorNpuRegistry, "_loaded_backend", _InductorNpuRegistry._loaded_backend
     )
@@ -61,6 +63,10 @@ def test_native_loader_registers_codegen(monkeypatch):
     assert common.get_scheduling_for_device("npu") is TileLangScheduling
     assert common.get_wrapper_codegen_for_device("npu", False) is TileLangWrapperCodeGen
     assert cpp_utils.DEVICE_TO_ATEN["npu"] == "at::kPrivateUse1"
+    assert scheduler.has_triton()
+    monkeypatch.setenv("TORCHINDUCTOR_NPU_BACKEND", "default")
+    assert not scheduler.has_triton()
+    monkeypatch.setattr(_triton, "has_triton", lambda: True)
     assert scheduler.has_triton()
 
 

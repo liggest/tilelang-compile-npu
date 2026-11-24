@@ -72,6 +72,9 @@ def test_compiled_add(target, numel, tmp_path):
 def test_targets_are_options_in_one_process(tmp_path):
     # One backend, one cache directory, two independent compile configurations.
     _run_subprocess(tmp_path, "ascend", "options", 1024)
+    assert json.loads((tmp_path / "lowering_restore.json").read_text()) == {
+        "mm_lowering_restored": True
+    }
 
 
 def test_graph_cache_reload_in_fresh_processes(tmp_path):
@@ -197,11 +200,30 @@ def _run_case(target, case, numel, output_dir):
             )
 
 
+def _check_native_lowering_restore(output_dir):
+    import torch
+    from torch._inductor import lowering
+    from torch_npu._inductor.lowering_patch import (
+        capture_lowering_baseline,
+        restore_lowering_baseline,
+    )
+
+    mm = torch.ops.aten.mm.default
+    original = capture_lowering_baseline().lowerings_copy[mm]
+    assert lowering.lowerings[mm] is not original
+    restore_lowering_baseline()
+    assert lowering.lowerings[mm] is original
+    (output_dir / "lowering_restore.json").write_text(
+        json.dumps({"mm_lowering_restored": True})
+    )
+
+
 if __name__ == "__main__":
     if sys.argv[2] == "options":
         for target in ("ascend", "pto"):
             folder = Path(sys.argv[4]) / target
             folder.mkdir()
             _run_case(target, "add", int(sys.argv[3]), folder)
+        _check_native_lowering_restore(Path(sys.argv[4]))
     else:
         _run_case(sys.argv[1], sys.argv[2], int(sys.argv[3]), Path(sys.argv[4]))
