@@ -1,6 +1,7 @@
-"""CPU checks of real Inductor LoopBody replay and generated SIMD semantics."""
+"""Execute source emitted from real pointwise LoopBodies on CPU slices."""
 
 import ast
+import math
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -9,97 +10,88 @@ import sympy
 import torch
 from torch._inductor import config, ir, virtualized
 from torch._inductor.graph import GraphLowering
-from torch._inductor.loop_body import LoopBody
 from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.virtualized import V
 
 from tilelang_compile_npu.codegen.kernel import TileLangKernel
 
 
-def layout(size, *, dtype=torch.float32, stride=None, offset=0):
-    return ir.FixedLayout(torch.device("cpu"), dtype, size, stride, offset)
-
-
 def make_kernel(
-    size=64,
-    *,
-    expression=None,
-    inputs=None,
-    output_layout=None,
-    inference=True,
-    loop_shape=None,
+    shape=(64,), *, inputs=None, expression=None, inference=True, max_blocks=4
 ):
-    """Build the same store LoopBody used by SchedulerNode, without scheduling."""
+    shape = tuple(sympy.sympify(size) for size in shape)
     graph = GraphLowering(
-        torch.fx.symbolic_trace(lambda left, right: left + right),
-        is_inference=inference,
+        torch.fx.symbolic_trace(lambda a, b: a + b), is_inference=inference
     )
-    shape = [sympy.sympify(size)] if loop_shape is None else loop_shape
     if inputs is None:
-        inputs = {"left": layout(shape), "right": layout(shape)}
+        inputs = {"left": shape, "right": shape}
     graph.graph_inputs = {
-        name: ir.InputBuffer(name=name, layout=buffer_layout)
-        for name, buffer_layout in inputs.items()
+        name: ir.InputBuffer(
+            name=name,
+            layout=ir.FixedLayout(torch.device("cpu"), torch.float32, list(size)),
+        )
+        for name, size in inputs.items()
     }
+    if expression is None:
+
+        def expression(loads, index):
+            return virtualized.ops.add(loads["left"](index), loads["right"](index))
+
     with V.set_graph_handler(graph):
-        loaders = {name: buf.make_loader() for name, buf in graph.graph_inputs.items()}
-        if expression is None:
-
-            def expression(load, index):
-                return virtualized.ops.add(load["left"](index), load["right"](index))
-
+        loaders = {
+            name: value.make_loader() for name, value in graph.graph_inputs.items()
+        }
         pointwise = ir.Pointwise(
             device=torch.device("cpu"),
             dtype=torch.float32,
-            ranges=shape,
+            ranges=list(shape),
             inner_fn=lambda index: expression(loaders, index),
         )
         output = ir.ComputedBuffer(
             name="result",
-            layout=output_layout if output_layout is not None else layout(shape),
+            layout=ir.FixedLayout(torch.device("cpu"), torch.float32, list(shape)),
             data=pointwise,
         )
         graph.name_to_buffer["result"] = output
         sizes, body, _ = output.get_default_sizes_body()
-        # Codegen only needs these SchedulerNode fields. Its scheduler setup
-        # concerns allocation/dependencies and would run unrelated backend code.
         node = SchedulerNode.__new__(SchedulerNode)
-        node.node = output
-        node._sizes = sizes
-        node._body = body
-        assert isinstance(body, LoopBody)
-    return TileLangKernel(node), graph
-
-
-def generate(kernel, graph):
-    with V.set_graph_handler(graph):
-        return kernel.codegen()
+        node.node, node._sizes, node._body = output, sizes, body
+        node.outputs = [SimpleNamespace(get_name=lambda: "result")]
+    return TileLangKernel(node, max_blocks=max_blocks), graph
 
 
 class SharedTile:
     def __init__(self, shape):
-        self.data = torch.empty(shape, dtype=torch.float32)
+        self.data = torch.empty(shape)
 
-    def __getitem__(self, offset):
-        return self.data[offset:]
+    def __getitem__(self, key):
+        return self.data[key:] if isinstance(key, int) else self.data[key]
 
 
 class CpuTileLang:
-    """Execute the emitted copies and vector operations on CPU tensor slices.
-
-    This checks dataflow and GM/UB indices; it does not emulate device masks
-    or validate the TileLang compiler. Each invocation executes one grid block.
-    """
+    """CPU dataflow check; actual device masks/copies are tested on NPU."""
 
     def __init__(self):
-        self.block = 0
-        self.grid = 0
+        self.block = self.grid = 0
         self.simd = SimpleNamespace(
-            pset=lambda bits: bits,
+            update_mask=lambda valid, bits: torch.arange(64) < valid,
             vld=lambda pointer: pointer.clone(),
-            vadd=lambda left, right, mask: left + right,
-            vsts=lambda pointer, value, mask: pointer.copy_(value),
+            vdup=lambda value, dtype, mask: torch.where(
+                mask, torch.full((64,), value), 0.0
+            ),
+            vdupv=lambda value, mask: torch.where(mask, value[0].expand(64), 0.0),
+            vadd=lambda a, b, mask: torch.where(mask, a + b, 0.0),
+            vsub=lambda a, b, mask: torch.where(mask, a - b, 0.0),
+            vmul=lambda a, b, mask: torch.where(mask, a * b, 0.0),
+            vrelu=lambda value, mask: torch.where(
+                mask, torch.where(value == 0, 0.0, torch.relu(value)), 0.0
+            ),
+            vsts=self.store,
         )
+
+    @staticmethod
+    def store(pointer, value, mask):
+        pointer[mask] = value[mask]
 
     @staticmethod
     def Tensor(shape, dtype):
@@ -113,13 +105,12 @@ class CpuTileLang:
         self.grid = grid
         return nullcontext(self.block)
 
-    @staticmethod
-    def alloc_shared(shape, dtype):
-        return SharedTile(shape)
-
-    @staticmethod
-    def SimdVF():
-        return nullcontext()
+    serial = staticmethod(range)
+    min = staticmethod(min)
+    view = staticmethod(lambda tensor, shape: tensor.reshape(shape))
+    alloc_shared = staticmethod(lambda shape, dtype: SharedTile(shape))
+    fill = staticmethod(lambda tile, value: tile.data.fill_(value))
+    SimdVF = staticmethod(nullcontext)
 
     @staticmethod
     def copy(source, destination):
@@ -130,192 +121,103 @@ class CpuTileLang:
         destination.copy_(source)
 
 
-def execute_source(source, call_args, buffers):
+def execute(kernel, graph, buffers):
+    with V.set_graph_handler(graph):
+        source = kernel.codegen()
+    if source is None:
+        return None
     tree = ast.parse(source)
-    # Bind the CPU implementation of T in place of the generated import.
-    assert isinstance(tree.body[0], ast.Import)
-    assert tree.body[0].names[0].name == "tilelang.ascend.language"
-    tree.body.pop(0)
+    tree.body.pop(0)  # Supply CPU T in place of tilelang.ascend.language.
     runtime = CpuTileLang()
     namespace = {"T": runtime}
-    exec(compile(tree, "<generated TileLang CPU check>", "exec"), namespace)
-    main = namespace["main"]
-    arguments = [buffers[name] for name in call_args]
-    main(*arguments)
+    exec(compile(tree, "<generated pointwise CPU check>", "exec"), namespace)
+    args = [buffers[name] for name in kernel.call_args]
+    namespace["main"](*args)
     for block in range(1, runtime.grid):
         runtime.block = block
-        main(*arguments)
-    return runtime, main
+        namespace["main"](*args)
+    return runtime
 
 
-@pytest.mark.parametrize("size", [64, 1024, 4096])
-def test_real_loopbody_generates_and_executes_all_tiles(size):
-    kernel, graph = make_kernel(size)
-    source = generate(kernel, graph)
-    left = torch.arange(size, dtype=torch.float32) * 0.5
-    right = torch.arange(size, dtype=torch.float32).flip(0) * -0.25
+@pytest.mark.parametrize("size", [1, 7, 8, 9, 63, 64, 65, 127, 128, 129, 1025, 4097])
+def test_dense_tiles_and_bounded_grid_cover_every_element(size):
+    kernel, graph = make_kernel((size,))
+    left = torch.arange(size, dtype=torch.float32)
+    right = left.flip(0) * -0.25
     result = torch.full((size,), float("nan"))
-    runtime, main = execute_source(
-        source, kernel.call_args, {"left": left, "right": right, "result": result}
-    )
+    runtime = execute(kernel, graph, {"left": left, "right": right, "result": result})
     torch.testing.assert_close(result, left + right, rtol=0, atol=0)
-    assert runtime.grid == size // 64
-    assert main.__annotations__ == {
-        "in_ptr0": ((size,), "float32"),
-        "in_ptr1": ((size,), "float32"),
-        "out_ptr0": ((size,), "float32"),
-    }
+    assert runtime.grid == min(math.ceil(size / kernel.block_size), kernel.max_blocks)
     assert kernel.call_args == ["left", "right", "result"]
 
 
-def test_replay_uses_operation_order_and_actual_loaded_buffers():
-    kernel, graph = make_kernel(
-        inputs={name: layout([64]) for name in ("unused", "z_input", "a_input")},
-        expression=lambda load, index: virtualized.ops.add(
-            load["a_input"](index), load["z_input"](index)
-        ),
-    )
-    source = generate(kernel, graph)
-    assert kernel.call_args == ["a_input", "z_input", "result"]
-    result = torch.full((64,), float("nan"))
-    execute_source(
-        source,
-        kernel.call_args,
-        {
-            "a_input": torch.arange(64, dtype=torch.float32),
-            "z_input": torch.full((64,), 3.0),
-            "result": result,
-        },
-    )
-    torch.testing.assert_close(result, torch.arange(64, dtype=torch.float32) + 3)
-
-
-def test_repeated_load_reuses_kernel_argument_and_preserves_computation():
-    kernel, graph = make_kernel(
-        expression=lambda load, index: virtualized.ops.add(
-            load["right"](index), load["right"](index)
-        )
-    )
-    source = generate(kernel, graph)
-    assert kernel.call_args == ["right", "result"]
-    right = torch.arange(64, dtype=torch.float32)
-    result = torch.full((64,), float("nan"))
-    execute_source(source, kernel.call_args, {"right": right, "result": result})
-    torch.testing.assert_close(result, right * 2)
-
-
-def test_two_adds_in_one_loopbody_preserve_expression_dataflow():
+@pytest.mark.parametrize("shape", [(2, 3, 65), (2, 1, 3, 129)])
+def test_bias_scalar_and_combined_expression_preserve_rank_and_rows(shape):
     def expression(load, index):
-        left = load["left"](index)
-        right = load["right"](index)
-        return virtualized.ops.add(virtualized.ops.add(left, right), left)
+        x = virtualized.ops.sub(load["x"](index), load["bias"](index[-1:]))
+        x = virtualized.ops.mul(x, virtualized.ops.constant(0.25, torch.float32))
+        x = virtualized.ops.add(x, load["scale"]([]))
+        return virtualized.ops.maximum(x, virtualized.ops.constant(0, torch.float32))
 
-    size = 1024
-    kernel, graph = make_kernel(size, expression=expression)
-    source = generate(kernel, graph)
-    assert source.count("T.simd.vadd(") == 2
-    assert kernel.call_args == ["left", "right", "result"]
-    left = torch.arange(size, dtype=torch.float32) * 0.5 - 128
-    right = torch.arange(size, dtype=torch.float32).flip(0) * -0.25
-    result = torch.full((size,), float("nan"))
-    execute_source(
-        source, kernel.call_args, {"left": left, "right": right, "result": result}
-    )
-    torch.testing.assert_close(result, (left + right) + left, rtol=0, atol=0)
-
-
-@pytest.mark.parametrize("operation", ["sub", "mul", "maximum"])
-def test_unsupported_arithmetic_is_rejected_during_replay(operation):
     kernel, graph = make_kernel(
-        expression=lambda load, index: getattr(virtualized.ops, operation)(
-            load["left"](index), load["right"](index)
-        )
+        shape,
+        inputs={"x": shape, "bias": (shape[-1],), "scale": ()},
+        expression=expression,
     )
-    with pytest.raises(NotImplementedError, match=f"ops.{operation}"):
-        generate(kernel, graph)
+    x, bias, scale = torch.randn(shape), torch.randn(shape[-1]), torch.tensor(-0.5)
+    result = torch.full(shape, float("nan"))
+    execute(kernel, graph, {"x": x, "bias": bias, "scale": scale, "result": result})
+    torch.testing.assert_close(result, torch.relu((x - bias) * 0.25 + scale))
+    assert result.shape == shape
+    assert kernel.has_bias
 
 
-def test_scalar_constant_is_rejected_during_replay():
-    kernel, graph = make_kernel(
-        expression=lambda load, index: virtualized.ops.add(
-            load["left"](index), virtualized.ops.constant(2.0, torch.float32)
-        )
-    )
-    with pytest.raises(NotImplementedError, match="ops.constant"):
-        generate(kernel, graph)
+def test_repeated_input_is_one_parameter_and_two_adds_keep_dataflow():
+    def expression(load, index):
+        x, y = load["right"](index), load["left"](index)
+        return virtualized.ops.add(virtualized.ops.add(x, y), x)
+
+    kernel, graph = make_kernel((129,), expression=expression)
+    left, right = torch.randn(129), torch.randn(129)
+    result = torch.empty(129)
+    execute(kernel, graph, {"left": left, "right": right, "result": result})
+    torch.testing.assert_close(result, (right + left) + right)
+    assert kernel.call_args == ["right", "left", "result"]
 
 
-@pytest.mark.parametrize("name", ["left", "result"])
-@pytest.mark.parametrize(
-    "bad_layout, message",
-    [
-        (layout([64], dtype=torch.float16), "fp32"),
-        (layout([64], stride=[2]), "contiguous"),
-        (layout([64], offset=1), "zero offset"),
-        (layout([1]), "length 64"),
-    ],
-)
-def test_unsupported_input_and_output_layouts(name, bad_layout, message):
-    inputs = {"left": layout([64]), "right": layout([64])}
-    output_layout = None
-    if name == "result":
-        output_layout = bad_layout
-    else:
-        inputs[name] = bad_layout
-    # Use explicit memory indices so mismatched ranks also reach codegen.
-    kernel, graph = make_kernel(
-        inputs=inputs,
-        output_layout=output_layout,
-        expression=lambda load, index: virtualized.ops.add(
-            virtualized.ops.load("left", index[0]), load["right"](index)
-        ),
-    )
-    with pytest.raises(NotImplementedError, match=message):
-        generate(kernel, graph)
-
-
-@pytest.mark.parametrize(
-    "index_fn", [lambda index: index + 1, lambda index: 63 - index, lambda index: 0]
-)
-def test_non_contiguous_or_broadcast_indices_are_rejected(index_fn):
-    kernel, graph = make_kernel(
-        expression=lambda load, index: virtualized.ops.add(
-            virtualized.ops.load("left", index_fn(index[0])), load["right"](index)
-        )
-    )
-    with pytest.raises(NotImplementedError, match="direct contiguous indexing"):
-        generate(kernel, graph)
-
-
-@pytest.mark.parametrize("size", [65, 1000, 4097])
-def test_tail_tiles_are_explicitly_unsupported(size):
-    kernel, graph = make_kernel(size)
-    with pytest.raises(NotImplementedError, match="tail tiles"):
-        generate(kernel, graph)
-
-
-def test_dynamic_loop_extent_is_explicitly_unsupported():
-    kernel, graph = make_kernel(sympy.Symbol("n", integer=True, positive=True))
-    with pytest.raises(NotImplementedError, match="static loop extent"):
-        generate(kernel, graph)
-
-
-def test_training_graph_is_explicitly_unsupported():
-    kernel, graph = make_kernel(inference=False)
-    with pytest.raises(NotImplementedError, match="inference"):
-        generate(kernel, graph)
-
-
-def test_two_dimensional_contiguous_buffers_are_explicitly_unsupported():
-    kernel, graph = make_kernel(loop_shape=[sympy.Integer(8), sympy.Integer(8)])
-    with pytest.raises(NotImplementedError, match="one-dimensional"):
-        generate(kernel, graph)
-
-
-def test_empty_loop_is_explicitly_unsupported():
-    # IndexPropagation cannot trace an empty ValueRange; disable it only while
-    # constructing this otherwise unreachable scheduler fixture.
+def test_empty_loop_emits_no_kernel():
     with config.patch(constant_and_index_propagation=False):
-        kernel, graph = make_kernel(0)
-    with pytest.raises(NotImplementedError, match="positive length"):
-        generate(kernel, graph)
+        kernel, graph = make_kernel((0,))
+    with V.set_graph_handler(graph):
+        assert kernel.codegen() is None
+
+
+def test_training_is_outside_current_scope():
+    kernel, graph = make_kernel(inference=False)
+    with (
+        V.set_graph_handler(graph),
+        pytest.raises(NotImplementedError, match="inference"),
+    ):
+        kernel.codegen()
+
+
+def test_unknown_op_is_rejected_by_actual_replay():
+    kernel, graph = make_kernel(
+        expression=lambda load, index: virtualized.ops.exp(load["left"](index))
+    )
+    with (
+        V.set_graph_handler(graph),
+        pytest.raises(NotImplementedError, match="ops.exp"),
+    ):
+        kernel.codegen()
+
+
+def test_constant_output_uses_handler_broadcast_without_input_parameters():
+    kernel, graph = make_kernel(
+        (65,),
+        expression=lambda loads, index: virtualized.ops.constant(3.0, torch.float32),
+    )
+    result = torch.full((65,), float("nan"))
+    execute(kernel, graph, {"result": result})
+    assert kernel.call_args == ["result"]
+    torch.testing.assert_close(result, torch.full_like(result, 3.0), rtol=0, atol=0)

@@ -1,0 +1,502 @@
+"""Native CPU scheduling evidence, distinct from single-LoopBody inlining.
+
+Run with: python -m pytest -q tests/test_fusion.py
+The final test compiles/runs an actual fused CPU kernel; no NPU is used.
+"""
+
+import ast
+from contextlib import contextmanager
+from math import prod
+from pathlib import Path
+from unittest.mock import patch
+
+import pytest
+import sympy
+import torch
+from torch._inductor import config
+from torch._inductor.codegen.cpp import CppScheduling
+from torch._inductor.codegen.wrapper import AllocateLine, NullLine
+from torch._inductor.debug import DebugContext
+from torch._inductor.decomposition import select_decomp_table
+from torch._inductor.graph import GraphLowering
+from torch._inductor.scheduler import (
+    FusedSchedulerNode,
+    NodeUser,
+    OutputNode,
+    Scheduler,
+    SchedulerNode,
+)
+from torch._inductor.virtualized import V
+from torch.fx.experimental.proxy_tensor import make_fx
+
+from tilelang_compile_npu.codegen.fusion import can_fuse_vertical, private_buffers
+
+
+@contextmanager
+def native_graph(fn, inputs, *, fuse=False, realize=True):
+    """Lower real ATen FX, realizing intermediates before their consumers.
+
+    The native realize-to-strides metadata prevents GraphLowering from
+    inlining the chain into one LoopBody. Scheduler builds all nodes, edges,
+    users (including OutputNode), and fused groups itself. Only CPU backend
+    fusion policy is replaced with the policy under test.
+    """
+    gm = make_fx(fn, decomposition_table=select_decomp_table())(*inputs)
+    if realize:
+        for node in gm.graph.nodes:
+            if node.op == "call_function":
+                node.meta["inductor_realize_to_strides"] = True
+    graph = GraphLowering(gm, inputs, is_inference=True)
+    with (
+        V.set_graph_handler(graph),
+        DebugContext(),
+        config.patch(max_fusion_size=64 if fuse else 1, inplace_buffers=False),
+        patch.object(
+            CppScheduling,
+            "can_fuse_vertical",
+            lambda self, left, right: can_fuse_vertical(left, right),
+        ),
+        patch.object(CppScheduling, "can_fuse_horizontal", return_value=False),
+    ):
+        graph.run(*inputs)
+        graph.init_wrapper_code()
+        scheduler = Scheduler(graph.operations)
+        yield graph, scheduler
+
+
+def chain(left, bias, scale):
+    return torch.relu((left + bias) * scale)
+
+
+def inputs(shape=(8, 8), *, broadcast=False):
+    shapes = (shape, shape[-1:], ()) if broadcast else (shape,) * 3
+    return [torch.randn(size) for size in shapes]
+
+
+def test_native_scheduler_fuses_three_distinct_loop_bodies():
+    with native_graph(chain, inputs(), fuse=True) as (graph, scheduler):
+        assert len(graph.operations) == scheduler.num_orig_nodes == 3
+        assert len(scheduler.nodes) == 1
+        (fused,) = scheduler.nodes
+        assert isinstance(fused, FusedSchedulerNode)
+        nodes = fused.get_nodes()
+        assert len(nodes) == 3
+        assert all(isinstance(node, SchedulerNode) for node in nodes)
+        assert len({id(node._body) for node in nodes}) == 3
+        assert private_buffers(fused) == {"buf0", "buf1"}
+        assert isinstance(scheduler.name_to_buf["buf2"].users[0].node, OutputNode)
+
+
+@pytest.mark.parametrize("fuse", [False, True])
+def test_native_broadcast_and_scalar_fuse_different_replay_ranges(fuse):
+    arguments = inputs((2, 3, 65), broadcast=True)
+    assert [tuple(arg.shape) for arg in arguments] == [(2, 3, 65), (65,), ()]
+    with native_graph(chain, arguments, fuse=fuse) as (graph, scheduler):
+        assert len(graph.operations) == scheduler.num_orig_nodes == 3
+        if fuse:
+            (fused,) = scheduler.nodes
+            assert isinstance(fused, FusedSchedulerNode)
+            nodes = fused.get_nodes()
+            assert private_buffers(fused) == {"buf0", "buf1"}
+        else:
+            nodes = scheduler.nodes
+            # C++ fusion can resplit consumer loops; inspect original domains.
+            assert [node.get_ranges() for node in nodes] == [
+                ([6, 65], []),
+                ([390], []),
+                ([390], []),
+            ]
+            assert can_fuse_vertical(nodes[0], nodes[1])
+        assert len(nodes) == len({id(node._body) for node in nodes}) == 3
+        assert all(isinstance(node, SchedulerNode) for node in nodes)
+        assert all(tuple(node.node.data.get_size()) == (2, 3, 65) for node in nodes)
+
+
+def test_plain_expression_can_inline_and_is_not_fusion_evidence():
+    with native_graph(chain, inputs(), realize=False) as (graph, scheduler):
+        assert len(graph.operations) == len(scheduler.nodes) == 1
+        assert isinstance(scheduler.nodes[0], SchedulerNode)
+        assert private_buffers(scheduler.nodes[0]) == set()
+
+
+@pytest.mark.parametrize("broadcast", [False, True])
+def test_fused_groups_can_extend_in_either_direction(broadcast):
+    arguments = inputs((2, 3, 65), broadcast=True) if broadcast else inputs()
+    with native_graph(chain, arguments) as (_, scheduler):
+        first, second, third = scheduler.nodes
+        assert can_fuse_vertical(first, second)
+        assert not can_fuse_vertical(first, third)
+        assert not can_fuse_vertical(second, first)
+        assert not can_fuse_vertical(first, first)
+        assert can_fuse_vertical(FusedSchedulerNode.fuse(first, second), third)
+        assert can_fuse_vertical(first, FusedSchedulerNode.fuse(second, third))
+
+
+def test_equal_numel_and_collapsed_ranges_do_not_prove_same_original_shape():
+    def reshape_chain(left, bias, scale):
+        return (left + bias).reshape(64) * scale.reshape(64)
+
+    with native_graph(reshape_chain, inputs()) as (_, scheduler):
+        first, second = scheduler.nodes
+        assert tuple(first.node.data.get_size()) == (8, 8)
+        assert tuple(second.node.data.get_size()) == (64,)
+        assert first.get_ranges() == second.get_ranges() == ([64], [])
+        assert first.group == second.group
+        assert not can_fuse_vertical(first, second)
+
+
+def test_transposed_producer_access_cannot_be_replaced_by_current_register():
+    def transpose_chain(left, bias, scale):
+        return (left + bias).t() * scale
+
+    with native_graph(transpose_chain, inputs()) as (_, scheduler):
+        first, second = scheduler.nodes
+        assert first.node.data.get_size() == second.node.data.get_size()
+        assert not can_fuse_vertical(first, second)
+
+
+@pytest.mark.parametrize("access", ["reshape", "transpose", "reverse"])
+def test_different_replay_ranges_still_require_same_shape_and_iteration(access):
+    def model(left, bias, scale):
+        intermediate = left + bias
+        if access == "reshape":
+            intermediate = intermediate.reshape(-1)
+        elif access == "transpose":
+            intermediate = intermediate.transpose(0, 1)
+        else:
+            intermediate = intermediate.flip((0, 1, 2))
+        return intermediate * scale
+
+    shape = (3, 3, 65) if access == "transpose" else (2, 3, 65)
+    with native_graph(model, inputs(shape, broadcast=True)) as (_, scheduler):
+        first, second, *_ = scheduler.nodes
+        assert first.get_ranges() == ([prod(shape[:-1]), 65], [])
+        assert second.get_ranges() == ([prod(shape)], [])
+        if access != "reshape":
+            assert first.node.data.get_size() == second.node.data.get_size()
+        else:
+            assert first.node.data.get_size() != second.node.data.get_size()
+        assert not can_fuse_vertical(first, second)
+
+
+def test_independent_siblings_do_not_enable_horizontal_fusion():
+    def siblings(left, bias, scale):
+        return left + bias, left * scale
+
+    with native_graph(siblings, inputs(), fuse=True) as (_, scheduler):
+        first, second = scheduler.nodes
+        assert not can_fuse_vertical(first, second)
+        assert not can_fuse_vertical(second, first)
+        assert len(scheduler.nodes) == 2
+
+
+def test_reduction_is_rejected():
+    def reduce_chain(left, bias, scale):
+        return (left + bias).sum(dim=1) * scale[:, 0]
+
+    with native_graph(reduce_chain, inputs()) as (_, scheduler):
+        first, reduction, third = scheduler.nodes
+        assert reduction.is_reduction()
+        assert not can_fuse_vertical(first, reduction)
+        assert not can_fuse_vertical(reduction, third)
+
+
+def test_symbolic_original_shape_is_rejected_even_with_static_loop_ranges():
+    with native_graph(chain, inputs()) as (_, scheduler):
+        first, second, _ = scheduler.nodes
+        # Start with fully initialized native objects, changing only the
+        # original shape to isolate the static-domain guard.
+        first.node.data.ranges[0] = sympy.Symbol("n", integer=True, positive=True)
+        assert not can_fuse_vertical(first, second)
+
+
+@pytest.mark.parametrize("sizes", [[8, 8], [63], [65]])
+def test_incompatible_replay_ranges_are_rejected(sizes):
+    with native_graph(chain, inputs()) as (_, scheduler):
+        first, second, _ = scheduler.nodes
+        second._sizes = (list(map(sympy.Integer, sizes)), [])
+        assert not can_fuse_vertical(first, second)
+
+
+def test_mutation_uses_native_scheduler_and_buffer_protocol():
+    def mutate(left, bias, scale):
+        left.add_(bias)
+        return left * scale
+
+    with native_graph(mutate, inputs()) as (_, scheduler):
+        assert scheduler.mutation_renames
+        mutating = [node for node in scheduler.nodes if node.has_aliasing_or_mutation()]
+        assert mutating
+        for first in scheduler.nodes:
+            for second in scheduler.nodes:
+                if first in mutating or second in mutating:
+                    assert not can_fuse_vertical(first, second)
+        fused = FusedSchedulerNode(scheduler, list(scheduler.nodes))
+        assert all(
+            buffer.get_name() not in private_buffers(fused)
+            for node in mutating
+            for buffer in node.get_outputs()
+        )
+
+
+def test_native_side_effect_attribute_is_respected():
+    with native_graph(chain, inputs()) as (_, scheduler):
+        first, second, _ = scheduler.nodes
+        with patch.object(first, "has_side_effects", return_value=True):
+            assert not can_fuse_vertical(first, second)
+            assert private_buffers(FusedSchedulerNode.fuse(first, second)) == set()
+
+
+def test_graph_output_intermediate_remains_a_kernel_output():
+    def multi_output(left, bias, scale):
+        intermediate = left + bias
+        return intermediate, torch.relu(intermediate * scale)
+
+    with native_graph(multi_output, inputs(), fuse=True) as (_, scheduler):
+        (fused,) = scheduler.nodes
+        assert len(fused.get_nodes()) == 3
+        assert private_buffers(fused) == {"buf1"}
+        assert any(
+            isinstance(user.node, OutputNode)
+            for user in scheduler.name_to_buf["buf0"].users
+        )
+
+
+def test_outside_extern_user_keeps_intermediate_visible():
+    from torch._inductor import ir, lowering
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    def extern_consumer(left, bias, scale):
+        intermediate = left + bias
+        return intermediate * scale, torch.mm(intermediate, scale)
+
+    # Keep a real CPU extern user without invoking unrelated MM autotuning.
+    mm = torch.ops.aten.mm.default
+    with (
+        V.set_fake_mode(FakeTensorMode()),
+        patch.dict(
+            lowering.lowerings,
+            {mm: lowering.fallback_handler(mm, add_to_fallback_set=False)},
+        ),
+        native_graph(extern_consumer, inputs()) as (_, scheduler),
+    ):
+        first, second, external = scheduler.nodes
+        assert external.is_extern()
+        assert isinstance(external.node, ir.FallbackKernel)
+        assert external.get_device() == torch.device("cpu")
+        assert not can_fuse_vertical(first, external)
+        assert any(
+            user.node is external for user in scheduler.name_to_buf["buf0"].users
+        )
+        assert private_buffers(FusedSchedulerNode.fuse(first, second)) == set()
+
+
+def test_outside_pointwise_user_keeps_intermediate_visible():
+    def fork(left, bias, scale):
+        intermediate = left + bias
+        return intermediate * scale, intermediate - scale
+
+    with native_graph(fork, inputs()) as (_, scheduler):
+        first, second, third = scheduler.nodes
+        assert private_buffers(FusedSchedulerNode.fuse(first, second)) == set()
+        assert private_buffers(
+            FusedSchedulerNode(scheduler, [first, second, third])
+        ) == {"buf0"}
+
+
+def test_weak_ordering_user_does_not_require_intermediate_storage():
+    with native_graph(chain, inputs()) as (_, scheduler):
+        first, second, third = scheduler.nodes
+        fused = FusedSchedulerNode.fuse(first, second)
+        buffer = scheduler.name_to_buf["buf0"]
+        buffer.set_users([*buffer.users, NodeUser(third, is_weak=True)])
+        assert scheduler.can_buffer_be_removed_through_fusion(
+            "buf0", fused.get_operation_names()
+        )
+        assert private_buffers(fused) == {"buf0"}
+
+
+def test_outside_dependency_path_cannot_be_folded_into_producer():
+    def model(left, bias, scale):
+        intermediate = left + bias
+        transposed = intermediate.t().contiguous()
+        return transposed * scale + intermediate
+
+    with native_graph(model, inputs()) as (_, scheduler):
+        first, *_, last = scheduler.nodes
+        assert first.get_buffer_names() & {dep.name for dep in last.read_writes.reads}
+        assert not scheduler.can_fuse_vertical(first, last)
+        assert not can_fuse_vertical(first, last)
+
+
+def test_reconvergent_chain_keeps_both_reads_in_one_fused_group():
+    def model(left, bias, scale):
+        intermediate = left + bias
+        return intermediate * scale + intermediate
+
+    with native_graph(model, inputs(), fuse=True) as (_, scheduler):
+        (fused,) = scheduler.nodes
+        assert isinstance(fused, FusedSchedulerNode)
+        assert len(fused.get_nodes()) == 3
+        assert private_buffers(fused) == {"buf0", "buf1"}
+
+
+def test_real_outside_users_and_missing_users_keep_intermediate_storage():
+    with native_graph(chain, inputs()) as (_, scheduler):
+        first, second, third = scheduler.nodes
+        fused = FusedSchedulerNode.fuse(first, second)
+        buffer = scheduler.name_to_buf["buf0"]
+        assert private_buffers(fused) == {"buf0"}
+        buffer.set_users([*buffer.users, NodeUser(third)])
+        assert private_buffers(fused) == set()
+        buffer.set_users([])
+        assert private_buffers(fused) == set()
+        assert private_buffers(object()) == set()
+        assert not can_fuse_vertical(object(), second)
+
+
+@pytest.mark.parametrize("mutation_map", ["mutation_renames", "mutation_real_name"])
+def test_native_mutation_name_maps_prevent_removal(mutation_map):
+    with native_graph(chain, inputs()) as (_, scheduler):
+        first, second, _ = scheduler.nodes
+        fused = FusedSchedulerNode.fuse(first, second)
+        getattr(scheduler, mutation_map)["buf0"] = "original"
+        assert private_buffers(fused) == set()
+
+
+@pytest.mark.parametrize("publish_before_mark_run", [False, True])
+def test_native_mark_run_and_removed_buffer_allocation_protocol(
+    publish_before_mark_run,
+):
+    with native_graph(chain, inputs()) as (graph, scheduler):
+        fused = FusedSchedulerNode(scheduler, list(scheduler.nodes))
+        eliminated = private_buffers(fused)
+        scheduler.nodes = [fused]
+        scheduler.current_node = fused
+        if publish_before_mark_run:
+            graph.removed_buffers.update(eliminated)
+        for node in fused.get_nodes():
+            node.mark_run()
+        allocation_lines = [
+            line for line in graph.wrapper_code.lines if isinstance(line, AllocateLine)
+        ]
+        allocated = {line.node.get_name() for line in allocation_lines}
+        if publish_before_mark_run:
+            assert allocated == {"buf2"}
+        else:
+            assert allocated == {"buf0", "buf1", "buf2"}
+            graph.removed_buffers.update(eliminated)
+            # AllocateLine.plan checks removed_buffers before consulting state.
+            for line in allocation_lines:
+                if line.node.get_name() in eliminated:
+                    assert isinstance(line.plan(None), NullLine)
+
+
+@pytest.mark.parametrize("broadcast", [False, True])
+@pytest.mark.parametrize("keep_intermediate", [False, True])
+def test_actual_fused_cpu_kernel_eliminates_private_allocations(
+    keep_intermediate, broadcast
+):
+    """Executable native fusion fixture, not an emulator or a two-node stub.
+
+    The numerical/codegen path here is Inductor C++; TileLang replay and NPU
+    memory traffic require separate integration/device acceptance.
+    """
+
+    def model(left, bias, scale):
+        intermediate = left + bias
+        result = torch.relu(intermediate * scale)
+        return (intermediate, result) if keep_intermediate else (result,)
+
+    arguments = inputs((2, 3, 65), broadcast=True) if broadcast else inputs((4, 64))
+    with native_graph(model, arguments, fuse=True) as (graph, scheduler):
+        assert len(graph.operations) == scheduler.num_orig_nodes == 3
+        assert len(scheduler.nodes) == 1
+        expected_private = {"buf1"} if keep_intermediate else {"buf0", "buf1"}
+        assert private_buffers(scheduler.nodes[0]) == expected_private
+        module = graph.compile_to_module()
+        actual = module.call(list(arguments))
+        torch.testing.assert_close(actual, model(*arguments))
+        assert expected_private <= graph.removed_buffers
+        wrapper = Path(module.__file__).read_text()
+        # Inspect the executable Python call body, excluding C++ string literals.
+        tree = ast.parse(wrapper)
+        call = next(
+            node
+            for node in ast.walk(tree)
+            if isinstance(node, ast.FunctionDef) and node.name == "call"
+        )
+        names = {node.id for node in ast.walk(call) if isinstance(node, ast.Name)}
+        assert not names & expected_private
+        expected_outputs = {"buf0", "buf2"} if keep_intermediate else {"buf2"}
+        assert expected_outputs <= names
+        calls = [
+            node
+            for node in ast.walk(call)
+            if isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id.startswith("cpp_fused_")
+        ]
+        assert len(calls) == 1
+
+
+def test_equal_shapes_and_ranges_still_require_same_iteration_access():
+    def reversed_chain(left, bias, scale):
+        return (left + bias).flip((0, 1)) * scale
+
+    with native_graph(reversed_chain, inputs()) as (_, scheduler):
+        first, reverse, _ = scheduler.nodes
+        assert first.node.data.get_size() == reverse.node.data.get_size()
+        assert first.get_ranges() == reverse.get_ranges() == ([64], [])
+        assert not can_fuse_vertical(first, reverse)
+
+
+def test_torch_compile_can_force_distinct_nodes_before_native_fusion():
+    """A complete CPU model/hook recipe for the main agent's NPU acceptance."""
+    before, after = [], []
+
+    def realize_pointwise(graph):
+        for node in graph.nodes:
+            if node.op == "call_function" and node.target in {
+                torch.ops.aten.add.Tensor,
+                torch.ops.aten.mul.Tensor,
+                torch.ops.aten.relu.default,
+            }:
+                node.meta["inductor_realize_to_strides"] = True
+
+    def capture_before(nodes):
+        before.append(list(nodes))
+        return nodes
+
+    def capture_after(nodes):
+        after.append(list(nodes))
+        return nodes
+
+    arguments = inputs((4, 64))
+    with (
+        config.patch(
+            post_grad_custom_post_pass=realize_pointwise,
+            _pre_fusion_custom_pass=capture_before,
+            _post_fusion_custom_pass=capture_after,
+            inplace_buffers=False,
+            fx_graph_cache=False,
+        ),
+        patch.object(
+            CppScheduling,
+            "can_fuse_vertical",
+            lambda self, left, right: can_fuse_vertical(left, right),
+        ),
+        patch.object(CppScheduling, "can_fuse_horizontal", return_value=False),
+        torch.inference_mode(),
+    ):
+        compiled = torch.compile(
+            chain, backend="inductor", dynamic=False, fullgraph=True
+        )
+        torch.testing.assert_close(compiled(*arguments), chain(*arguments))
+    assert len(before) == len(after) == 1
+    assert len(before[0]) == 3
+    assert all(isinstance(node, SchedulerNode) for node in before[0])
+    assert len(after[0]) == 1
+    assert isinstance(after[0][0], FusedSchedulerNode)
+    assert len(after[0][0].get_nodes()) == 3
+    assert len(private_buffers(after[0][0])) == 2
