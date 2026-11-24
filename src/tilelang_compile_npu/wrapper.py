@@ -16,6 +16,13 @@ class TileLangWrapperCodeGen(NPUPythonWrapperCodeGen):
         return cls()
 
     def define_tilelang_kernel(self, source, compile_options):
+        if "pass_configs" in compile_options:
+            from tilelang.transform.pass_config import normalize_pass_configs
+
+            compile_options = {
+                **compile_options,
+                "pass_configs": normalize_pass_configs(compile_options["pass_configs"]),
+            }
         key = (source, repr(compile_options))
         if key not in self.src_to_kernel:
             name = f"tilelang_{self.next_kernel_suffix()}"
