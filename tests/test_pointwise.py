@@ -1,0 +1,318 @@
+"""Pointwise device acceptance; opt in with TLCN_RUN_NPU=1 pytest -m npu.
+
+All cases compile in the pytest process. run_and_get_code resets Dynamo between
+shapes, so the add boundary matrix does not exhaust its recompile limit.
+"""
+
+import json
+import os
+import traceback
+from unittest import mock
+
+import pytest
+import torch
+
+import tilelang_compile_npu as tlcn
+from tilelang_compile_npu.codegen.kernel import TileLangKernel
+
+pytestmark = [
+    pytest.mark.npu,
+    pytest.mark.skipif(
+        os.getenv("TLCN_RUN_NPU") != "1",
+        reason="Set TLCN_RUN_NPU=1 for explicit device acceptance",
+    ),
+]
+
+TARGETS = ("ascend", "pto")
+BLOCK_SIZE = TileLangKernel.block_size
+# The template test covers every valid mask length. End-to-end cases cover
+# empty/scalar input, one tile boundary and a many-round final tail.
+ADD_LENGTHS = (0, 1, BLOCK_SIZE - 1, BLOCK_SIZE, BLOCK_SIZE + 1, 2**20 + 1)
+OPERATIONS = {
+    "add": lambda a, b: a + b,
+    "sub": lambda a, b: a - b,
+    "reverse_sub": lambda a, b: b - a,
+    "mul": lambda a, b: a * b,
+    "relu": lambda a: torch.relu(a),
+    "composite": lambda a, b: torch.relu((a - b) * 0.25),
+}
+
+
+@pytest.fixture(autouse=True)
+def _device_context(monkeypatch, tmp_path):
+    from torch._inductor import config
+
+    tlcn.install()
+    # Each test must exercise the compile helper, even after a previous case
+    # compiled identical source. No subprocess or process-wide counters needed.
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "inductor"))
+    with config.patch(force_disable_caches=True), torch.inference_mode():
+        yield
+
+
+def _tensor(shape):
+    return torch.randn(shape, device="npu", dtype=torch.float32)
+
+
+def _check(fn, inputs, target, tmp_path, *, signed_zero=False, tilelang_options=None):
+    from torch._inductor.utils import run_and_get_code
+
+    from tilelang_compile_npu import compiler
+
+    expected = fn(*inputs)  # Eager reference uses the same NPU and input values.
+    compiled = torch.compile(
+        fn,
+        backend="inductor",
+        options={
+            "npu_backend": "tilelang",
+            "tilelang_options": {"target": target, **(tilelang_options or {})},
+        },
+        dynamic=False,
+        fullgraph=True,
+    )
+    original_compile = compiler.compile_kernel
+    sources, effective_options, launches = [], [], []
+
+    def observe(source, **options):
+        index = len(sources)
+        sources.append(source)
+        effective_options.append(options)
+        (tmp_path / f"kernel_{index}.py").write_text(source)
+        (tmp_path / "effective_options.json").write_text(
+            json.dumps(effective_options, indent=2, default=repr) + "\n"
+        )
+        kernel = original_compile(source, **options)
+
+        def call(*tensors):
+            launches.append(tensors)
+            return kernel(*tensors)
+
+        return call
+
+    with mock.patch.object(compiler, "compile_kernel", side_effect=observe) as helper:
+        actual, wrappers = run_and_get_code(compiled, *inputs)
+
+    for index, wrapper in enumerate(wrappers):
+        (tmp_path / f"wrapper_{index}.py").write_text(wrapper)
+    assert actual.shape == expected.shape
+    assert actual.dtype == expected.dtype == torch.float32
+    assert actual.device == expected.device
+    assert actual.is_contiguous()
+    # CPU copies synchronize execution before comparing the real device result.
+    actual_cpu, expected_cpu = actual.cpu(), expected.cpu()
+    torch.testing.assert_close(
+        actual_cpu, expected_cpu, rtol=1e-5, atol=1e-6, equal_nan=True
+    )
+    if signed_zero:
+        zeros = expected_cpu == 0
+        torch.testing.assert_close(
+            torch.signbit(actual_cpu[zeros]), torch.signbit(expected_cpu[zeros])
+        )
+
+    if expected.numel() == 0:
+        assert helper.call_count == 0
+        assert not launches
+        assert all("_tlcn_compile_kernel" not in code for code in wrappers)
+    else:
+        assert sources, "Nonempty pointwise execution must compile TileLang source"
+        assert len(launches) == 1
+        assert len(launches[0]) == len(inputs) + 1
+        assert {id(tensor) for tensor in launches[0]} == {
+            id(tensor) for tensor in (*inputs, actual)
+        }, "Expected original input tensors and exactly the wrapper's returned output"
+        assert any("_tlcn_compile_kernel" in code for code in wrappers)
+        for source, options in zip(sources, effective_options, strict=True):
+            assert "import tilelang.ascend.language as T" in source
+            assert "@T.prim_func" in source
+            assert "T.Tensor(" in source
+            assert options["target"] == target
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("numel", ADD_LENGTHS)
+def test_add_boundaries(target, numel, tmp_path):
+    _check(OPERATIONS["add"], (_tensor((numel,)), _tensor((numel,))), target, tmp_path)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("delta", (-1, 0, 1), ids=("before", "at", "after"))
+def test_add_grid_boundary(target, delta, tmp_path):
+    cores = torch.npu.get_device_properties(torch.npu.current_device()).vector_core_num
+    numel = cores * BLOCK_SIZE + delta
+    _check(OPERATIONS["add"], (_tensor((numel,)), _tensor((numel,))), target, tmp_path)
+
+    source = (tmp_path / "kernel_0.py").read_text()
+    assert f"with T.Kernel({cores})" in source
+    # Crossing the device's grid capacity must start a second serial round.
+    rounds = 2 if delta > 0 else 1
+    assert f"for iteration in T.serial({rounds})" in source
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("numel", (65, 1025))
+@pytest.mark.parametrize(
+    "operation", ("sub", "reverse_sub", "mul", "relu", "composite")
+)
+def test_arithmetic_tails(target, numel, operation, tmp_path):
+    inputs = (_tensor((numel,)),)
+    if operation != "relu":
+        inputs += (_tensor((numel,)),)
+    _check(OPERATIONS[operation], inputs, target, tmp_path)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("shape", ((5, 13), (1, 5, 13)))
+def test_contiguous_ranks(target, shape, tmp_path):
+    _check(OPERATIONS["add"], (_tensor(shape), _tensor(shape)), target, tmp_path)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("shape", ((2, 3, 65), (2, 1, 3, 129)))
+def test_last_dimension_bias(target, shape, tmp_path):
+    _check(OPERATIONS["add"], (_tensor(shape), _tensor((shape[-1],))), target, tmp_path)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_device_scalar_scale(target, tmp_path):
+    a = _tensor((1025,))
+    scale = torch.tensor(-0.25, device="npu", dtype=torch.float32)
+    assert scale.ndim == 0
+    _check(OPERATIONS["mul"], (a, scale), target, tmp_path)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_python_constants(target, tmp_path):
+    def fn(a):
+        return torch.relu((1.5 - a) * 0.25 + 2.0)
+
+    _check(fn, (_tensor((65,)),), target, tmp_path)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_rank_zero_arithmetic(target, tmp_path):
+    a = torch.tensor(6.0, device="npu", dtype=torch.float32)
+    b = torch.tensor(-2.0, device="npu", dtype=torch.float32)
+    _check(lambda a, b: (a - b) * 0.25 + 0.5, (a, b), target, tmp_path)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_composite_bias_and_device_scalar(target, tmp_path):
+    def fn(a, b, bias, scale):
+        return torch.relu((a - b) * scale + bias + 0.125)
+
+    shape = (2, 3, 65)
+    inputs = (
+        _tensor(shape),
+        _tensor(shape),
+        _tensor((shape[-1],)),
+        torch.tensor(0.25, device="npu", dtype=torch.float32),
+    )
+    _check(fn, inputs, target, tmp_path)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("operation", ("add", "sub", "mul", "relu", "composite"))
+def test_special_values(target, operation, tmp_path):
+    # Repeat across a full tile and its tail. Both signs of zero and both NaN
+    # operand positions are compared against eager on this same NPU.
+    a = [float("nan"), float("inf"), -float("inf"), 0.0, -0.0, -0.0, 1.0, -1.0]
+    b = [1.0, -float("inf"), float("inf"), -0.0, -0.0, 1.0, float("nan"), 0.0]
+    limits = torch.finfo(torch.float32)
+    a += [limits.max, -limits.max, limits.tiny, -limits.tiny, limits.eps, -limits.eps]
+    b += [limits.max, limits.max, 0.5, 0.5, -limits.eps, limits.eps]
+    left = torch.tensor((a * 5)[:65], device="npu", dtype=torch.float32)
+    right = torch.tensor((b * 5)[:65], device="npu", dtype=torch.float32)
+    inputs = (left,) if operation == "relu" else (left, right)
+    _check(OPERATIONS[operation], inputs, target, tmp_path, signed_zero=True)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    "unsupported", ("noncontiguous", "offset", "expanded", "dtype")
+)
+def test_unsupported_layouts_and_dtype(target, unsupported):
+    from torch._inductor.utils import run_and_get_code
+
+    if unsupported == "noncontiguous":
+        a = _tensor((130,))[::2]
+        assert not a.is_contiguous()
+    elif unsupported == "offset":
+        a = _tensor((66,))[1:]
+        assert a.is_contiguous() and a.storage_offset() != 0
+    elif unsupported == "expanded":
+        a = _tensor((1,)).expand(65)
+        assert a.stride() == (0,)
+    else:
+        a = torch.randn(65, device="npu", dtype=torch.float16)
+    b = torch.randn(a.shape, device="npu", dtype=a.dtype)
+    compiled = torch.compile(
+        OPERATIONS["add"],
+        backend="inductor",
+        options={"npu_backend": "tilelang", "tilelang_options": {"target": target}},
+        dynamic=False,
+        fullgraph=True,
+    )
+    with pytest.raises(Exception) as caught:
+        run_and_get_code(compiled, a, b)
+        torch.npu.synchronize()
+
+    # Dynamo/Inductor wrap codegen errors. Check their origin and type without
+    # pinning a diagnostic from the earlier add-only implementation.
+    error, seen = caught.value, set()
+    while error is not None and id(error) not in seen:
+        seen.add(id(error))
+        if isinstance(error, NotImplementedError) and any(
+            "tilelang_compile_npu/codegen/" in frame.filename
+            for frame in traceback.extract_tb(error.__traceback__)
+        ):
+            break
+        error = error.__cause__ or error.__context__
+    else:
+        pytest.fail(f"Expected a TileLang codegen rejection, got: {caught.value}")
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("kind", ("identity", "view"))
+def test_native_view_and_identity_launch_no_tilelang(target, kind, tmp_path):
+    from torch._inductor.utils import run_and_get_code
+
+    from tilelang_compile_npu import compiler
+
+    a = _tensor((65,))
+    fn = (lambda a: a) if kind == "identity" else (lambda a: a.view(5, 13))
+    compiled = torch.compile(
+        fn,
+        backend="inductor",
+        options={"npu_backend": "tilelang", "tilelang_options": {"target": target}},
+        dynamic=False,
+        fullgraph=True,
+    )
+    with mock.patch.object(compiler, "compile_kernel") as helper:
+        actual, wrappers = run_and_get_code(compiled, a)
+    torch.testing.assert_close(actual.cpu(), fn(a).cpu(), rtol=0, atol=0)
+    assert actual.shape == fn(a).shape
+    assert actual.data_ptr() == a.data_ptr()
+    assert helper.call_count == 0
+    assert all("_tlcn_compile_kernel" not in source for source in wrappers)
+    for index, source in enumerate(wrappers):
+        (tmp_path / f"wrapper_{index}.py").write_text(source)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_fp32_overflow_python_constant(target, tmp_path):
+    _check(lambda a: a + 3.5e38, (_tensor((65,)),), target, tmp_path)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_compile_pass_config_enum(target, tmp_path):
+    from tilelang.transform.pass_config import PassConfigKey
+
+    _check(
+        OPERATIONS["relu"],
+        (_tensor((65,)),),
+        target,
+        tmp_path,
+        tilelang_options={"pass_configs": {PassConfigKey.TL_SIMPLIFY: {}}},
+    )
+    options = json.loads((tmp_path / "effective_options.json").read_text())
+    assert options[0]["pass_configs"]["tl.Simplify"] == {}
