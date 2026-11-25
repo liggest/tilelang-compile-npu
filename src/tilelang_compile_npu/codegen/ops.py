@@ -48,6 +48,10 @@ class TileLangOpsHandler(DefaultHandler):
         literal = repr(value) if math.isfinite(value) else f"float({str(value)!r})"
         return self._emit(f'T.simd.vdup({literal}, "float32", mask)')
 
+    def _unary(self, intrinsic: str, value) -> str:
+        value = self._as_vector(value)
+        return self._emit(f"T.simd.{intrinsic}({value}, mask)")
+
     def _binary(self, intrinsic: str, left, right) -> str:
         left = self._as_vector(left)
         right = self._as_vector(right)
@@ -63,8 +67,7 @@ class TileLangOpsHandler(DefaultHandler):
         return self._binary("vmul", left, right)
 
     def relu(self, value):
-        value = self._as_vector(value)
-        return self._emit(f"T.simd.vrelu({value}, mask)")
+        return self._unary("vrelu", value)
 
     def maximum(self, left, right):
         # Native ReLU lowering is maximum(x, +0), including int32 literal 0.
