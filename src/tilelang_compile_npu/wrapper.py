@@ -16,12 +16,17 @@ class TileLangWrapperCodeGen(NPUPythonWrapperCodeGen):
         return cls()
 
     def define_tilelang_kernel(self, source, compile_options):
-        if "pass_configs" in compile_options:
-            from tilelang.transform.pass_config import normalize_pass_configs
+        pass_configs = compile_options.get("pass_configs")
+        if pass_configs is not None:
+            from tilelang.transform.pass_config import PassConfigKey
 
+            # Enum reprs are not Python expressions; normalization belongs to TileLang.
             compile_options = {
                 **compile_options,
-                "pass_configs": normalize_pass_configs(compile_options["pass_configs"]),
+                "pass_configs": {
+                    key.value if isinstance(key, PassConfigKey) else key: value
+                    for key, value in pass_configs.items()
+                },
             }
         key = (source, repr(compile_options))
         if key not in self.src_to_kernel:
