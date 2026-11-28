@@ -14,10 +14,11 @@ from .ops import TileLangOpsHandler
 
 
 class TileLangKernel:
-    """One kernel owns its arguments, local values and 64-lane fp32 tiles."""
+    """One kernel owns its arguments, UB tiles and 64-lane fp32 computation."""
 
-    # The current tile holds one 256-byte register of fp32 values.
+    # SIMD registers stay 256 bytes; one DMA tile may hold several registers.
     block_size = 64
+    max_tile_size = 1024
 
     def __init__(self, node, *, max_blocks, eliminated_buffers=()):
         self.node = node
@@ -25,7 +26,10 @@ class TileLangKernel:
         self.args = KernelArgs()
         self.call_args: list[str] = []
         self.removed_buffers = set(eliminated_buffers)
+        self.tile_size = self.block_size
+        self.pipelined_tiles = []
         self.allocations = IndentedBuffer()
+        self.prologue = IndentedBuffer()
         self.initializations = IndentedBuffer()
         self.loads = IndentedBuffer()
         self.compute = IndentedBuffer()
@@ -58,12 +62,16 @@ class TileLangKernel:
         parameter = self.args.output(name) if output else self.args.input(name)
         return f"{parameter}_flat"
 
-    def _allocate_tile(self, name, *, initialize=False):
-        self.allocations.writeline(
-            f'{name} = T.alloc_shared(({self.block_size},), "float32")'
-        )
-        if initialize:
-            self.initializations.writeline(f"T.fill({name}, 0.0)")
+    def _allocate_tile(self, name, *, initialize=False, scalar=False, invariant=False):
+        size = self.block_size if scalar else self.tile_size
+        self.allocations.writeline(f'{name} = T.alloc_shared(({size},), "float32")')
+        if invariant:
+            if initialize:
+                self.prologue.writeline(f"T.fill({name}, 0.0)")
+        else:
+            self.pipelined_tiles.append(name)
+            if initialize:
+                self.initializations.writeline(f"T.fill({name}, 0.0)")
 
     def load(self, name, index):
         access = plan_access(V.graph, name, index, self.index, self.output_shape)
@@ -74,13 +82,26 @@ class TileLangKernel:
         flat = self._buffer(name, access)
         register = self._new_register()
         tile = f"{register}_ub"
-        self._allocate_tile(tile, initialize=True)
-        start = {"dense": "base", "bias": "column", "scalar": "0"}[access.kind]
-        length = "1" if access.kind == "scalar" else "valid"
-        self.loads.writeline(
+        scalar = access.kind == "scalar"
+        # A bias that fits in one tile has the same column range on every row.
+        # Load it once per core, outside the pipeline's rotating DMA buffers.
+        invariant = scalar or (
+            access.kind == "bias" and self.output_shape[-1] <= self.tile_size
+        )
+        self._allocate_tile(
+            tile,
+            initialize=not invariant or scalar or access.numel < self.tile_size,
+            scalar=scalar,
+            invariant=invariant,
+        )
+        start = "0" if invariant else {"dense": "base", "bias": "column"}[access.kind]
+        length = str(access.numel) if invariant else "valid"
+        loads = self.prologue if invariant else self.loads
+        loads.writeline(
             f"T.copy({flat}[{start}:{start} + {length}], {tile}[:{length}])"
         )
-        self.compute.writeline(f"{register} = T.simd.vld({tile}[0])")
+        offset = "0" if scalar else "offset"
+        self.compute.writeline(f"{register} = T.simd.vld({tile}[{offset}])")
         if access.kind == "scalar":
             broadcast = self._new_register()
             self.compute.writeline(f"{broadcast} = T.simd.vdupv({register}, mask)")
@@ -98,7 +119,7 @@ class TileLangKernel:
         flat = self._buffer(name, access, output=True)
         tile = f"{self.args.output(name)}_ub"
         self._allocate_tile(tile)
-        self.compute.writeline(f"T.simd.vsts({tile}[0], {value}, mask)")
+        self.compute.writeline(f"T.simd.vsts({tile}[offset], {value}, mask)")
         self.stores.writeline(f"T.copy({tile}[:valid], {flat}[base:base + valid])")
 
     def codegen(self) -> str | None:
@@ -112,6 +133,9 @@ class TileLangKernel:
         self.numel = math.prod(self.output_shape)
         if not self.numel:
             return None
+        # Keep small graphs distributed over the cores; cap DMA size for UB usage.
+        registers_per_core = max(1, self.numel // (self.max_blocks * self.block_size))
+        self.tile_size = min(self.max_tile_size, registers_per_core * self.block_size)
         for node in nodes:
             sizes, reduction_sizes = node.get_ranges()
             body = node._body
@@ -137,7 +161,7 @@ class TileLangKernel:
             for arg, name in zip(argdefs, self.call_args, strict=True)
         )
         width = self.output_shape[-1] if self.has_bias else self.numel
-        tiles_per_row = (width + self.block_size - 1) // self.block_size
+        tiles_per_row = (width + self.tile_size - 1) // self.tile_size
         tile_count = self.numel // width * tiles_per_row
         grid = min(tile_count, self.max_blocks)
         rounds = (tile_count + grid - 1) // grid
@@ -154,24 +178,41 @@ class TileLangKernel:
             source.writeline(f"with T.Kernel({grid}) as bx:")
             with source.indent():
                 source.splice(self.allocations)
-                source.writeline(f"for iteration in T.serial({rounds}):")
+                source.splice(self.prologue)
+                if rounds > 1:
+                    versions = ", ".join(f"{name}: 2" for name in self.pipelined_tiles)
+                    source.writeline(f"T.annotate_buffer_versions({{{versions}}})")
+                    loop = f"T.Pipelined({rounds}, num_stages=2)"
+                else:
+                    loop = f"T.serial({rounds})"
+                source.writeline(f"for iteration in {loop}:")
                 with source.indent():
                     source.writeline(f"tile = iteration * {grid} + bx")
                     source.writeline(f"if tile < {tile_count}:")
                     with source.indent():
                         source.writeline(f"row = tile // {tiles_per_row}")
                         source.writeline(
-                            f"column = tile % {tiles_per_row} * {self.block_size}"
+                            f"column = tile % {tiles_per_row} * {self.tile_size}"
                         )
                         source.writeline(f"base = row * {width} + column")
                         source.writeline(
-                            f"valid = T.min({self.block_size}, {width} - column)"
+                            f"valid = T.min({self.tile_size}, {width} - column)"
                         )
-                        source.splice(self.initializations)
+                        if width % self.tile_size and self.initializations.getvalue():
+                            source.writeline(f"if valid < {self.tile_size}:")
+                            with source.indent():
+                                source.splice(self.initializations)
                         source.splice(self.loads)
                         source.writeline("with T.SimdVF():")
                         with source.indent():
-                            source.writeline("mask = T.simd.update_mask(valid, 32)")
-                            source.splice(self.compute)
+                            source.writeline(
+                                f"for vector in T.serial(T.ceildiv(valid, {self.block_size})):"
+                            )
+                            with source.indent():
+                                source.writeline(f"offset = vector * {self.block_size}")
+                                source.writeline(
+                                    f"mask = T.simd.update_mask(T.min({self.block_size}, valid - offset), 32)"
+                                )
+                                source.splice(self.compute)
                         source.splice(self.stores)
         return source.getvalue()

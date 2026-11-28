@@ -1,7 +1,8 @@
-"""Execute source emitted from real pointwise LoopBodies on CPU slices."""
+"""Dataflow and device checks for source emitted from real pointwise LoopBodies."""
 
 import ast
 import math
+import os
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -75,7 +76,7 @@ class CpuTileLang:
         self.block = self.grid = 0
         self.simd = SimpleNamespace(
             update_mask=lambda valid, bits: torch.arange(64) < valid,
-            vld=lambda pointer: pointer.clone(),
+            vld=lambda pointer: pointer[:64].clone(),
             vdup=lambda value, dtype, mask: torch.where(
                 mask, torch.full((64,), value), 0.0
             ),
@@ -91,7 +92,7 @@ class CpuTileLang:
 
     @staticmethod
     def store(pointer, value, mask):
-        pointer[mask] = value[mask]
+        pointer[:64][mask] = value[mask]
 
     @staticmethod
     def Tensor(shape, dtype):
@@ -106,6 +107,9 @@ class CpuTileLang:
         return nullcontext(self.block)
 
     serial = staticmethod(range)
+    Pipelined = staticmethod(lambda rounds, num_stages: range(rounds))
+    annotate_buffer_versions = staticmethod(lambda versions: None)
+    ceildiv = staticmethod(lambda value, divisor: (value + divisor - 1) // divisor)
     min = staticmethod(min)
     view = staticmethod(lambda tensor, shape: tensor.reshape(shape))
     alloc_shared = staticmethod(lambda shape, dtype: SharedTile(shape))
@@ -139,7 +143,9 @@ def execute(kernel, graph, buffers):
     return runtime
 
 
-@pytest.mark.parametrize("size", [1, 7, 8, 9, 63, 64, 65, 127, 128, 129, 1025, 4097])
+@pytest.mark.parametrize(
+    "size", [1, 7, 8, 9, 63, 64, 65, 127, 128, 129, 1025, 4097, 32769]
+)
 def test_dense_tiles_and_bounded_grid_cover_every_element(size):
     kernel, graph = make_kernel((size,))
     left = torch.arange(size, dtype=torch.float32)
@@ -147,11 +153,13 @@ def test_dense_tiles_and_bounded_grid_cover_every_element(size):
     result = torch.full((size,), float("nan"))
     runtime = execute(kernel, graph, {"left": left, "right": right, "result": result})
     torch.testing.assert_close(result, left + right, rtol=0, atol=0)
-    assert runtime.grid == min(math.ceil(size / kernel.block_size), kernel.max_blocks)
+    assert runtime.grid == min(math.ceil(size / kernel.tile_size), kernel.max_blocks)
     assert kernel.call_args == ["left", "right", "result"]
 
 
-@pytest.mark.parametrize("shape", [(2, 3, 65), (2, 1, 3, 129)])
+@pytest.mark.parametrize(
+    "shape", [(2, 3, 65), (2, 1, 3, 129), (2, 3, 1025), (9, 65), (9, 1024)]
+)
 def test_bias_scalar_and_combined_expression_preserve_rank_and_rows(shape):
     def expression(load, index):
         x = virtualized.ops.sub(load["x"](index), load["bias"](index[-1:]))
@@ -221,3 +229,34 @@ def test_constant_output_uses_handler_broadcast_without_input_parameters():
     execute(kernel, graph, {"result": result})
     assert kernel.call_args == ["result"]
     torch.testing.assert_close(result, torch.full_like(result, 3.0), rtol=0, atol=0)
+
+
+@pytest.mark.npu
+@pytest.mark.skipif(os.getenv("TLCN_RUN_NPU") != "1", reason="requires NPU opt-in")
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+def test_generated_pipeline_preserves_output_guard(target, tmp_path):
+    import tilelang
+    import torch
+    from torch._inductor.codecache import PyCodeCache
+    from torch._inductor.virtualized import V
+
+    # Generate the real codegen template with two full DMA tiles and a tail.
+    size = 2 * TileLangKernel.max_tile_size + 1
+    emitter, graph = make_kernel((size,), max_blocks=1)
+    with V.set_graph_handler(graph):
+        source = emitter.codegen()
+    assert emitter.tile_size == TileLangKernel.max_tile_size
+    assert "T.Pipelined(3, num_stages=2)" in source
+    kernel = tilelang.compile(
+        PyCodeCache.load(source).main,
+        target=target,
+        out_idx=None,
+        execution_backend="tvm_ffi",
+    )
+    left, right = (torch.randn(size, device="npu") for _ in range(2))
+    storage = torch.full((size + 64,), -12345.0, device="npu")
+    kernel(left, right, storage[:size])
+    torch.testing.assert_close(storage[:size].cpu(), (left + right).cpu())
+    assert torch.all(storage[size:] == -12345.0)
+    (tmp_path / "kernel.py").write_text(source)
+    (tmp_path / "device_source.txt").write_text(kernel.get_kernel_source())

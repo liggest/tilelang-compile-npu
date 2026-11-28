@@ -126,6 +126,7 @@ def _check(fn, inputs, target, tmp_path, *, signed_zero=False, tilelang_options=
             assert "@T.prim_func" in source
             assert "T.Tensor(" in source
             assert options["target"] == target
+    return compiled
 
 
 @pytest.mark.parametrize("target", TARGETS)
@@ -143,9 +144,9 @@ def test_add_grid_boundary(target, delta, tmp_path):
 
     source = (tmp_path / "kernel_0.py").read_text()
     assert f"with T.Kernel({cores})" in source
-    # Crossing the device's grid capacity must start a second serial round.
-    rounds = 2 if delta > 0 else 1
-    assert f"for iteration in T.serial({rounds})" in source
+    # Crossing the device's grid capacity starts a second, pipelined DMA round.
+    loop = "T.Pipelined(2, num_stages=2)" if delta > 0 else "T.serial(1)"
+    assert f"for iteration in {loop}" in source
 
 
 @pytest.mark.parametrize("target", TARGETS)
@@ -174,10 +175,13 @@ def test_last_dimension_bias(target, shape, tmp_path):
 
 @pytest.mark.parametrize("target", TARGETS)
 def test_device_scalar_scale(target, tmp_path):
-    a = _tensor((1025,))
+    a = _tensor((2**20 + 1,))
     scale = torch.tensor(-0.25, device="npu", dtype=torch.float32)
     assert scale.ndim == 0
-    _check(OPERATIONS["mul"], (a, scale), target, tmp_path)
+    compiled = _check(OPERATIONS["mul"], (a, scale), target, tmp_path)
+    # Prologue loads are per invocation, including when the same scalar is mutated.
+    scale.fill_(0.5)
+    torch.testing.assert_close(compiled(a, scale).cpu(), (a * scale).cpu())
 
 
 @pytest.mark.parametrize("target", TARGETS)
@@ -196,11 +200,19 @@ def test_rank_zero_arithmetic(target, tmp_path):
 
 
 @pytest.mark.parametrize("target", TARGETS)
-def test_composite_bias_and_device_scalar(target, tmp_path):
+@pytest.mark.parametrize(
+    "shape", [(2, 3, 65), None], ids=("short-rows", "pipelined-rows")
+)
+def test_composite_bias_and_device_scalar(target, shape, tmp_path):
     def fn(a, b, bias, scale):
         return torch.relu((a - b) * scale + bias + 0.125)
 
-    shape = (2, 3, 65)
+    pipelined = shape is None
+    if pipelined:
+        cores = torch.npu.get_device_properties(
+            torch.npu.current_device()
+        ).vector_core_num
+        shape = (cores, 3, 1025)
     inputs = (
         _tensor(shape),
         _tensor(shape),
@@ -208,6 +220,33 @@ def test_composite_bias_and_device_scalar(target, tmp_path):
         torch.tensor(0.25, device="npu", dtype=torch.float32),
     )
     _check(fn, inputs, target, tmp_path)
+    if pipelined:
+        source = (tmp_path / "kernel_0.py").read_text()
+        assert f'T.alloc_shared(({TileLangKernel.max_tile_size},), "float32")' in source
+        assert "T.Pipelined(" in source
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("width", (65, 1024))
+def test_bias_reuse_across_pipelined_rows(target, width, tmp_path):
+    cores = torch.npu.get_device_properties(torch.npu.current_device()).vector_core_num
+    shape = (2 * cores + 1, width)
+    # Reuse a full or padded bias tile over multiple rows on each core.
+    # Per-row tail initialization must not erase the invariant bias values.
+    inputs = (
+        _tensor(shape),
+        _tensor(shape),
+        _tensor((width,)),
+        torch.tensor(0.7, device="npu", dtype=torch.float32),
+    )
+
+    def fn(a, residual, bias, scale):
+        return torch.relu((a + residual + bias) * scale) * 0.5 + residual
+
+    compiled = _check(fn, inputs, target, tmp_path)
+    inputs[2].add_(0.5)
+    inputs[3].fill_(0.25)
+    torch.testing.assert_close(compiled(*inputs).cpu(), fn(*inputs).cpu())
 
 
 @pytest.mark.parametrize("target", TARGETS)
