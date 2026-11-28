@@ -190,17 +190,14 @@ wheels = [
 
 [[package]]
 name = "ptoas"
-version = "0.72"
-source = { url = "https://github.com/hw-native-sys/PTOAS/releases/download/v0.72/ptoas-0.72-cp312-cp312-manylinux_2_34_x86_64.whl" }
+version = "0.76"
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "numpy" },
 ]
 wheels = [
-    { url = "https://github.com/hw-native-sys/PTOAS/releases/download/v0.72/ptoas-0.72-cp312-cp312-manylinux_2_34_x86_64.whl", hash = "sha256:828a968c08756a325fe601fa35d7823d541356948d1dd5c4ea23eab938271593" },
+    { url = "https://files.pythonhosted.org/packages/81/99/2272e8130b60c36a368a50d6cd4d136fa17be97261934276675056c6ba92/ptoas-0.76-cp312-cp312-manylinux_2_34_x86_64.whl", hash = "sha256:ad7ab65055a9c14e3bceaa32a15be5a55254d0509f1f5429bcbc743e83ebdfa1", size = 31380544, upload-time = "2026-11-17T08:55:19.464Z" },
 ]
-
-[package.metadata]
-requires-dist = [{ name = "numpy" }]
 
 [[package]]
 name = "pybind11"
@@ -393,7 +390,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "ptoas", url = "https://github.com/hw-native-sys/PTOAS/releases/download/v0.72/ptoas-0.72-cp312-cp312-manylinux_2_34_x86_64.whl" },
+    { name = "ptoas", specifier = "==0.76" },
     { name = "tilelang", editable = "../tilelang-pto-local" },
     { name = "torch", specifier = "==2.14.0+cpu", index = "https://download.pytorch.org/whl/cpu" },
     { name = "torch-npu", specifier = "==2.14.0", index = "https://ascend.devcloud.huaweicloud.com/pypi/simple/" },

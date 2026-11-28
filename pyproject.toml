@@ -3,7 +3,7 @@ name = "tilelang-compile-npu"
 version = "0.1.0"
 requires-python = ">=3.12,<3.13"
 dependencies = [
-    "ptoas==0.72",
+    "ptoas==0.76",
     "tilelang",
     "torch==2.14.0+cpu",
     "torch-npu==2.14.0",
@@ -23,7 +23,6 @@ torch = { index = "pytorch-cpu" }
 torch-npu = { index = "ascend-torch" }
 tilelang = { path = "../tilelang-pto-local", editable = true }
 triton-ascend = { index = "ascend" }
-ptoas = { url = "https://github.com/hw-native-sys/PTOAS/releases/download/v0.72/ptoas-0.72-cp312-cp312-manylinux_2_34_x86_64.whl" }
 
 [[tool.uv.index]]
 name = "ascend"
