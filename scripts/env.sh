@@ -10,7 +10,6 @@ if [[ ! -f "$_tlcn_venv/bin/activate" ]]; then
   echo "Missing environment: $_tlcn_venv; run scripts/bootstrap.sh first" >&2
   return 1
 fi
-unset PYTHONPATH PYTHONHOME
 source "$_tlcn_venv/bin/activate"
 export UV_PROJECT_ENVIRONMENT="$_tlcn_venv"
 export TORCHINDUCTOR_COMPILE_THREADS=1

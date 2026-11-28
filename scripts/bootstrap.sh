@@ -13,7 +13,7 @@ if [[ -f "$environment/pyvenv.cfg" ]] && grep -qi 'include-system-site-packages 
   mkdir -p "$project_root/tmp/environment-backups"
   mv -- "$environment" "$project_root/tmp/environment-backups/$(basename "$environment")-$(date +%Y%m%d%H%M%S)"
 fi
-unset PYTHONPATH PYTHONHOME VIRTUAL_ENV
+unset PYTHONHOME VIRTUAL_ENV
 export UV_PROJECT_ENVIRONMENT="$environment"
 # TileLang keeps its existing native build through an isolated PEP 660 install.
 # Its build-system installs its own build tools; this project's dev group does
