@@ -1,0 +1,215 @@
+{
+  "dtype": "float32",
+  "seed": 20261124,
+  "parameters": {
+    "chain_scale": 0.5
+  },
+  "cases": [
+    {
+      "name": "add_n1024",
+      "model": "add",
+      "input_shapes": [
+        [
+          1024
+        ],
+        [
+          1024
+        ]
+      ]
+    },
+    {
+      "name": "add_n1025",
+      "model": "add",
+      "input_shapes": [
+        [
+          1025
+        ],
+        [
+          1025
+        ]
+      ]
+    },
+    {
+      "name": "add_n1048576",
+      "model": "add",
+      "input_shapes": [
+        [
+          1048576
+        ],
+        [
+          1048576
+        ]
+      ]
+    },
+    {
+      "name": "sub_n1024",
+      "model": "sub",
+      "input_shapes": [
+        [
+          1024
+        ],
+        [
+          1024
+        ]
+      ]
+    },
+    {
+      "name": "sub_n1025",
+      "model": "sub",
+      "input_shapes": [
+        [
+          1025
+        ],
+        [
+          1025
+        ]
+      ]
+    },
+    {
+      "name": "sub_n1048576",
+      "model": "sub",
+      "input_shapes": [
+        [
+          1048576
+        ],
+        [
+          1048576
+        ]
+      ]
+    },
+    {
+      "name": "mul_n1024",
+      "model": "mul",
+      "input_shapes": [
+        [
+          1024
+        ],
+        [
+          1024
+        ]
+      ]
+    },
+    {
+      "name": "mul_n1025",
+      "model": "mul",
+      "input_shapes": [
+        [
+          1025
+        ],
+        [
+          1025
+        ]
+      ]
+    },
+    {
+      "name": "mul_n1048576",
+      "model": "mul",
+      "input_shapes": [
+        [
+          1048576
+        ],
+        [
+          1048576
+        ]
+      ]
+    },
+    {
+      "name": "relu_n1024",
+      "model": "relu",
+      "input_shapes": [
+        [
+          1024
+        ]
+      ]
+    },
+    {
+      "name": "relu_n1025",
+      "model": "relu",
+      "input_shapes": [
+        [
+          1025
+        ]
+      ]
+    },
+    {
+      "name": "relu_n1048576",
+      "model": "relu",
+      "input_shapes": [
+        [
+          1048576
+        ]
+      ]
+    },
+    {
+      "name": "chain_n1024",
+      "model": "chain",
+      "input_shapes": [
+        [
+          1024
+        ],
+        [
+          1024
+        ]
+      ]
+    },
+    {
+      "name": "chain_n1025",
+      "model": "chain",
+      "input_shapes": [
+        [
+          1025
+        ],
+        [
+          1025
+        ]
+      ]
+    },
+    {
+      "name": "chain_n1048576",
+      "model": "chain",
+      "input_shapes": [
+        [
+          1048576
+        ],
+        [
+          1048576
+        ]
+      ]
+    },
+    {
+      "name": "bias_chain_2x3x65",
+      "model": "chain",
+      "input_shapes": [
+        [
+          2,
+          3,
+          65
+        ],
+        [
+          65
+        ]
+      ]
+    },
+    {
+      "name": "fusion_bias_2x3x65",
+      "model": "fusion",
+      "input_shapes": [[2, 3, 65], [65], []],
+      "realize_pointwise": true,
+      "expected_scheduler_nodes": 3
+    },
+    {
+      "name": "fusion_n1048576",
+      "model": "fusion",
+      "input_shapes": [[1048576], [1048576], []],
+      "realize_pointwise": true,
+      "expected_scheduler_nodes": 3
+    },
+    {
+      "name": "fusion_outputs_n1025",
+      "model": "fusion_outputs",
+      "input_shapes": [[1025], [1025], []],
+      "realize_pointwise": true,
+      "expected_scheduler_nodes": 3
+    }
+  ]
+}
