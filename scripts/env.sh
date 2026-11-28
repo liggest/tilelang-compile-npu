@@ -13,11 +13,6 @@ fi
 unset PYTHONPATH PYTHONHOME
 source "$_tlcn_venv/bin/activate"
 export UV_PROJECT_ENVIRONMENT="$_tlcn_venv"
-export ASCEND_HOME_PATH="${ASCEND_HOME_PATH:-/usr/local/Ascend/ascend-toolkit/latest}"
-export PATH="$ASCEND_HOME_PATH/bin:$PATH"
-# Python and the pinned PTOAS release take precedence over CANN tools.
-export PATH="$_tlcn_venv/bin:$PATH"
-export LD_LIBRARY_PATH="$ASCEND_HOME_PATH/lib64:${LD_LIBRARY_PATH:-}"
 export TORCHINDUCTOR_COMPILE_THREADS=1
 export TORCH_WARM_POOL=0
 unset _tlcn_root _tlcn_venv
