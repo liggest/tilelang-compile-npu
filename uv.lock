@@ -322,7 +322,8 @@ wheels = [
 
 [[package]]
 name = "tilelang"
-source = { editable = "../tilelang-pto-local" }
+version = "0.1.16"
+source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "apache-tvm-ffi" },
     { name = "cloudpickle" },
@@ -335,36 +336,10 @@ dependencies = [
     { name = "typing-extensions" },
     { name = "z3-solver" },
 ]
-
-[package.metadata]
-requires-dist = [
-    { name = "apache-tvm-ffi", specifier = ">=0.1.11,<0.1.13" },
-    { name = "cloudpickle" },
-    { name = "matplotlib", marker = "extra == 'vis'" },
-    { name = "ml-dtypes" },
-    { name = "ml-dtypes", marker = "extra == 'fp4'", specifier = ">=0.5.1" },
-    { name = "numpy", specifier = ">=1.23.5" },
-    { name = "nvidia-cuda-cccl", marker = "platform_machine == 'ARM64' and sys_platform == 'win32' and extra == 'nvcc'", specifier = ">=13.3.4.1.2rc1,<13.5" },
-    { name = "nvidia-cuda-cccl", marker = "(platform_machine != 'ARM64' and extra == 'nvcc') or (sys_platform != 'win32' and extra == 'nvcc')", specifier = ">=13.0.50" },
-    { name = "nvidia-cuda-nvcc", marker = "platform_machine == 'ARM64' and sys_platform == 'win32' and extra == 'nvcc'", specifier = ">=13.4.46rc1,<13.5" },
-    { name = "nvidia-cuda-nvcc", marker = "(platform_machine != 'ARM64' and extra == 'nvcc') or (sys_platform != 'win32' and extra == 'nvcc')", specifier = ">=13.0.48" },
-    { name = "nvidia-cuda-nvrtc", marker = "platform_machine == 'ARM64' and sys_platform == 'win32' and extra == 'nvcc'", specifier = ">=13.4.46rc1,<13.5" },
-    { name = "nvidia-cuda-nvrtc", marker = "platform_machine != 'ARM64' and sys_platform == 'win32' and extra == 'nvcc'", specifier = ">=13" },
-    { name = "nvidia-curand", marker = "platform_machine == 'ARM64' and sys_platform == 'win32' and extra == 'nvcc'", specifier = ">=10.4.4.46rc1,<10.5" },
-    { name = "nvidia-curand", marker = "platform_machine != 'ARM64' and sys_platform == 'win32' and extra == 'nvcc'", specifier = ">=10.4" },
-    { name = "psutil" },
-    { name = "setuptools", marker = "sys_platform == 'darwin'" },
-    { name = "torch" },
-    { name = "torch", marker = "sys_platform == 'darwin'", specifier = ">=2.4" },
-    { name = "torch", marker = "platform_machine != 'ARM64' and sys_platform == 'win32' and extra == 'nvcc'", index = "https://download.pytorch.org/whl/cu130", conflict = { package = "tilelang", extra = "nvcc" } },
-    { name = "torch", marker = "(platform_machine == 'ARM64' and extra == 'nvcc') or (sys_platform != 'win32' and extra == 'nvcc')" },
-    { name = "torch-c-dlpack-ext", marker = "(python_full_version < '3.14' and platform_machine != 'ARM64') or (python_full_version < '3.14' and sys_platform != 'win32')" },
-    { name = "tqdm", specifier = ">=4.62.3" },
-    { name = "typing-extensions", specifier = ">=4.10.0" },
-    { name = "z3-solver", marker = "platform_machine != 'ARM64' or sys_platform != 'win32'", specifier = ">=4.13.0,<4.15.5" },
-    { name = "z3-solver", marker = "platform_machine == 'ARM64' and sys_platform == 'win32'", specifier = ">=4.15.8,<4.16" },
+sdist = { url = "https://files.pythonhosted.org/packages/f1/8d/a118d6bf69c1080362d8a672efde431c7b150fffbd78b3cacc0aef995eb9/tilelang-0.1.16.tar.gz", hash = "sha256:d742f040d2bc310b94882cf08981225501acadd166fdccd0c86f308fdfcfbb71", size = 94029354, upload-time = "2026-11-27T09:07:27.259Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/aa/1c/22ee23be4c4f0459a9fc6c53c9e50355c8da2e7e249dfbb258f06cff3b8b/tilelang-0.1.16-cp39-abi3-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:26c190bbe2a65fd5702644e9ee18864ae1cef155f3333209f893b43e032895a5", size = 51598977, upload-time = "2026-11-27T09:07:07.657Z" },
 ]
-provides-extras = ["fp4", "vis", "nvcc"]
 
 [[package]]
 name = "tilelang-compile-npu"
@@ -391,7 +366,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "ptoas", specifier = "==0.76" },
-    { name = "tilelang", editable = "../tilelang-pto-local" },
+    { name = "tilelang", specifier = ">=0.1.16" },
     { name = "torch", specifier = "==2.14.0+cpu", index = "https://download.pytorch.org/whl/cpu" },
     { name = "torch-npu", specifier = "==2.14.0", index = "https://ascend.devcloud.huaweicloud.com/pypi/simple/" },
     { name = "triton-ascend", marker = "extra == 'triton'", specifier = "==3.6.0.post2", index = "https://mirrors.huaweicloud.com/ascend/repos/pypi" },

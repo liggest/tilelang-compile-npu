@@ -4,7 +4,7 @@ version = "0.1.0"
 requires-python = ">=3.12,<3.13"
 dependencies = [
     "ptoas==0.76",
-    "tilelang",
+    "tilelang>=0.1.16",
     "torch==2.14.0+cpu",
     "torch-npu==2.14.0",
 ]
@@ -21,7 +21,6 @@ build-backend = "setuptools.build_meta"
 [tool.uv.sources]
 torch = { index = "pytorch-cpu" }
 torch-npu = { index = "ascend-torch" }
-tilelang = { path = "../tilelang-pto-local", editable = true }
 triton-ascend = { index = "ascend" }
 
 [[tool.uv.index]]
@@ -51,9 +50,6 @@ dev = [
     "pytest>=8.3.2,<9",
     "ruff==0.16.8",
 ]
-
-[tool.uv.config-settings-package]
-tilelang = { "wheel.cmake" = "false", "wheel.platlib" = "true", "editable.rebuild" = "false" }
 
 [tool.setuptools.packages.find]
 where = ["src"]
