@@ -67,3 +67,34 @@ def test_measurement_keeps_slow_samples(monkeypatch):
         assert len(values["samples"]) == 30
         assert max(values["samples"]) == 1_000_000.0
         assert values["median"] == 1000.0
+
+
+def test_compile_cases_does_not_reload_triton_after_tilelang(monkeypatch, tmp_path):
+    paired = load_benchmark()
+    prepared = [
+        {
+            "case": {"name": name},
+            "model": object(),
+            "inputs": [],
+            "reference": object(),
+            "functions": {},
+            "dispatch_checks": [],
+        }
+        for name in ("add_n1024", "mul_n1024")
+    ]
+    compiled = []
+
+    def compile_variant(torch, model, inputs, target, case, directory, reference):
+        if target == "triton" and any(t != "triton" for t, _ in compiled):
+            raise RuntimeError("duplicate registrations for aten.erfc.default")
+        compiled.append((target, case["name"]))
+        return (target, case["name"]), lambda: None
+
+    monkeypatch.setattr(paired, "compile_variant", compile_variant)
+    paired.compile_cases(None, prepared, tmp_path)
+    assert len(compiled) == 6
+    for item in prepared:
+        assert list(item["functions"]) == ["triton", "ascend", "pto"]
+        assert len(item["dispatch_checks"]) == 3
+        for target, value in item["functions"].items():
+            assert value == (target, item["case"]["name"])

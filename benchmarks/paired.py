@@ -133,6 +133,26 @@ def compile_variant(torch, model, inputs, target, case, directory, reference):
     return compiled, verify_dispatch
 
 
+def compile_cases(torch, prepared, artifacts):
+    # Switching back to Triton repeats non-idempotent torch_npu registrations.
+    # Compile every case for one backend before selecting the next backend.
+    for target in ("triton", "ascend", "pto"):
+        for item in prepared:
+            case = item["case"]
+            compiled, verify = compile_variant(
+                torch,
+                item["model"],
+                item["inputs"],
+                target,
+                case,
+                artifacts / case["name"] / target,
+                item["reference"],
+            )
+            item["functions"][target] = compiled
+            item["dispatch_checks"].append(verify)
+            print(f"Compiled {target}: {case['name']}", flush=True)
+
+
 def measure(torch, functions, inputs, *, residual=False):
     from torch.utils.benchmark import Timer
 
@@ -257,29 +277,29 @@ def main(argv=None):
                 )
             reference = tree_map(lambda tensor: tensor.cpu(), model(*inputs))
             functions = {"eager": model} if residual else {}
-            dispatch_checks = []
-            for target in ("triton", "ascend", "pto"):
-                functions[target], verify = compile_variant(
-                    torch,
-                    model,
-                    inputs,
-                    target,
-                    case,
-                    artifacts / case["name"] / target,
-                    reference,
-                )
-                dispatch_checks.append(verify)
-            prepared.append((case, functions, inputs, dispatch_checks))
-            print(f"Compiled {case['name']}", flush=True)
+            prepared.append(
+                {
+                    "case": case,
+                    "model": model,
+                    "inputs": inputs,
+                    "reference": reference,
+                    "functions": functions,
+                    "dispatch_checks": [],
+                }
+            )
+        compile_cases(torch, prepared, artifacts)
         import tilelang
 
         report["versions"]["tilelang"] = tilelang.__version__
-        labels = list(prepared[0][1])
+        labels = list(prepared[0]["functions"])
         print("| case | " + " | ".join(labels) + " |")
         print("| --- | " + " | ".join("---:" for _ in labels) + " |")
-        for case, functions, inputs, dispatch_checks in prepared:
-            result = measure(torch, functions, inputs, residual=residual)
-            for verify in dispatch_checks:
+        for item in prepared:
+            case = item["case"]
+            result = measure(
+                torch, item["functions"], item["inputs"], residual=residual
+            )
+            for verify in item["dispatch_checks"]:
                 verify()
             report["results"][case["name"]] = result
             compare.write_json(args.output, report)
