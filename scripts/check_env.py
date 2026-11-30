@@ -13,7 +13,7 @@ from pathlib import Path
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--profile", choices=("tilelang", "both"), required=True)
+    parser.add_argument("--profile", choices=("default", "both"), default="default")
     args = parser.parse_args()
     assert sys.version_info[:2] == (3, 12), sys.version
     assert sys.prefix != sys.base_prefix, "A virtual environment is required"
