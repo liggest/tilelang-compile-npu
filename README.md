@@ -4,28 +4,22 @@
 
 ## 安装
 
-当前验证环境为 Linux x86_64、Python 3.12、Ascend 950PR 和 CANN 9.2.0。PTOAS 的固定 wheel 要求 glibc 2.34 或更新版本。
+当前验证环境为 Linux x86_64、Python 3.12、Ascend 950PR 和 CANN 9.2.0。系统需准备好驱动和 CANN；Python 依赖由 uv 安装。PTOAS wheel 要求 glibc 2.34 或更新版本。
 
-在已激活的 Python 3.12 虚拟环境中，先安装 PyTorch 和 torch_npu：
-
-```bash
-python -m pip install torch==2.14.0+cpu --index-url https://download.pytorch.org/whl/cpu
-python -m pip install torch-npu==2.14.0 --extra-index-url https://ascend.devcloud.huaweicloud.com/pypi/simple/
-```
-
-然后在同一环境中安装本地构建的 TileLang，需要支持 `ascend` 和 `pto` target。
-
-安装本项目：
+在已加载 CANN 环境的 shell 中运行：
 
 ```bash
 git clone https://github.com/liggest/tilelang-compile-npu.git
 cd tilelang-compile-npu
-python -m pip install -e .
+uv sync --locked
+source scripts/env.sh
 ```
 
-PTOAS 依赖固定为 PyPI 的 `ptoas==0.76`。
+默认环境为 `.venv`，包含项目、运行依赖和开发工具。TileLang、PTOAS 使用 PyPI wheel，PyTorch 和 torch_npu 的下载索引已在 `pyproject.toml` 中配置。
 
-Triton-Ascend 是可选依赖，只有运行对照测试时才需要。安装和编译器适配方法见 [scripts/README.md](scripts/README.md)。
+依赖声明为 `tilelang>=0.1.16`，当前锁文件记录已验证的 `0.1.16`；PTOAS 固定为 `0.76`。
+
+Triton-Ascend 是可选的对照后端，安装方式见 [scripts/README.md](scripts/README.md#triton-对照环境)。
 
 ## 使用示例
 
@@ -79,11 +73,7 @@ python examples/pointwise.py --target pto --width 65
 
 更多样例及参数见 [examples/README.md](examples/README.md)。含 Triton 的环境还需注意 [C++20 启动方式](scripts/README.md#triton-对照环境)。
 
-安装测试与开发工具（需要 uv）：
-
-```bash
-uv pip install --group dev
-```
+`uv sync` 已安装测试和开发工具，可直接运行：
 
 ```bash
 # 不执行 NPU 计算的测试

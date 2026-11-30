@@ -2,7 +2,7 @@
 
 比较 Triton-Ascend、TileLang/Ascend 和 TileLang/PTO，测试前需在同一环境中[安装这三个后端](../scripts/README.md#triton-对照环境)。以下命令从仓库根目录运行。
 
-测试环境使用 Ascend 950PR、CANN 9.2.0、PyTorch/torch_npu 2.14.0、Triton-Ascend 3.6.0.post2、TileLang `7536ea47` 和 PTOAS 0.76。耗时单位为 µs，越小越好；整体耗时包括一次调用及同步等待完成。
+以下记录使用 Ascend 950PR、CANN 9.2.0、PyTorch/torch_npu 2.14.0、Triton-Ascend 3.6.0.post2、TileLang 0.1.16 和 PTOAS 0.76。耗时单位为 µs，越小越好；整体耗时包括一次调用及同步等待完成。
 
 ## 逐元素计算与融合
 
@@ -17,25 +17,25 @@ bash scripts/with_triton_compiler.sh python benchmarks/paired.py \
 
 | 用例 | Triton | TileLang/Ascend | TileLang/PTO |
 | --- | ---: | ---: | ---: |
-| add_n1024 | 26.09 | 25.21 | 24.77 |
-| add_n1025 | 28.77 | 26.34 | 26.25 |
-| add_n1048576 | 30.19 | 25.76 | 25.89 |
-| sub_n1024 | 27.05 | 25.30 | 24.99 |
-| sub_n1025 | 27.05 | 24.74 | 25.01 |
-| sub_n1048576 | 29.12 | 23.52 | 23.51 |
-| mul_n1024 | 27.59 | 24.58 | 25.08 |
-| mul_n1025 | 30.85 | 29.78 | 29.66 |
-| mul_n1048576 | 28.82 | 23.45 | 23.52 |
-| relu_n1024 | 26.34 | 24.96 | 24.63 |
-| relu_n1025 | 26.57 | 24.14 | 23.92 |
-| relu_n1048576 | 26.14 | 23.81 | 23.83 |
-| chain_n1024 | 26.57 | 25.70 | 25.42 |
-| chain_n1025 | 27.58 | 26.02 | 26.38 |
-| chain_n1048576 | 28.38 | 24.65 | 24.39 |
-| bias_chain_2x3x65 | 24.98 | 24.30 | 24.50 |
-| fusion_bias_2x3x65 | 26.80 | 26.15 | 25.74 |
-| fusion_n1048576 | 29.76 | 25.17 | 25.56 |
-| fusion_outputs_n1025 | 28.03 | 26.18 | 26.11 |
+| add_n1024 | 26.80 | 23.35 | 23.26 |
+| add_n1025 | 26.09 | 23.68 | 23.37 |
+| add_n1048576 | 30.50 | 24.54 | 24.32 |
+| sub_n1024 | 26.21 | 23.39 | 23.32 |
+| sub_n1025 | 26.31 | 23.45 | 23.07 |
+| sub_n1048576 | 29.18 | 23.10 | 23.73 |
+| mul_n1024 | 27.04 | 23.17 | 23.46 |
+| mul_n1025 | 27.51 | 23.32 | 23.55 |
+| mul_n1048576 | 29.67 | 23.03 | 23.29 |
+| relu_n1024 | 25.27 | 22.75 | 23.06 |
+| relu_n1025 | 26.88 | 23.83 | 23.66 |
+| relu_n1048576 | 27.96 | 22.77 | 23.21 |
+| chain_n1024 | 28.07 | 23.13 | 23.26 |
+| chain_n1025 | 25.97 | 23.52 | 23.77 |
+| chain_n1048576 | 29.17 | 23.17 | 23.23 |
+| bias_chain_2x3x65 | 25.70 | 22.94 | 23.13 |
+| fusion_bias_2x3x65 | 26.13 | 23.88 | 23.73 |
+| fusion_n1048576 | 29.98 | 23.59 | 23.63 |
+| fusion_outputs_n1025 | 28.48 | 25.04 | 25.08 |
 
 `n` 后的数字为输入长度。`chain` 计算 `relu((a + b) * 0.5)`；`fusion` 计算 `relu((a + bias) * multiplier)`，`fusion_outputs` 还返回中间的加法结果。带 `2x3x65` 的用例使用该形状的输入和长度为 65 的 bias。
 
@@ -63,10 +63,10 @@ bash scripts/with_triton_compiler.sh python benchmarks/paired.py \
 
 | 执行方式 | 整体耗时 |
 | --- | ---: |
-| eager | 60.86 |
-| Triton | 42.32 |
-| TileLang/Ascend | 35.48 |
-| TileLang/PTO | 35.17 |
+| eager | 62.20 |
+| Triton | 37.71 |
+| TileLang/Ascend | 31.62 |
+| TileLang/PTO | 31.22 |
 
 两组测试都复用输入，保留所有样本，不主动清理 L2。JSON 中包含原始耗时和统计结果；对应的 `.artifacts/` 目录保存生成的调用代码、kernel 源码和融合记录。
 

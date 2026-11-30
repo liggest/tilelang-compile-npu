@@ -1,56 +1,67 @@
 # 环境与辅助脚本
 
-以下命令从仓库根目录执行。主要安装方式见[项目 README](../README.md#安装)，使用 CANN 9.2.0 和本地构建安装的 TileLang。
+以下命令从仓库根目录执行，使用已配置的 CANN 9.2.0 环境。Python 依赖由 `pyproject.toml` 和 `uv.lock` 管理，默认安装 PyPI TileLang。
+
+## 默认环境
+
+```bash
+uv sync --locked
+source scripts/env.sh
+python scripts/check_env.py
+```
+
+`uv sync` 创建标准的 `.venv`，自动安装运行依赖、pytest 和 Ruff。`env.sh` 激活该环境，优先使用虚拟环境里的 Python 包，同时保留 CANN 的搜索路径。
+
+更新 TileLang 的锁定版本：
+
+```bash
+uv lock --upgrade-package tilelang
+uv sync --locked
+```
 
 ## 文件用途与用法
 
 | 文件 | 用途 | 用法 |
 | --- | --- | --- |
-| [bootstrap.sh](bootstrap.sh) | 用 uv 创建或同步项目虚拟环境，并检查依赖 | `bash scripts/bootstrap.sh tilelang` 或 `bash scripts/bootstrap.sh both` |
-| [env.sh](env.sh) | 激活对应的项目虚拟环境 | `source scripts/env.sh tilelang` 或 `source scripts/env.sh both` |
-| [check_env.py](check_env.py) | 检查 Python 版本、虚拟环境隔离、包来源及 Triton 文件是否被覆盖，不执行 NPU 计算 | `python scripts/check_env.py --profile tilelang` 或 `--profile both` |
-| [capture_manifest.py](capture_manifest.py) | 保存 Python、依赖、工具链和环境变量信息，便于对照实验环境 | `python scripts/capture_manifest.py --output tmp/environment.json` |
-| [with_triton_compiler.sh](with_triton_compiler.sh) | 为一条命令临时指定支持 C++20 的 Triton 编译器 | `bash scripts/with_triton_compiler.sh python examples/minimal_add.py` |
-| [triton-cxx20](triton-cxx20) | 在编译参数末尾追加 `-std=c++20`，由上一个脚本调用 | 通常无需单独运行 |
+| [bootstrap.sh](bootstrap.sh) | 按锁文件准备环境并检查包来源 | `bash scripts/bootstrap.sh`，或指定 `both` |
+| [env.sh](env.sh) | 激活项目环境，保留 CANN 配置 | `source scripts/env.sh`，或指定 `both` |
+| [check_env.py](check_env.py) | 检查 Python、包来源和 Triton 编译器文件 | `python scripts/check_env.py` 或 `--profile both` |
+| [capture_manifest.py](capture_manifest.py) | 保存 Python、依赖、工具链和环境信息 | `python scripts/capture_manifest.py --output tmp/environment.json` |
+| [with_triton_compiler.sh](with_triton_compiler.sh) | 为一条命令指定支持 C++20 的 Triton 编译器 | `bash scripts/with_triton_compiler.sh python examples/minimal_add.py` |
+| [triton-cxx20](triton-cxx20) | 追加 `-std=c++20`，由上一个脚本调用 | 通常无需单独运行 |
 
-`capture_manifest.py` 加上 `--devices` 会查询 NPU 是否可用及设备数量；不指定 `--output` 时将 JSON 打印到终端。
+`capture_manifest.py --devices` 还会查询 NPU 是否可用及设备数量；省略 `--output` 时将 JSON 打印到终端。
 
-## 使用 uv 环境脚本
+## 独立环境
 
-这组脚本提供两个互相独立的虚拟环境：
+`bootstrap.sh` 和 `env.sh` 提供两种环境：
 
-| 参数 | 虚拟环境 | 包含 Triton-Ascend |
+| 参数 | 虚拟环境 | 用途 |
 | --- | --- | --- |
-| `tilelang` | `.venv-tilelang` | 否 |
-| `both` | `.venv-both` | 是，用于后端对照 |
+| 无参数或 `default` | `.venv` | 默认环境，与直接运行 uv 一致 |
+| `both` | `.venv-both` | 包含 Triton-Ascend 的对照环境 |
 
-`bootstrap.sh` 根据 `pyproject.toml` 和 `uv.lock` 安装，复用已有的 TileLang C++ 构建，不负责首次构建 TileLang。使用前，请把 `tool.uv.sources.tilelang` 配置为自己的本地源码位置；配置变更后运行 `uv lock` 更新锁文件。
+例如：
 
 ```bash
-bash scripts/bootstrap.sh tilelang
-source scripts/env.sh tilelang
-python scripts/check_env.py --profile tilelang
+bash scripts/bootstrap.sh
+source scripts/env.sh
 ```
 
-`both` 环境将上述参数替换为 `both`。额外的 uv 参数可追加在 profile 后，例如 `bash scripts/bootstrap.sh both --offline`，但离线运行需要完整的包缓存。
-
-`env.sh` 用 `source` 加载，沿用当前 shell 的 CANN 环境。使用 pip 安装时，也可以继续使用自己的虚拟环境。
+uv 参数可追加在环境名后，例如 `bash scripts/bootstrap.sh default --offline`。离线安装需要已有包缓存。
 
 ## Triton 对照环境
 
-可以用 `bootstrap.sh both` 准备，也可以在已有环境中安装可选依赖：
+用以下命令准备和激活独立的对照环境：
 
 ```bash
-python -m pip install -e '.[triton]' \
-  --extra-index-url https://mirrors.huaweicloud.com/ascend/repos/pypi
-python -m pip install --force-reinstall --no-deps triton-ascend==3.6.0.post2 \
-  --index-url https://mirrors.huaweicloud.com/ascend/repos/pypi
-python scripts/check_env.py --profile both
+bash scripts/bootstrap.sh both
+source scripts/env.sh both
 ```
 
-Triton 和 Triton-Ascend 会安装到相同的 Python 包目录，最后重装 Triton-Ascend 是为了保留昇腾版编译器。`bootstrap.sh both` 已包含这一步。
+脚本自动安装可选的 `triton` 依赖。Triton 和 Triton-Ascend 共用 Python 包目录，脚本会最后重装 Triton-Ascend，确保使用昇腾版编译器。
 
-当前 Triton launcher 使用的 PyTorch 头文件需要 C++20。使用以下方式运行样例、测试或 benchmark：
+当前 Triton launcher 使用的 PyTorch 头文件需要 C++20。运行样例、测试或 benchmark 时使用：
 
 ```bash
 bash scripts/with_triton_compiler.sh python examples/minimal_add.py --target pto
@@ -58,4 +69,4 @@ TLCN_RUN_NPU=1 bash scripts/with_triton_compiler.sh \
   python -m pytest -q -m npu
 ```
 
-适配只作用于该子进程，不改 TileLang 的设备编译器。默认使用 `/usr/bin/clang++`，如需更换，可通过 `TLCN_TRITON_CXX` 指定兼容的 C++20 编译器。
+默认编译器为 `/usr/bin/clang++`，可用 `TLCN_TRITON_CXX` 指定其它兼容的 C++20 编译器。该设置只作用于当前命令。
