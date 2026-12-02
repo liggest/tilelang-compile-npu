@@ -51,7 +51,16 @@ def test_native_loader_registers_codegen(monkeypatch):
     monkeypatch.setattr(
         common, "custom_backend_passes", common.custom_backend_passes.copy()
     )
-    monkeypatch.setattr(cpp_utils, "DEVICE_TO_ATEN", cpp_utils.DEVICE_TO_ATEN.copy())
+    monkeypatch.setattr(
+        common,
+        "custom_backend_codegen_configs",
+        common.custom_backend_codegen_configs.copy(),
+    )
+    native_config = common.get_custom_backend_config_for_device("npu")
+    if hasattr(cpp_utils, "DEVICE_TO_ATEN"):
+        monkeypatch.setattr(
+            cpp_utils, "DEVICE_TO_ATEN", cpp_utils.DEVICE_TO_ATEN.copy()
+        )
     monkeypatch.setattr(scheduler, "has_triton", lambda: False)
     monkeypatch.setattr(_triton, "has_triton", lambda: False)
     monkeypatch.setattr(
@@ -62,7 +71,10 @@ def test_native_loader_registers_codegen(monkeypatch):
     npu_inductor._load_backend()
     assert common.get_scheduling_for_device("npu") is TileLangScheduling
     assert common.get_wrapper_codegen_for_device("npu", False) is TileLangWrapperCodeGen
-    assert cpp_utils.DEVICE_TO_ATEN["npu"] == "at::kPrivateUse1"
+    if hasattr(cpp_utils, "DEVICE_TO_ATEN"):
+        assert cpp_utils.DEVICE_TO_ATEN["npu"] == "at::kPrivateUse1"
+    if native_config is not None:
+        assert common.get_custom_backend_config_for_device("npu") is native_config
     assert scheduler.has_triton()
     monkeypatch.setenv("TORCHINDUCTOR_NPU_BACKEND", "default")
     assert not scheduler.has_triton()
@@ -70,7 +82,68 @@ def test_native_loader_registers_codegen(monkeypatch):
     assert scheduler.has_triton()
 
 
+def test_triton_reload_replaces_only_its_own_erfc_decomposition(monkeypatch):
+    import torch_npu._inductor as npu_inductor
+    from torch._inductor import decomposition
+
+    from tilelang_compile_npu.loader import install_triton_reload_workaround
+
+    erfc = torch.ops.aten.erfc.default
+    erfc_out = torch.ops.aten.erfc.out
+
+    def stale(x):
+        return x
+
+    stale.__module__ = "torch_npu._inductor.decomposition"
+    stale.__qualname__ = "_register_triton_decompositions.<locals>.erfc"
+
+    def user_decomposition(x):
+        return x
+
+    def replacement(x):
+        return x
+
+    seen = []
+    table = {erfc: stale, erfc_out: stale}
+    monkeypatch.setattr(decomposition, "decompositions", table)
+
+    def native_loader():
+        seen.append((table.get(erfc), table.get(erfc_out)))
+        table.setdefault(erfc, replacement)
+        table.setdefault(erfc_out, replacement)
+
+    loaders = {"default": native_loader}
+    monkeypatch.setattr(npu_inductor, "_load_triton_backend", native_loader)
+    monkeypatch.setattr(npu_inductor, "_BACKEND_LOADERS", loaders)
+    install_triton_reload_workaround(npu_inductor)
+    loaders["default"]()
+    assert seen == [(None, None)]
+    assert table[erfc] is table[erfc_out] is replacement
+
+    table[erfc_out] = user_decomposition
+    loaders["default"]()
+    assert seen[-1] == (replacement, user_decomposition)
+    assert table[erfc_out] is user_decomposition
+
+
+def test_install_leaves_newer_native_loader_intact(monkeypatch):
+    import torch_npu
+    from torch_npu import _inductor as npu_inductor
+
+    native = npu_inductor._load_triton_backend
+    loaders = {"default": native}
+    monkeypatch.setattr(torch_npu, "__version__", "2.15.0")
+    monkeypatch.setattr(npu_inductor, "_BACKEND_LOADERS", loaders)
+
+    tlcn.install()
+
+    assert loaders["default"] is native
+    assert "tilelang" in loaders
+
+
 def test_options_are_per_compile_and_restore_after_scope():
+    from torch._inductor.codegen import common
+
     from tilelang_compile_npu.scheduling import TileLangScheduling
 
     tlcn.install()
@@ -85,7 +158,8 @@ def test_options_are_per_compile_and_restore_after_scope():
         },
     }
     wrapper = torch._TorchCompileInductorWrapper(None, requested, False)
-    with config.patch(wrapper.config):
+    patch_options = getattr(common, "patch_compile_options", config.patch)
+    with patch_options(wrapper.config):
         pto = TileLangScheduling(None)
     ascend = TileLangScheduling(None)
 

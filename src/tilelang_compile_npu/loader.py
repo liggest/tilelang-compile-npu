@@ -1,7 +1,41 @@
-"""Register TileLang code generation with Inductor's NPU backend."""
+"""Register TileLang and the torch_npu 2.14 Triton reload workaround."""
+
+
+def install_triton_reload_workaround(npu_inductor) -> None:
+    # Keep custom loaders and repeated install() calls intact.
+    loaders = npu_inductor._BACKEND_LOADERS
+    if loaders.get("default") is npu_inductor._load_triton_backend:
+        loaders["default"] = _load_triton_with_erfc_cleanup
+
+
+def _load_triton_with_erfc_cleanup() -> None:
+    import torch
+    from torch._inductor.decomposition import decompositions
+    from torch_npu._inductor import _load_triton_backend
+
+    # torch_npu 2.14 replaces its other decompositions when reloading Triton
+    # but registers erfc again without removing its previous entry.
+    packet = torch.ops.aten.erfc
+    native_module = "torch_npu._inductor.decomposition"
+    stale = {}
+    for name in packet.overloads():
+        op = getattr(packet, name)
+        previous = decompositions.get(op)
+        owner = getattr(previous, "__qualname__", "")
+        if getattr(previous, "__module__", None) == native_module and owner.startswith(
+            "_register_triton_decompositions."
+        ):
+            stale[op] = decompositions.pop(op)
+    try:
+        _load_triton_backend()
+    finally:
+        for op, previous in stale.items():
+            decompositions.setdefault(op, previous)
 
 
 def load_tilelang_backend() -> None:
+    from importlib.util import find_spec
+
     from torch._inductor import scheduler
     from torch._inductor.codegen.common import register_backend_for_device
     from torch_npu._compat.inductor import patch_device_to_aten
@@ -20,11 +54,13 @@ def load_tilelang_backend() -> None:
     # Only the active TileLang backend bypasses this gate; other backends
     # still use the native Triton availability probe.
     scheduler.has_triton = _has_triton_or_tilelang
-    register_backend_for_device(
-        "npu",
-        TileLangScheduling,
-        TileLangWrapperCodeGen,
-    )
+    if find_spec("torch_npu._inductor.compile_options") is None:
+        register_backend_for_device("npu", TileLangScheduling, TileLangWrapperCodeGen)
+    else:
+        # The newer helper keeps the config owner for options such as npu.npu_backend.
+        from torch_npu._inductor.compile_options import register_npu_backend
+
+        register_npu_backend(TileLangScheduling, TileLangWrapperCodeGen)
 
 
 def _has_triton_or_tilelang():

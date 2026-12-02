@@ -1,4 +1,4 @@
-"""Device acceptance: each case selects its backend in a fresh interpreter."""
+"""Device acceptance in isolated interpreters."""
 
 import ast
 import json
@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import traceback
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from unittest import mock
 
@@ -26,9 +27,14 @@ def _run_subprocess(tmp_path, target, case, numel, *, cache_dir=None):
     env["TORCHINDUCTOR_CACHE_DIR"] = str(
         cache_dir if cache_dir is not None else tmp_path / "inductor"
     )
+    command = [sys.executable]
+    if case == "switch":
+        scripts = Path(__file__).resolve().parents[1] / "scripts"
+        command = ["bash", str(scripts / "with_triton_compiler.sh"), *command]
+        env["TORCHINDUCTOR_FORCE_DISABLE_CACHES"] = "1"
     proc = subprocess.run(
         [
-            sys.executable,
+            *command,
             str(Path(__file__).resolve()),
             target,
             case,
@@ -75,6 +81,14 @@ def test_targets_are_options_in_one_process(tmp_path):
     assert json.loads((tmp_path / "lowering_restore.json").read_text()) == {
         "mm_lowering_restored": True
     }
+
+
+def test_switch_between_triton_and_tilelang(tmp_path):
+    try:
+        version("triton-ascend")
+    except PackageNotFoundError:
+        pytest.skip("requires the Triton-Ascend comparison environment")
+    _run_subprocess(tmp_path, "ascend", "switch", 1024)
 
 
 def test_graph_cache_reload_in_fresh_processes(tmp_path):
@@ -218,6 +232,57 @@ def _check_native_lowering_restore(output_dir):
     )
 
 
+def _check_backend_switch(numel):
+    from types import FunctionType
+
+    import torch
+    from torch._inductor.graph import GraphLowering
+
+    import tilelang_compile_npu as tlcn
+
+    def model(x, y):
+        return ((x + y) * 0.5).relu()
+
+    def run(compiled, size):
+        x = torch.randn(size, device="npu")
+        y = torch.randn_like(x)
+        sources = []
+        with mock.patch.object(GraphLowering, "save_output_code", sources.append):
+            result = compiled(x, y)
+        torch.testing.assert_close(result, model(x, y), atol=1e-6, rtol=1e-5)
+        return sources
+
+    def check_backend(sources, target):
+        (source,) = sources
+        if target is None:
+            assert "async_compile.triton(" in source
+        else:
+            assert "_tlcn_compile_kernel" in source
+            assert f"'target': '{target}'" in source
+
+    tlcn.install()
+    compiled_functions = []
+    with torch.inference_mode():
+        for index, target in enumerate(("ascend", None, "pto", None, "ascend")):
+            # Use a fresh code object to require codegen for each transition.
+            code = model.__code__.replace(co_name=f"switch_{index}")
+            fn = FunctionType(code, model.__globals__)
+            options = {
+                "npu_backend": "default" if target is None else "tilelang",
+            }
+            if target is not None:
+                options["tilelang_options"] = {"target": target}
+            compiled = torch.compile(
+                fn, backend="inductor", options=options, dynamic=False, fullgraph=True
+            )
+            check_backend(run(compiled, numel), target)
+            compiled_functions.append((compiled, target))
+
+        for compiled, target in compiled_functions:
+            assert run(compiled, numel) == []
+            check_backend(run(compiled, numel + 64), target)
+
+
 if __name__ == "__main__":
     if sys.argv[2] == "options":
         for target in ("ascend", "pto"):
@@ -225,5 +290,7 @@ if __name__ == "__main__":
             folder.mkdir()
             _run_case(target, "add", int(sys.argv[3]), folder)
         _check_native_lowering_restore(Path(sys.argv[4]))
+    elif sys.argv[2] == "switch":
+        _check_backend_switch(int(sys.argv[3]))
     else:
         _run_case(sys.argv[1], sys.argv[2], int(sys.argv[3]), Path(sys.argv[4]))
