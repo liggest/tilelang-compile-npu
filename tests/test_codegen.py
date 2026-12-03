@@ -9,11 +9,13 @@ from types import SimpleNamespace
 import pytest
 import sympy
 import torch
+from test_fusion import native_graph
 from torch._inductor import config, ir, virtualized
 from torch._inductor.graph import GraphLowering
 from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.virtualized import V
 
+from tilelang_compile_npu.codegen.fusion import private_buffers
 from tilelang_compile_npu.codegen.kernel import TileLangKernel
 
 
@@ -62,8 +64,8 @@ def make_kernel(
 
 
 class SharedTile:
-    def __init__(self, shape):
-        self.data = torch.empty(shape)
+    def __init__(self, shape, dtype):
+        self.data = torch.empty(shape, dtype=getattr(torch, dtype))
 
     def __getitem__(self, key):
         return self.data[key:] if isinstance(key, int) else self.data[key]
@@ -76,7 +78,8 @@ class CpuTileLang:
         self.block = self.grid = 0
         self.simd = SimpleNamespace(
             update_mask=lambda valid, bits: torch.arange(64) < valid,
-            vld=lambda pointer: pointer[:64].clone(),
+            vld=self.load,
+            vcvt=self.convert,
             vdup=lambda value, dtype, mask: torch.where(
                 mask, torch.full((64,), value), 0.0
             ),
@@ -91,7 +94,31 @@ class CpuTileLang:
         )
 
     @staticmethod
-    def store(pointer, value, mask):
+    def load(pointer, dist=None):
+        values = pointer[:64].clone()
+        if dist is None:
+            return values
+        assert dist == "UNPK_B16" and values.element_size() == 2
+        even_lanes = torch.zeros(128, dtype=values.dtype)
+        even_lanes[::2] = values
+        return even_lanes
+
+    @staticmethod
+    def convert(value, dtype, *, mask=None, sat=True):
+        if dtype == "float32":
+            assert mask is None and value.shape == (128,)
+            return value[::2].float()
+        assert not sat and value.dtype == torch.float32
+        even_lanes = torch.zeros(128, dtype=getattr(torch, dtype))
+        even_lanes[::2][mask] = value[mask].to(even_lanes.dtype)
+        return even_lanes
+
+    @staticmethod
+    def store(pointer, value, mask, dist=None):
+        if dist is not None:
+            assert dist == "PK_B32" and value.shape == (128,)
+            value = value[::2]
+        assert pointer.dtype == value.dtype
         pointer[:64][mask] = value[mask]
 
     @staticmethod
@@ -112,7 +139,7 @@ class CpuTileLang:
     ceildiv = staticmethod(lambda value, divisor: (value + divisor - 1) // divisor)
     min = staticmethod(min)
     view = staticmethod(lambda tensor, shape: tensor.reshape(shape))
-    alloc_shared = staticmethod(lambda shape, dtype: SharedTile(shape))
+    alloc_shared = SharedTile
     fill = staticmethod(lambda tile, value: tile.data.fill_(value))
     SimdVF = staticmethod(nullcontext)
 
@@ -211,11 +238,11 @@ def test_training_is_outside_current_scope():
 
 def test_unknown_op_is_rejected_by_actual_replay():
     kernel, graph = make_kernel(
-        expression=lambda load, index: virtualized.ops.exp(load["left"](index))
+        expression=lambda load, index: virtualized.ops.log(load["left"](index))
     )
     with (
         V.set_graph_handler(graph),
-        pytest.raises(NotImplementedError, match="ops.exp"),
+        pytest.raises(NotImplementedError, match="ops.log"),
     ):
         kernel.codegen()
 
@@ -229,6 +256,93 @@ def test_constant_output_uses_handler_broadcast_without_input_parameters():
     execute(kernel, graph, {"result": result})
     assert kernel.call_args == ["result"]
     torch.testing.assert_close(result, torch.full_like(result, 3.0), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16))
+@pytest.mark.parametrize("length", (7, 127, 128, 129))
+def test_low_precision_dense_from_native_loopbody(dtype, length):
+    x = torch.arange(length).to(dtype)
+    y = torch.full_like(x, 0.25)
+    with native_graph(torch.add, (x, y), realize=False) as (graph, scheduler):
+        (node,) = scheduler.nodes
+        kernel = TileLangKernel(node, max_blocks=4)
+        result = torch.full_like(x, float("nan"))
+        buffers = dict(zip(graph.graph_inputs, (x, y), strict=True))
+        buffers[graph.get_output_names()[0]] = result
+        execute(kernel, graph, buffers)
+    torch.testing.assert_close(result, x + y, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16))
+def test_explicit_low_precision_round_trip_with_row_bias(dtype):
+    def fn(x, bias):
+        wide = x.float()
+        rounded = (wide + bias.float()).to(dtype)
+        return ((rounded.float() - wide) + bias.float() * 0.25).relu().to(dtype)
+
+    x = torch.ones((2, 3, 129), dtype=dtype)
+    eps = torch.finfo(dtype).eps
+    bias = (torch.arange(129) % 2 + 1).to(dtype) * (eps / 8)
+    with native_graph(fn, (x, bias), realize=False) as (graph, scheduler):
+        (node,) = scheduler.nodes
+        kernel = TileLangKernel(node, max_blocks=4)
+        result = torch.full_like(x, float("nan"))
+        buffers = dict(zip(graph.graph_inputs, (x, bias), strict=True))
+        buffers[graph.get_output_names()[0]] = result
+        execute(kernel, graph, buffers)
+    assert kernel.has_bias
+    torch.testing.assert_close(result, fn(x, bias), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16))
+def test_native_precision_emulation_rounds_inlined_arithmetic(dtype):
+    def fn(x, y):
+        return ((x + y) * 3).relu()
+
+    x = torch.ones((129,), dtype=dtype)
+    y = torch.full_like(x, torch.finfo(dtype).eps / 2)
+    expected = fn(x, y)
+    assert torch.all(expected != fn(x.float(), y.float()).to(dtype))
+    with (
+        config.patch(emulate_precision_casts=True),
+        native_graph(fn, (x, y), realize=False) as (graph, scheduler),
+    ):
+        (node,) = scheduler.nodes
+        kernel = TileLangKernel(node, max_blocks=4)
+        buffers = dict(zip(graph.graph_inputs, (x, y), strict=True))
+        actual = torch.empty_like(expected)
+        buffers[graph.get_output_names()[0]] = actual
+        execute(kernel, graph, buffers)
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16))
+@pytest.mark.parametrize("escapes", (False, True))
+def test_fused_low_precision_intermediate_rounds_with_or_without_writeback(
+    dtype, escapes
+):
+    def fn(x, bias):
+        added = x + bias
+        result = added.float() - x.float()
+        return (added, result) if escapes else (result,)
+
+    x = torch.ones((3, 129), dtype=dtype)
+    bias = torch.full((129,), torch.finfo(dtype).eps / 2, dtype=dtype)
+    with native_graph(fn, (x, bias), fuse=True) as (graph, scheduler):
+        (fused,) = scheduler.nodes
+        assert len(fused.get_nodes()) > 1
+        removed = private_buffers(fused)
+        output_names = graph.get_output_names()
+        intermediate = fused.get_nodes()[0].get_outputs()[0].get_name()
+        assert (intermediate in removed) is not escapes
+        kernel = TileLangKernel(fused, max_blocks=4, eliminated_buffers=removed)
+        expected = fn(x, bias)
+        actual = [torch.full_like(value, float("nan")) for value in expected]
+        buffers = dict(zip(graph.graph_inputs, (x, bias), strict=True))
+        buffers.update(zip(output_names, actual, strict=True))
+        execute(kernel, graph, buffers)
+    assert (intermediate in kernel.call_args) is escapes
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
 
 
 @pytest.mark.npu

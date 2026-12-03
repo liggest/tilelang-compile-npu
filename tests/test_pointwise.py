@@ -50,11 +50,20 @@ def _device_context(monkeypatch, tmp_path):
         yield
 
 
-def _tensor(shape):
-    return torch.randn(shape, device="npu", dtype=torch.float32)
+def _tensor(shape, dtype=torch.float32):
+    return torch.randn(shape, device="npu", dtype=dtype)
 
 
-def _check(fn, inputs, target, tmp_path, *, signed_zero=False, tilelang_options=None):
+def _check(
+    fn,
+    inputs,
+    target,
+    tmp_path,
+    *,
+    signed_zero=False,
+    exact=False,
+    tilelang_options=None,
+):
     from torch._inductor.utils import run_and_get_code
 
     from tilelang_compile_npu import compiler
@@ -95,13 +104,17 @@ def _check(fn, inputs, target, tmp_path, *, signed_zero=False, tilelang_options=
     for index, wrapper in enumerate(wrappers):
         (tmp_path / f"wrapper_{index}.py").write_text(wrapper)
     assert actual.shape == expected.shape
-    assert actual.dtype == expected.dtype == torch.float32
+    assert actual.dtype == expected.dtype
     assert actual.device == expected.device
     assert actual.is_contiguous()
     # CPU copies synchronize execution before comparing the real device result.
     actual_cpu, expected_cpu = actual.cpu(), expected.cpu()
     torch.testing.assert_close(
-        actual_cpu, expected_cpu, rtol=1e-5, atol=1e-6, equal_nan=True
+        actual_cpu,
+        expected_cpu,
+        rtol=0 if exact else 1e-5,
+        atol=0 if exact else 1e-6,
+        equal_nan=True,
     )
     if signed_zero:
         zeros = expected_cpu == 0
@@ -133,6 +146,34 @@ def _check(fn, inputs, target, tmp_path, *, signed_zero=False, tilelang_options=
 @pytest.mark.parametrize("numel", ADD_LENGTHS)
 def test_add_boundaries(target, numel, tmp_path):
     _check(OPERATIONS["add"], (_tensor((numel,)), _tensor((numel,))), target, tmp_path)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16))
+@pytest.mark.parametrize("length", (7, 127, 128, 129))
+def test_low_precision_add_boundaries(target, dtype, length, tmp_path):
+    inputs = _tensor((length,), dtype), _tensor((length,), dtype)
+    _check(OPERATIONS["add"], inputs, target, tmp_path, exact=True)
+    source = (tmp_path / "kernel_0.py").read_text()
+    assert '"UNPK_B16"' in source and '"PK_B32"' in source
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16))
+def test_low_precision_bias_with_explicit_round_trip(target, dtype, tmp_path):
+    def fn(x, bias):
+        wide = x.float()
+        rounded = (wide + bias.float()).to(x.dtype)
+        return ((rounded.float() - wide) + bias.float() * 0.25).relu().to(x.dtype)
+
+    # At these values an FP32 sum followed by no low-precision rounding
+    # produces a different answer in every lane, including the row tails.
+    x = torch.ones((2, 3, 129), dtype=dtype, device="npu")
+    eps = torch.finfo(dtype).eps
+    bias = (torch.arange(129, device="npu") % 2 + 1).to(dtype) * (eps / 8)
+    _check(fn, (x, bias), target, tmp_path, exact=True)
+    source = (tmp_path / "kernel_0.py").read_text()
+    assert source.count("sat=False") == 2
 
 
 @pytest.mark.parametrize("target", TARGETS)
@@ -282,8 +323,8 @@ def test_unsupported_layouts_and_dtype(target, unsupported):
         a = _tensor((1,)).expand(65)
         assert a.stride() == (0,)
     else:
-        a = torch.randn(65, device="npu", dtype=torch.float16)
-    b = torch.randn(a.shape, device="npu", dtype=a.dtype)
+        a = torch.randint(0, 10, (65,), device="npu", dtype=torch.int32)
+    b = a.clone() if unsupported == "dtype" else _tensor(a.shape)
     compiled = torch.compile(
         OPERATIONS["add"],
         backend="inductor",

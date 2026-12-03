@@ -10,12 +10,19 @@ import torch
 from torch._prims_common import check_contiguous_sizes_strides
 from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 
+FLOAT_DTYPES = {
+    torch.float32: "float32",
+    torch.float16: "float16",
+    torch.bfloat16: "bfloat16",
+}
+
 
 @dataclass(frozen=True)
 class Access:
     kind: str
     shape: tuple[int, ...]
     numel: int
+    dtype: torch.dtype
 
 
 def _static_sizes(sizes) -> tuple[int, ...]:
@@ -28,14 +35,16 @@ def _static_sizes(sizes) -> tuple[int, ...]:
 
 
 def static_shape(buffer) -> tuple[int, ...]:
-    """Require fp32, static contiguous positive strides, and zero offset.
+    """Require a supported dtype, static contiguous strides, and zero offset.
 
     Torch's contiguous-stride check accepts its max(1, size) strides for empty
     dimensions and ignores the stride of singleton dimensions.
     """
     name = buffer.get_name()
-    if buffer.get_dtype() != torch.float32:
-        raise NotImplementedError(f"TileLang requires fp32: {name}")
+    if buffer.get_dtype() not in FLOAT_DTYPES:
+        raise NotImplementedError(
+            f"TileLang unsupported dtype: {name} {buffer.get_dtype()}"
+        )
     shape = _static_sizes(buffer.get_size())
     strides = tuple(buffer.get_stride())
     if not all(isinstance(s, (int, sympy.Integer)) and s > 0 for s in strides):
@@ -86,7 +95,9 @@ def plan_access(graph, name, index, linear_index, output_shape) -> Access:
         raise NotImplementedError(
             f"TileLang requires zero input storage offset: {name}"
         )
-    shape = static_shape(graph.get_buffer(name))
+    buffer = graph.get_buffer(name)
+    shape = static_shape(buffer)
+    dtype = buffer.get_dtype()
     numel = prod(shape)
     output_shape = _static_sizes(output_shape)
     linear_index = sympy.sympify(linear_index)
@@ -105,15 +116,15 @@ def plan_access(graph, name, index, linear_index, output_shape) -> Access:
 
     simplified = simplify(index)
     if numel == 1 and simplified == 0:
-        return Access("scalar", shape, numel)
+        return Access("scalar", shape, numel, dtype)
     if numel == prod(output_shape) and simplified == linear_index:
-        return Access("dense", shape, numel)
+        return Access("dense", shape, numel, dtype)
     if output_shape and output_shape[-1] > 0:
         width = output_shape[-1]
         if shape == (width,) and simplified == simplify(
             ModularIndexing(linear_index, 1, width)
         ):
-            return Access("bias", shape, numel)
+            return Access("bias", shape, numel, dtype)
     raise NotImplementedError(
         f"TileLang unsupported index or broadcast: {name}[{index}], "
         f"shape={shape}, output_shape={output_shape}"

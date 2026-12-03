@@ -5,16 +5,17 @@ from __future__ import annotations
 import math
 
 import sympy
+import torch
 from torch._inductor.codegen.common import KernelArgs
 from torch._inductor.utils import IndentedBuffer
 from torch._inductor.virtualized import V
 
-from .indexing import loop_indices, plan_access, static_shape
-from .ops import TileLangOpsHandler
+from .indexing import FLOAT_DTYPES, loop_indices, plan_access, static_shape
+from .ops import PackedVector, TileLangOpsHandler
 
 
 class TileLangKernel:
-    """One kernel owns its arguments, UB tiles and 64-lane fp32 computation."""
+    """One kernel owns its arguments, typed UB tiles and 64 FP32 compute lanes."""
 
     # SIMD registers stay 256 bytes; one DMA tile may hold several registers.
     block_size = 64
@@ -62,9 +63,13 @@ class TileLangKernel:
         parameter = self.args.output(name) if output else self.args.input(name)
         return f"{parameter}_flat"
 
-    def _allocate_tile(self, name, *, initialize=False, scalar=False, invariant=False):
+    def _allocate_tile(
+        self, name, dtype, *, initialize=False, scalar=False, invariant=False
+    ):
         size = self.block_size if scalar else self.tile_size
-        self.allocations.writeline(f'{name} = T.alloc_shared(({size},), "float32")')
+        self.allocations.writeline(
+            f'{name} = T.alloc_shared(({size},), "{FLOAT_DTYPES[dtype]}")'
+        )
         if invariant:
             if initialize:
                 self.prologue.writeline(f"T.fill({name}, 0.0)")
@@ -90,6 +95,7 @@ class TileLangKernel:
         )
         self._allocate_tile(
             tile,
+            access.dtype,
             initialize=not invariant or scalar or access.numel < self.tile_size,
             scalar=scalar,
             invariant=invariant,
@@ -101,11 +107,13 @@ class TileLangKernel:
             f"T.copy({flat}[{start}:{start} + {length}], {tile}[:{length}])"
         )
         offset = "0" if scalar else "offset"
-        self.compute.writeline(f"{register} = T.simd.vld({tile}[{offset}])")
-        if access.kind == "scalar":
-            broadcast = self._new_register()
-            self.compute.writeline(f"{broadcast} = T.simd.vdupv({register}, mask)")
-            register = broadcast
+        dist = "" if access.dtype == torch.float32 else ', "UNPK_B16"'
+        self.compute.writeline(f"{register} = T.simd.vld({tile}[{offset}]{dist})")
+        if dist:
+            register = PackedVector(register, access.dtype)
+        if scalar:
+            value = self.ops.as_fp32(register)
+            register = self.emit_compute(f"T.simd.vdupv({value}, mask)")
         self.loaded[name] = register
         return register
 
@@ -113,13 +121,21 @@ class TileLangKernel:
         if mode is not None:
             raise NotImplementedError(f"TileLang does not implement store mode {mode}")
         access = plan_access(V.graph, name, index, self.index, self.output_shape)
+        # A fused consumer must see the declared buffer precision even when
+        # the producer's writeback is eliminated.
+        value = self.ops.to_storage(value, access.dtype)
         self.values[name] = value
         if name in self.removed_buffers:
             return
         flat = self._buffer(name, access, output=True)
         tile = f"{self.args.output(name)}_ub"
-        self._allocate_tile(tile)
-        self.compute.writeline(f"T.simd.vsts({tile}[offset], {value}, mask)")
+        self._allocate_tile(tile, access.dtype)
+        if isinstance(value, PackedVector):
+            self.compute.writeline(
+                f'T.simd.vsts({tile}[offset], {value.name}, mask, "PK_B32")'
+            )
+        else:
+            self.compute.writeline(f"T.simd.vsts({tile}[offset], {value}, mask)")
         self.stores.writeline(f"T.copy({tile}[:valid], {flat}[base:base + valid])")
 
     def codegen(self) -> str | None:
@@ -157,7 +173,8 @@ class TileLangKernel:
     def _render_source(self):
         argdefs, self.call_args, _, _ = self.args.python_argdefs()
         parameters = ", ".join(
-            f'{arg.name}: T.Tensor({self.buffers[name].shape!r}, "float32")'
+            f"{arg.name}: T.Tensor({self.buffers[name].shape!r}, "
+            f'"{FLOAT_DTYPES[self.buffers[name].dtype]}")'
             for arg, name in zip(argdefs, self.call_args, strict=True)
         )
         width = self.output_shape[-1] if self.has_bias else self.numel

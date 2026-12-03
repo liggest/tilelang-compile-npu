@@ -88,6 +88,33 @@ class CpuSimd:
     def vmul(self, left, right, mask):
         return self.binary(torch.mul, left, right, mask)
 
+    def vdiv(self, left, right, mask):
+        return self.binary(torch.div, left, right, mask)
+
+    def vexp(self, value, mask, *, precision):
+        self.active(mask)
+        self.vector(value)
+        assert precision == "ftz_false"
+        return torch.where(mask, torch.exp(value), 0.0)
+
+    def vsqrt(self, value, mask, *, precision):
+        self.active(mask)
+        self.vector(value)
+        assert precision == "ftz_false"
+        return torch.where(mask, torch.sqrt(value), 0.0)
+
+    def vcmp(self, left, right, mask, *, op):
+        self.active(mask)
+        self.vector(left)
+        self.vector(right)
+        return mask & {"eq": torch.eq, "gt": torch.gt}[op](left, right)
+
+    def vsel(self, left, right, predicate):
+        self.active(predicate)
+        self.vector(left)
+        self.vector(right)
+        return torch.where(predicate, left, right)
+
     def vrelu(self, value, mask):
         self.active(mask)
         self.vector(value)
@@ -153,7 +180,7 @@ def eager_npu_relu(values):
     return torch.where(values == 0, torch.zeros_like(result), result)
 
 
-@pytest.mark.parametrize("operation", ["add", "sub", "mul"])
+@pytest.mark.parametrize("operation", ["add", "sub", "mul", "div"])
 def test_real_lowering_uses_actual_input_values(operation):
     emitter = lower_expression(getattr(lowering, operation))
     left = torch.linspace(-7, 9, 64)
@@ -213,7 +240,7 @@ def test_relu_real_lowering_and_native_override_preserve_special_values(valid):
     assert_fp32_equal(actual[:valid], eager_npu_relu(values)[:valid])
 
 
-@pytest.mark.parametrize("operation", ["add", "sub", "mul"])
+@pytest.mark.parametrize("operation", ["add", "sub", "mul", "div"])
 def test_special_values_on_both_operands_match_eager(operation):
     limit = torch.finfo(torch.float32).max
     values = torch.tensor(
@@ -260,10 +287,48 @@ def test_positive_zero_maximum_uses_npu_relu_semantics(scalar_left):
     assert_fp32_equal(actual, eager_npu_relu(inputs))
 
 
-@pytest.mark.parametrize("other", ["other", -0.0, -2.0, float("nan")])
-def test_maximum_outside_relu_is_rejected(other):
-    with pytest.raises(NotImplementedError, match="maximum"):
-        OpsHarness().ops.maximum("input", other)
+def test_true_maximum_propagates_nan_and_compares_valid_lanes():
+    left = torch.tensor(
+        [-3.0, 5.0, float("nan"), 3.0, float("nan"), -0.0, 0.0, float("-inf")]
+    ).repeat(8)
+    right = torch.tensor(
+        [2.0, -5.0, 1.0, float("nan"), float("nan"), 0.0, -0.0, float("inf")]
+    ).repeat(8)
+    emitter = lower_expression(lowering.maximum)
+    actual, _ = execute(emitter, {"left": left, "right": right}, valid=9)
+    torch.testing.assert_close(
+        actual[:9], torch.maximum(left, right)[:9], rtol=0, atol=0, equal_nan=True
+    )
+    assert "T.simd.vrelu" not in emitter.compute.getvalue()
+
+
+@pytest.mark.parametrize("other", [-0.0, -2.0, float("nan")])
+def test_maximum_with_non_relu_literal(other):
+    emitter = OpsHarness()
+    result = emitter.ops.maximum(emitter.load("left", 0), other)
+    values = torch.linspace(-4, 4, 64)
+    actual, _ = execute(emitter, {"left": values}, result=result)
+    assert_fp32_equal(actual, torch.maximum(values, torch.full_like(values, other)))
+
+
+@pytest.mark.parametrize(
+    "operation, intrinsics",
+    [("exp", ("vexp",)), ("rsqrt", ("vsqrt", "vdiv")), ("reciprocal", ("vdiv",))],
+)
+def test_native_unary_math_lowering_with_tail(operation, intrinsics):
+    lower = getattr(lowering, operation)
+    emitter = lower_expression(lambda left, right: lower(left))
+    inputs = torch.tensor(
+        [3.0, 0.125, 2.0, -1.0, -0.0, 0.0, float("inf"), float("nan"), -90.0]
+    ).repeat(8)[:64]
+    actual, _ = execute(emitter, {"left": inputs}, valid=9)
+    expected = getattr(torch, operation)(inputs)
+    torch.testing.assert_close(
+        actual[:9], expected[:9], rtol=2e-7, atol=0, equal_nan=True
+    )
+    for intrinsic in intrinsics:
+        assert f"T.simd.{intrinsic}(" in emitter.compute.getvalue()
+    assert torch.all(actual[9:] == 0)
 
 
 @pytest.mark.parametrize("scalar", [3.5e38, -3.5e38])
@@ -292,9 +357,7 @@ def test_constants_are_literals_until_an_operation_needs_a_register():
     assert_fp32_equal(actual, torch.full((64,), -6.0))
 
 
-@pytest.mark.parametrize(
-    "dtype", [torch.float16, torch.bfloat16, torch.float64, torch.int64, torch.bool]
-)
+@pytest.mark.parametrize("dtype", [torch.float64, torch.int64, torch.bool])
 def test_unsupported_constant_dtypes_are_rejected(dtype):
     with pytest.raises(NotImplementedError, match="constants"):
         OpsHarness().ops.constant(1, dtype)
@@ -305,8 +368,9 @@ def test_unsupported_constant_dtypes_are_rejected(dtype):
     [
         ("sin", ("input",)),
         ("minimum", ("input", "other")),
-        ("truediv", ("input", "other")),
-        ("to_dtype", ("input", torch.float16)),
+        ("floordiv", ("input", "other")),
+        ("to_dtype", ("input", torch.float64)),
+        ("to_dtype", ("input", torch.float32, torch.int32)),
         ("where", ("condition", "input", "other")),
     ],
 )

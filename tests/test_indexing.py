@@ -124,7 +124,7 @@ def test_static_shape_uses_torch_singleton_stride_semantics():
 @pytest.mark.parametrize(
     "shape, kwargs, message",
     [
-        ((2, 65), {"dtype": torch.float16}, "fp32"),
+        ((2, 65), {"dtype": torch.float64}, "unsupported dtype"),
         ((2, 65), {"stride": (1, 2)}, "contiguous"),
         ((65,), {"stride": (2,)}, "contiguous"),
         ((2, 65), {"stride": (0, 1)}, "positive"),
@@ -183,8 +183,8 @@ def test_dense_and_scalar_access_after_real_loopbody_replay(graph, shape, simpli
         body(loop_indices(sizes, LINEAR_INDEX), [])
     kind = "scalar" if prod(shape) == 1 else "dense"
     assert recorder.accesses == [
-        ("bias", Access(kind, shape, prod(shape))),
-        ("result", Access(kind, shape, prod(shape))),
+        ("bias", Access(kind, shape, prod(shape), torch.float32)),
+        ("result", Access(kind, shape, prod(shape), torch.float32)),
     ]
 
 
@@ -205,12 +205,12 @@ def test_real_loopbody_bias_scalar_and_operand_order(graph, shape, order, simpli
     with V.set_graph_handler(graph), V.set_ops_handler(recorder):
         body(loop_indices(sizes, LINEAR_INDEX), [])
     expected = {
-        "bias": Access("dense", shape, prod(shape)),
-        "input_99": Access("bias", (shape[-1],), shape[-1]),
-        "tensor_17": Access("scalar", (), 1),
+        "bias": Access("dense", shape, prod(shape), torch.float32),
+        "input_99": Access("bias", (shape[-1],), shape[-1], torch.float32),
+        "tensor_17": Access("scalar", (), 1, torch.float32),
     }
     assert recorder.accesses == [(name, expected[name]) for name in order] + [
-        ("result", Access("dense", shape, prod(shape)))
+        ("result", Access("dense", shape, prod(shape), torch.float32))
     ]
 
 
@@ -221,7 +221,7 @@ def test_plan_access_joins_native_floor_div_and_modular_indexing(graph, width):
         LINEAR_INDEX, 1, width
     )
     assert plan_access(graph, "input", index, LINEAR_INDEX, (2, width)) == Access(
-        "dense", (2, width), 2 * width
+        "dense", (2, width), 2 * width, torch.float32
     )
 
 
@@ -231,7 +231,7 @@ def test_plan_access_accepts_sympy_and_native_bias_modulo(graph, width, modulo):
     graph.graph_inputs = {"input": buffer("input", (width,))}
     assert plan_access(
         graph, "input", modulo(LINEAR_INDEX, width), LINEAR_INDEX, (2, 3, width)
-    ) == Access("bias", (width,), width)
+    ) == Access("bias", (width,), width, torch.float32)
 
 
 @pytest.mark.parametrize("shape", [(), (1,), (1, 1)])
@@ -239,21 +239,21 @@ def test_plan_access_accepts_single_element_tensors(graph, shape):
     graph.graph_inputs = {"input": buffer("input", shape)}
     assert plan_access(
         graph, "input", sympy.S.Zero, LINEAR_INDEX, (2, 3, 65)
-    ) == Access("scalar", shape, 1)
+    ) == Access("scalar", shape, 1, torch.float32)
 
 
 def test_plan_access_uses_ranges_for_scalar_index(graph):
     graph.graph_inputs = {"input": buffer("input", ())}
     assert plan_access(
         graph, "input", FloorDiv(LINEAR_INDEX, 390), LINEAR_INDEX, (2, 3, 65)
-    ) == Access("scalar", (), 1)
+    ) == Access("scalar", (), 1, torch.float32)
 
 
 def test_dense_access_may_have_a_different_tensor_rank(graph):
     graph.graph_inputs = {"input": buffer("input", (390,))}
     assert plan_access(
         graph, "input", LINEAR_INDEX, LINEAR_INDEX, (2, 3, 65)
-    ) == Access("dense", (390,), 390)
+    ) == Access("dense", (390,), 390, torch.float32)
 
 
 @pytest.mark.parametrize(
