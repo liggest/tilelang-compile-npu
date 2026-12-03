@@ -1,6 +1,6 @@
 # tilelang-compile-npu
 
-将 TileLang 接入 PyTorch 的 TorchInductor，让 `torch.compile` 能在昇腾 NPU 上生成并运行 TileLang kernel。目前是一个静态推理原型，支持逐元素计算及其融合，可选择 TileLang 的 `ascend` 或 `pto` target。
+将 TileLang 接入 PyTorch 的 TorchInductor，让 `torch.compile` 能在昇腾 NPU 上生成并运行 TileLang kernel。这个静态推理原型支持逐元素融合、按行归约和部分矩阵乘，可选择 TileLang 的 `ascend` 或 `pto` target。
 
 ## 安装
 
@@ -69,6 +69,8 @@ TileLang 的编译参数统一放在 `tilelang_options` 中，例如 `target`、
 ```bash
 python examples/minimal_add.py --target ascend
 python examples/pointwise.py --target pto --width 65
+python examples/rowwise.py --op rmsnorm --target pto --dtype bfloat16
+python examples/matmul.py --target ascend
 ```
 
 更多样例及参数见 [examples/README.md](examples/README.md)。含 Triton 的环境还需注意 [C++20 启动方式](scripts/README.md#triton-对照环境)。
@@ -90,18 +92,20 @@ TLCN_RUN_NPU=1 python -m pytest -q -m npu
 | 目录 | 用途 |
 | --- | --- |
 | [src/tilelang_compile_npu/](src/tilelang_compile_npu/) | 后端注册、Inductor 调度、TileLang 代码生成和调用代码生成 |
-| [examples/](examples/README.md) | 最小 add、组合计算和独立 kernel 检查 |
+| [examples/](examples/README.md) | 逐元素计算、按行归约、矩阵乘和独立 kernel 检查 |
 | [tests/](tests/) | 代码生成、后端集成和 NPU 测试 |
 | [benchmarks/](benchmarks/README.md) | 与 Triton 的性能比较、分层计时和 profiler 诊断 |
 | [scripts/](scripts/README.md) | 环境准备、依赖检查和编译器适配 |
 
 ## 实现状态与限制
 
-- 支持固定输入形状的 FP32 推理，包括 add、sub、mul、ReLU 及组合表达式；输入须连续存储，且 `storage_offset() == 0`。
+- 支持固定输入形状的 FP32、FP16、BF16 逐元素推理，包括 add、sub、mul、ReLU 及组合表达式。输入须连续存储，且 `storage_offset() == 0`。
 - 支持 Python 数值常量、零维 Tensor 和末维一维 bias 广播；支持空输出和不足一个 tile 的尾块。
 - 支持同形状逐元素计算链的融合、多输出，并可消除不再需要的中间 buffer。
-- `aten.mm.default` 交给 PyTorch/torch_npu 的现有算子执行，可与逐元素计算组成混合图；本项目尚不生成 TileLang 矩阵乘 kernel。
-- 训练、动态形状、其它 dtype、非连续布局、任意广播、sum 等归约计算尚不支持。未支持的计算通常在编译时报告错误，不会自动改为直接执行原函数。
+- 支持连续二维输入上宽度 2 至 256 的末轴 FP32 求和、RMSNorm 和稳定 softmax，可在一个 kernel 中完成同行计算。
+- 部分静态 FP16、BF16 `mm` 可生成 TileLang Cube kernel，支持连续左矩阵和连续或转置的右矩阵。支持的形状要求 `K`、`N` 为 16 的倍数，`M` 为 1 至 15 或 16 的倍数。模板范围外的 `mm` 由 PyTorch/torch_npu 执行。
+- `ascend` 和 `pto` 的 Cube `mm` 共用 L0C→GM 直接写回。TileLang 0.1.16 的 PTO 代码生成会拒绝从 FP32 累加器直接写回 FP16 输出（`quant_pre=1`），直接写回 BF16 输出可正常生成代码。见 [TileLang #4132](https://github.com/tile-ai/tilelang/issues/4132)。
+- 当前范围限于静态推理。任意广播、通用非连续布局、其它 dtype 和更通用的归约在编译时可能报告不支持。
 - NPU 图捕获（NPUGraph）、跨设备输入和其它 TileLang 调用方式尚未验证。接入使用了 PyTorch/torch_npu 的内部接口，升级这些依赖后需要重新验证。
 
 性能数据和测试命令见 [benchmarks/README.md](benchmarks/README.md)。
