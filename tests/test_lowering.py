@@ -1,11 +1,11 @@
-"""The explicit MM extern belongs to NPU TileLang, preserving native switching."""
+"""The TileLang MM lowering leaves CPU and unsupported dtypes on native paths."""
 
 from types import SimpleNamespace
 
 import torch
 from torch._inductor import lowering
 
-from tilelang_compile_npu.lowering import register_extern_lowerings
+from tilelang_compile_npu.lowering import register_lowerings
 
 
 def test_mm_dispatch_preserves_cpu_lowering(monkeypatch):
@@ -28,8 +28,10 @@ def test_mm_dispatch_preserves_cpu_lowering(monkeypatch):
         "fallback_handler",
         lambda op, add_to_fallback_set: extern_handler,
     )
-    register_extern_lowerings()
+    register_lowerings()
     cpu = SimpleNamespace(get_device=lambda: torch.device("cpu"))
-    npu = SimpleNamespace(get_device=lambda: torch.device("npu:0"))
+    npu = SimpleNamespace(
+        get_device=lambda: torch.device("npu:0"), get_dtype=lambda: torch.float32
+    )
     assert active[mm](cpu, cpu) == ("original", cpu, cpu)
     assert active[mm](npu, npu) == ("extern", npu, npu)

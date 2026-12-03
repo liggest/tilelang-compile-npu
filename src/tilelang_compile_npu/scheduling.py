@@ -1,8 +1,8 @@
 """Translate an Inductor node and connect its kernel to the Python wrapper."""
 
 import torch
-from torch._inductor import config
-from torch._inductor.codegen.common import BackendFeature
+from torch._inductor import config, ir
+from torch._inductor.codegen.common import BackendFeature, KernelArgs
 from torch._inductor.scheduler import BaseScheduling
 from torch._inductor.utils import sympy_product
 from torch._inductor.virtualized import V
@@ -10,7 +10,9 @@ from torch.utils._ordered_set import OrderedSet
 
 from .codegen.fusion import can_fuse_vertical, private_buffers
 from .codegen.kernel import TileLangKernel
+from .codegen.matmul import matmul_source
 from .codegen.row import TileLangRowKernel
+from .lowering.matmul import TileLangMatmulBuffer
 
 
 class TileLangScheduling(BaseScheduling):
@@ -63,6 +65,33 @@ class TileLangScheduling(BaseScheduling):
         if source is not None:
             name = wrapper.define_tilelang_kernel(source, self.compile_options)
             wrapper.writeline(f"{name}({', '.join(kernel.call_args)})")
+        self.free_buffers_in_scheduler()
+
+    def codegen_template(self, template_node, epilogue_nodes, prologue_nodes):
+        template = template_node.node
+        assert isinstance(template, TileLangMatmulBuffer)
+        assert not epilogue_nodes and not prologue_nodes
+        wrapper = V.graph.wrapper_code
+
+        args = KernelArgs()
+        input_params = [args.input(value.get_name()) for value in template.inputs]
+        output_param = args.output(template.get_name())
+        arg_defs, names, _, _ = args.python_argdefs()
+        bindings = {arg.name: name for arg, name in zip(arg_defs, names, strict=True)}
+        # KernelArgs deduplicates storage names. Keep the original ABI slots
+        # and apply each slot's physical view, including for x @ x.T.
+        call_args = [
+            ir.ReinterpretView(
+                data=V.graph.get_buffer(bindings[param]), layout=value.get_layout()
+            ).codegen_reference()
+            for param, value in zip(input_params, template.inputs, strict=True)
+        ]
+        call_args.append(bindings[output_param])
+
+        template_node.mark_run()
+        source = matmul_source(template.plan)
+        name = wrapper.define_tilelang_kernel(source, self.compile_options)
+        wrapper.writeline(f"{name}({', '.join(call_args)})")
         self.free_buffers_in_scheduler()
 
     def codegen_sync(self):
