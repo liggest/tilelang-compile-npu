@@ -1,0 +1,170 @@
+"""Check row sum dataflow and dispatch through Inductor."""
+
+import ast
+import os
+
+import pytest
+import torch
+from test_codegen import CpuTileLang, SharedTile
+from torch._inductor import config
+from torch._inductor.debug import DebugContext
+from torch._inductor.decomposition import select_decomp_table
+from torch._inductor.graph import GraphLowering
+from torch._inductor.scheduler import SchedulerNode
+from torch._inductor.utils import run_and_get_code
+from torch._inductor.virtualized import V
+from torch.fx.experimental.proxy_tensor import make_fx
+
+import tilelang_compile_npu as tlcn
+from tilelang_compile_npu.codegen.row import TileLangRowKernel
+
+
+def emit(fn, x, *, max_blocks=8):
+    gm = make_fx(fn, tracing_mode="fake", decomposition_table=select_decomp_table())(x)
+    graph = GraphLowering(gm, [x], is_inference=True)
+    with (
+        DebugContext(),
+        V.set_graph_handler(graph),
+        config.patch(split_reductions=False),
+    ):
+        graph.run(x)
+        graph._update_scheduler()
+        (node,) = graph.scheduler.nodes
+        assert isinstance(node, SchedulerNode)
+        kernel = TileLangRowKernel([node], max_blocks=max_blocks)
+        return kernel.codegen(), kernel.call_args, graph
+
+
+class CpuReduction(CpuTileLang):
+    """Execute the emitted source with poisoned unread UB lanes."""
+
+    def __init__(self):
+        super().__init__()
+        self.simd.pset = lambda bits: self.simd.update_mask(64, bits)
+        self.simd.alloc_var = lambda _: None
+        self.simd.vsel = lambda src, zero, mask: torch.where(mask, src, zero)
+        self.simd.vcadd = self.horizontal_sum
+
+    @staticmethod
+    def horizontal_sum(value, mask):
+        result = torch.full_like(value, torch.nan)
+        result[0] = value[mask].sum()
+        return result
+
+    @staticmethod
+    def alloc_shared(shape, dtype):
+        tile = SharedTile(shape, dtype)
+        tile.data.fill_(torch.nan)
+        return tile
+
+    unroll = staticmethod(range)
+    float32 = staticmethod(float)
+
+
+def execute(source, x, output_shape):
+    tree = ast.parse(source)
+    tree.body.pop(0)  # Use the CPU dataflow fixture in place of TileLang.
+    runtime = CpuReduction()
+    namespace = {"T": runtime}
+    exec(compile(tree, "<generated row sum CPU check>", "exec"), namespace)
+    guarded = torch.full((output_shape.numel() + 2,), 12345.0)
+    result = guarded[1:-1].view(output_shape)
+    result.fill_(torch.nan)
+    namespace["main"](x, result)
+    for block in range(1, runtime.grid):
+        runtime.block = block
+        namespace["main"](x, result)
+    assert guarded[0] == guarded[-1] == 12345.0
+    return result
+
+
+def sum_rows(x):
+    return x.sum(-1)
+
+
+def square_sum_keepdim(x):
+    return x.square().sum(-1, keepdim=True)
+
+
+@pytest.mark.parametrize("rows", [1, 13])
+@pytest.mark.parametrize("width", [64, 128, 129])
+@pytest.mark.parametrize("fn", [sum_rows, square_sum_keepdim])
+def test_row_sum_replays_reduction_and_has_no_tail_or_row_overrun(rows, width, fn):
+    x = (torch.arange(rows * width, dtype=torch.float32) % 37 - 19).view(rows, width)
+    source, args, graph = emit(fn, x)
+    assert args == [graph.graph_input_names[0], graph.get_output_names()[0]]
+    assert f"T.Kernel({min(rows, 8)})" in source
+    assert ("T.simd.vmul" in source) == (fn is square_sum_keepdim)
+    assert "T.simd.vcadd" in source and "T.simd.vsts" in source
+    expected = fn(x)
+    torch.testing.assert_close(
+        execute(source, x, expected.shape), expected, rtol=0, atol=0
+    )
+
+
+@pytest.mark.parametrize(
+    ("fn", "x", "message"),
+    [
+        (sum_rows, torch.empty((129, 13)).T, "requires contiguous buffers"),
+        (sum_rows, torch.empty((14, 129))[1:], "zero storage offset"),
+        (lambda x: x.sum(0), torch.empty((13, 129)), "dense rank-2 input"),
+        (lambda x: x.amin(-1), torch.empty((13, 129)), "sum or max by row"),
+        (sum_rows, torch.empty((13, 129), dtype=torch.float16), "requires an FP32 sum"),
+        (sum_rows, torch.empty((13, 257)), "width 2"),
+    ],
+)
+def test_unsupported_reduction_layout_or_kind_is_rejected(fn, x, message):
+    with pytest.raises(NotImplementedError, match=message):
+        emit(fn, x)
+
+
+@pytest.mark.skipif(
+    os.getenv("TLCN_RUN_SOURCE_LOWER") != "1",
+    reason="requires opt-in to TileLang source lowering with CANN available",
+)
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+@pytest.mark.parametrize("fn", [sum_rows, square_sum_keepdim])
+def test_real_row_sum_lowers_without_device_compilation(
+    target, fn, tmp_path, monkeypatch
+):
+    from tilelang.engine.lower import lower
+    from torch._inductor.codecache import PyCodeCache
+
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path))
+    for rows, width in ((1, 64), (13, 129)):
+        source, _, _ = emit(fn, torch.empty(rows, width))
+        artifact = lower(
+            PyCodeCache.load(source).main,
+            target=target,
+            enable_host_codegen=False,
+            enable_device_compile=False,
+        )
+        assert "vcadd" in artifact.kernel_source
+        assert ("vmul" in artifact.kernel_source) == (fn is square_sum_keepdim)
+
+
+@pytest.mark.npu
+@pytest.mark.skipif(os.getenv("TLCN_RUN_NPU") != "1", reason="requires NPU opt-in")
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+@pytest.mark.parametrize("fn", [sum_rows, square_sum_keepdim])
+@pytest.mark.parametrize("shape", [(1, 64), (13, 129)])
+def test_compiled_row_sum_launches_one_kernel(target, fn, shape, tmp_path, monkeypatch):
+    tlcn.install()
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path))
+    values = torch.arange(shape[0] * shape[1], dtype=torch.float32)
+    x = (values.remainder(37) - 17).view(shape) / 8
+    with config.patch(force_disable_caches=True), torch.inference_mode():
+        compiled = torch.compile(
+            fn,
+            backend="inductor",
+            fullgraph=True,
+            dynamic=False,
+            options={"npu_backend": "tilelang", "tilelang_options": {"target": target}},
+        )
+        output, (wrapper,) = run_and_get_code(compiled, x.npu())
+
+    (tmp_path / "wrapper.py").write_text(wrapper)
+    torch.testing.assert_close(output.cpu(), fn(x), rtol=0, atol=0)
+    assert wrapper.count(" = _tlcn_compile_kernel(") == 1
+    assert "T.simd.vcadd" in wrapper
+    assert ("T.simd.vmul" in wrapper) == (fn is square_sum_keepdim)
