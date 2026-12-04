@@ -1,22 +1,53 @@
-"""Lower supported NPU matrix multiplies to a standalone Cube template."""
+"""Lower supported NPU matrix multiplies to a Cube template."""
 
+import sympy
 import torch
 from torch._inductor import ir
 from torch._inductor.virtualized import V
+from torch._prims_common import is_expandable_to
+from torch.utils._ordered_set import OrderedSet
 
 from ..codegen.matmul import plan_matmul
+from ..codegen.matmul_prologue import supports_matmul_prologue
+
+
+def register_matmul_lowerings():
+    from torch._inductor import lowering
+    from torch_npu._inductor.lowering_patch import install_device_lowering_dispatch
+
+    mm = torch.ops.aten.mm.default
+    addmm = torch.ops.aten.addmm.default
+    native_mm = lowering.fallback_handler(mm, add_to_fallback_set=False)
+    native_addmm = lowering.fallback_handler(addmm, add_to_fallback_set=False)
+
+    def lower_mm(a, b):
+        template = matmul_template(a, b)
+        return native_mm(a, b) if template is None else template
+
+    def lower_addmm(bias, a, b, *, alpha=1, beta=1):
+        template = matmul_template(a, b, bias=bias, alpha=alpha, beta=beta)
+        if template is None:
+            return native_addmm(bias, a, b, alpha=alpha, beta=beta)
+        return template
+
+    lowering.lowerings[mm] = lower_mm
+    lowering.lowerings[addmm] = lower_addmm
+    # torch_npu's dispatch keeps the CPU lowering while TileLang is active.
+    install_device_lowering_dispatch((mm, addmm))
 
 
 class TileLangMatmulBuffer(ir.TemplateBuffer):
-    def __init__(self, plan, device, inputs):
+    def __init__(self, plan, device, inputs, *, prologue_inputs, addmm):
         super().__init__(
             layout=ir.FixedLayout(device, plan.dtype, [plan.m, plan.n]),
             inputs=inputs,
             make_kernel_render=None,
+            allowed_prologue_inps=prologue_inputs or None,
         )
         self.plan = plan
-        self.allow_epilogue_fusion = False
-        self.allow_prologue_fusion = False
+        self.addmm = addmm
+        if not prologue_inputs:
+            self.allow_prologue_fusion = False
 
 
 def _fixed_storage_and_layout(value):
@@ -33,7 +64,33 @@ def _fixed_storage_and_layout(value):
     return storage, layout
 
 
-def matmul_template(a, b):
+def _has_zero_offset_storage(storage, dtype):
+    layout = storage.get_layout()
+    return (
+        isinstance(layout, ir.FixedLayout)
+        and layout.dtype == dtype
+        and layout.offset == 0
+        and V.graph.graph_input_storage_offsets.get(storage.get_name(), 0) == 0
+    )
+
+
+def _row_bias_view(bias, shape, dtype, device, n):
+    if shape not in ((n,), (1, n)):
+        return None
+    try:
+        storage, layout = ir.as_storage_and_layout(bias, freeze=False)
+    except NotImplementedError:
+        return None
+    if (
+        not _has_zero_offset_storage(storage, dtype)
+        or layout.offset != 0
+        or layout.stride[-1] != 1
+    ):
+        return None
+    return ir.ReinterpretView(data=storage, layout=ir.FixedLayout(device, dtype, [n]))
+
+
+def matmul_template(a, b, *, bias=None, alpha=1, beta=1):
     device, dtype = a.get_device(), a.get_dtype()
     if (
         device != b.get_device()
@@ -43,21 +100,30 @@ def matmul_template(a, b):
     ):
         return None
 
+    addmm = bias is not None
+    if addmm:
+        # Native NPU addmm can round the matmul result before applying
+        # non-unit scales. Only lower the verified FP32 accumulator cases.
+        if (
+            bias.get_device() != device
+            or bias.get_dtype() != dtype
+            or type(alpha) not in (int, float)
+            or type(beta) not in (int, float)
+            or alpha != 1
+            or beta not in (0, 1)
+        ):
+            return None
+
     try:
         a_storage, a_layout = _fixed_storage_and_layout(a)
         b_storage, b_layout = _fixed_storage_and_layout(b)
     except NotImplementedError:
         return None
 
-    for storage in (a_storage, b_storage):
-        storage_layout = storage.get_layout()
-        if (
-            not isinstance(storage_layout, ir.FixedLayout)
-            or storage_layout.dtype != dtype
-            or storage_layout.offset != 0
-            or V.graph.graph_input_storage_offsets.get(storage.get_name(), 0) != 0
-        ):
-            return None
+    if not all(
+        _has_zero_offset_storage(storage, dtype) for storage in (a_storage, b_storage)
+    ):
+        return None
 
     plan = plan_matmul(
         a_layout.size,
@@ -79,4 +145,31 @@ def matmul_template(a, b):
         ir.ReinterpretView(data=a_storage, layout=a_layout),
         ir.ReinterpretView(data=b_storage, layout=rhs_layout),
     ]
-    return ir.TensorBox.create(TileLangMatmulBuffer(plan, device, inputs))
+    bias_view = None
+    if addmm:
+        shape = tuple(bias.get_size())
+        if not all(isinstance(size, (int, sympy.Integer)) for size in shape):
+            return None
+        if not is_expandable_to(shape, (plan.m, plan.n)):
+            return None
+        if beta != 0:
+            bias_view = _row_bias_view(bias, shape, dtype, device, plan.n)
+            if bias_view is None:
+                return None
+            inputs.append(bias_view)
+    prologue_inputs = OrderedSet()
+    if a_storage.get_name() != b_storage.get_name():
+        for slot, storage in enumerate((a_storage, b_storage)):
+            buffer = storage.data
+            if (
+                supports_matmul_prologue(plan, slot)
+                and (bias_view is None or bias_view.get_name() != storage.get_name())
+                and isinstance(buffer, ir.ComputedBuffer)
+                and isinstance(buffer.data, ir.Pointwise)
+            ):
+                prologue_inputs.add(storage.get_name())
+    return ir.TensorBox.create(
+        TileLangMatmulBuffer(
+            plan, device, inputs, prologue_inputs=prologue_inputs, addmm=addmm
+        )
+    )

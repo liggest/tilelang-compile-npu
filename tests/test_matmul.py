@@ -102,18 +102,21 @@ class CpuCube:
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(
-    "m,n,k,transpose_rhs",
+    "m,n,k,transpose_rhs,tile_k",
     [
-        (32, 64, 64, True),
-        (32, 64, 64, False),
-        (8, 64, 64, True),
-        (1, 64, 64, True),
-        (3, 16, 32, True),
-        (13, 48, 48, False),
-        (96, 80, 48, True),
+        (32, 64, 64, True, 64),
+        (32, 64, 64, False, 64),
+        (8, 64, 64, True, 64),
+        (1, 64, 64, True, 64),
+        (3, 16, 32, True, 32),
+        (13, 48, 48, False, 16),
+        (13, 48, 80, False, 16),
+        (96, 80, 48, True, 16),
+        (32, 64, 384, True, 128),
+        (64, 128, 512, True, 256),
     ],
 )
-def test_generated_matmul_dataflow(dtype, m, n, k, transpose_rhs):
+def test_generated_matmul_dataflow(dtype, m, n, k, transpose_rhs, tile_k):
     generator = torch.Generator().manual_seed(77)
     a = (torch.randint(-83, 97, (m, k), generator=generator) / 256).to(dtype)
     rhs_shape = (n, k) if transpose_rhs else (k, n)
@@ -130,6 +133,7 @@ def test_generated_matmul_dataflow(dtype, m, n, k, transpose_rhs):
     assert plan is not None
     assert plan.rhs_transposed == transpose_rhs
     assert plan.rhs_storage_shape == rhs_shape
+    assert plan.tile_k == tile_k
     assert plan.blocks <= 2
     out = torch.full((m, n), float("nan"), dtype=dtype)
     runtime = CpuCube(out)
@@ -152,7 +156,9 @@ def test_generated_matmul_dataflow(dtype, m, n, k, transpose_rhs):
         (8, 64, 64, True),
         (1, 64, 64, True),
         (3, 16, 64, True),
+        (13, 48, 80, False),
         (96, 80, 48, False),
+        (64, 128, 512, True),
     ],
 )
 def test_matmul_lowers_through_compiler_source_abi(
@@ -218,7 +224,7 @@ def test_matmul_lowers_through_compiler_source_abi(
         kernel = PyCodeCache.load(code).main_kernel
         pto_ir = kernel.compile().mlir_text()
         assert "pto.mad " in pto_ir
-        assert "pto.mad_acc " in pto_ir
+        assert ("pto.mad_acc " in pto_ir) == (k > plan.tile_k)
         assert "pto.mte_l0c_ub" not in pto_ir
         assert "pto.vcvt" not in pto_ir
         (store,) = [line for line in pto_ir.splitlines() if "pto.mte_l0c_gm " in line]

@@ -1,0 +1,333 @@
+"""Native TemplateBuffer fusion, generated source and NPU matmul epilogues."""
+
+import ast
+import os
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+import torch
+from torch._inductor import config
+from torch._inductor.codecache import PyCodeCache
+from torch._inductor.debug import DebugContext
+from torch._inductor.decomposition import select_decomp_table
+from torch._inductor.fx_passes.post_grad import post_grad_passes
+from torch._inductor.graph import GraphLowering
+from torch._inductor.utils import run_and_get_code
+from torch._inductor.virtualized import V
+from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
+from torch.fx.experimental.proxy_tensor import make_fx
+
+import tilelang_compile_npu as tlcn
+from tilelang_compile_npu import compiler
+
+
+def add_bias(x, weight, bias):
+    return torch.mm(x, weight.t()) + bias
+
+
+def relu_bias(x, weight, bias):
+    return add_bias(x, weight, bias).relu()
+
+
+def escape_mm(x, weight, bias):
+    mm = torch.mm(x, weight.t())
+    return mm, (mm + bias).relu()
+
+
+def inputs(m, n, dtype):
+    half_ulp = 2**-8 if dtype == torch.bfloat16 else 2**-11
+    col = torch.arange(n)
+    x = torch.zeros((m, 64), dtype=dtype)
+    x[:, :2] = 1
+    x[:, 32] = torch.arange(m) / 8
+    weight = torch.zeros((n, 64), dtype=dtype)
+    weight[:, 0] = (col % 8 - 2) / 2
+    weight[:, 1] = half_ulp
+    weight[:, 32] = (col // 8 + 1) / 8
+    bias = ((col % 7 - 3) / 4).to(dtype)
+    # The first column is a positive tie at one. Its rounded matmul value
+    # cancels the bias, whereas adding to the accumulator leaves half an ULP.
+    weight[0, 0], weight[0, 32], bias[0] = 1, 0, -1
+    return x, weight, bias
+
+
+FUSED_CASES = [
+    (relu_bias, m, 64, dtype)
+    for dtype in (torch.bfloat16, torch.float16)
+    for m in (32, 13, 1)
+] + [
+    (add_bias, 13, 64, torch.bfloat16),
+    (relu_bias, 13, 48, torch.bfloat16),
+]
+
+
+def case_id(case):
+    fn, m, n, dtype = case
+    return f"{fn.__name__}-m{m}-n{n}-{str(dtype).removeprefix('torch.')}"
+
+
+@pytest.fixture
+def offline_codegen(monkeypatch):
+    from torch_npu.npu import _backends
+    from torch_npu.utils._dynamo import _NpuBackendScope
+    from torch_npu.utils._dynamo_device import NpuInterface
+
+    tlcn.install()
+    props = SimpleNamespace(name="Ascend950DT", cube_core_num=28, vector_core_num=56)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Source-only test attempted real NPU initialization")
+
+    monkeypatch.setattr(torch.npu, "_lazy_init", forbidden)
+    monkeypatch.setattr(torch.npu, "current_device", lambda: 0)
+    monkeypatch.setattr(torch.npu, "get_device_properties", lambda device=None: props)
+    monkeypatch.setattr(NpuInterface, "current_device", staticmethod(lambda: 0))
+    monkeypatch.setattr(
+        NpuInterface.Worker,
+        "get_device_properties",
+        staticmethod(lambda device=None: props),
+    )
+    monkeypatch.setattr(_backends, "get_soc_version", lambda: 260)
+
+    def codegen(fn, args, target, *, pattern_matcher=True):
+        mode = FakeTensorMode()
+        fake = [
+            FakeTensor(
+                mode, torch.empty_like(arg, device="meta"), torch.device("npu:0")
+            )
+            for arg in args
+        ]
+        with (
+            _NpuBackendScope("tilelang"),
+            DebugContext(),
+            torch.inference_mode(),
+            mode,
+            V.set_fake_mode(mode),
+            config.patch(
+                tilelang_options={"target": target},
+                cpp_wrapper=False,
+                pattern_matcher=pattern_matcher,
+            ),
+        ):
+            gm = make_fx(
+                fn, decomposition_table=select_decomp_table(), tracing_mode="fake"
+            )(*fake)
+            post_grad_passes(gm, is_inference=True)
+            graph = GraphLowering(gm, fake, is_inference=True)
+            with V.set_graph_handler(graph):
+                graph.run(*fake)
+                wrapper, _ = graph.codegen()
+        return wrapper.value
+
+    return codegen
+
+
+def wrapper_kernels(wrapper):
+    tree = ast.parse(wrapper)
+    return {
+        node.targets[0].id: ast.literal_eval(node.value.args[0])
+        for node in tree.body
+        if (
+            isinstance(node, ast.Assign)
+            and isinstance(node.value, ast.Call)
+            and isinstance(node.value.func, ast.Name)
+            and node.value.func.id == "_tlcn_compile_kernel"
+        )
+    }
+
+
+def check_fused_wrapper(wrapper, fn, case):
+    _, m, n, dtype = case
+    ((kernel, source),) = wrapper_kernels(wrapper).items()
+    call = next(
+        node
+        for node in ast.walk(ast.parse(wrapper))
+        if isinstance(node, ast.FunctionDef) and node.name == "call"
+    )
+    calls = [
+        node
+        for node in ast.walk(call)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    ]
+    assert len([node for node in calls if node.func.id == kernel]) == 1
+    assert (
+        len([node for node in calls if node.func.id.startswith("empty_strided")]) == 1
+    )
+    assert all(
+        node.id != "buf0" for node in ast.walk(call) if isinstance(node, ast.Name)
+    )
+    assert "T.MixedKernel(" in source and "T.dual_copy(" in source
+    assert "T.copy(acc[" not in source
+    assert source.count("T.simd.vrelu(") == int(fn is relu_bias)
+    assert len(ast.parse(source).body[-1].args.args) == 4
+    dtype_name = str(dtype).removeprefix("torch.")
+    round_mm = source.index(f', "{dtype_name}", mask=mask, sat=False)')
+    add = source.index("T.simd.vadd(")
+    assert round_mm < add
+    assert f'T.Tensor({(m, n)}, "{dtype_name}")' in source
+    if m < 16:
+        assert f"T.fill(a_l1[{m}:16, :], 0)" in source
+        assert f"T.dual_copy(acc[:{2 * ((m + 1) // 2)}, :]" in source
+        assert ("if sid == 1:" in source) == (m > 1)
+    return source
+
+
+def lower_kernel_source(program, target):
+    import tilelang
+    from tilelang.ascend.target import normalize_ascend_target, normalize_pto_target
+
+    context = normalize_ascend_target(target) or normalize_pto_target(target)
+    with context:
+        return tilelang.lower(
+            program,
+            target=context,
+            enable_host_codegen=False,
+            enable_device_compile=False,
+        ).kernel_source
+
+
+@pytest.mark.parametrize("case", FUSED_CASES, ids=case_id)
+def test_matmul_epilogue_source(case, offline_codegen, monkeypatch, tmp_path):
+    import tilelang
+
+    fn, m, n, dtype = case
+    args = inputs(m, n, dtype)
+    a, weight, bias = args
+    raw = a.float() @ weight.float().t()
+    expected = ((raw.to(dtype)).float() + bias.float()).to(dtype)
+    unrounded = (raw + bias.float()).to(dtype)
+    if fn is relu_bias:
+        expected, unrounded = expected.relu(), unrounded.relu()
+    torch.testing.assert_close(fn(*args), expected, rtol=0, atol=0)
+    assert torch.all(expected[:, 0] == 0) and torch.all(unrounded[:, 0] > 0)
+
+    def lower_source(program, *, target, out_idx, execution_backend):
+        assert out_idx is None and execution_backend == "tvm_ffi"
+        buffers = [program.buffer_map[param] for param in program.params]
+        assert [tuple(map(int, buf.shape)) for buf in buffers] == [
+            (m, 64),
+            (n, 64),
+            (n,),
+            (m, n),
+        ]
+        assert [str(buf.dtype) for buf in buffers] == [
+            str(dtype).removeprefix("torch.")
+        ] * 4
+        return lower_kernel_source(program, target)
+
+    monkeypatch.setattr(tilelang, "compile", lower_source)
+    sources = []
+    for target in ("ascend", "pto"):
+        wrapper = offline_codegen(fn, args, target, pattern_matcher=fn is not add_bias)
+        (tmp_path / f"{target}-wrapper.py").write_text(wrapper)
+        source = check_fused_wrapper(wrapper, fn, case)
+        sources.append(source)
+        code = compiler.compile_kernel(source, target=target)
+        if target == "ascend":
+            (tmp_path / "ascend.cpp").write_text(code)
+            assert "asc_mmad" in code and "asc_copy_l0c2ub" in code
+            assert "asc_copy_l0c2gm" not in code
+        else:
+            (tmp_path / "pto.py").write_text(code)
+            mlir = PyCodeCache.load(code).main_kernel.compile().mlir_text()
+            (tmp_path / "pto.mlir").write_text(mlir)
+            assert "pto.mad " in mlir and "pto.mte_l0c_ub " in mlir
+            assert "pto.mte_l0c_gm " not in mlir
+    assert sources[0] == sources[1]
+    (tmp_path / "frontend.py").write_text(sources[0])
+
+
+@pytest.mark.parametrize(("m", "n", "k"), [(512, 512, 512), (32, 928, 32)])
+def test_matmul_epilogue_partial_round_source(m, n, k, offline_codegen):
+    dtype = torch.bfloat16
+    args = tuple(torch.empty(shape, dtype=dtype) for shape in ((m, k), (n, k), (n,)))
+    sources = []
+    for target in ("ascend", "pto"):
+        wrapper = offline_codegen(relu_bias, args, target)
+        source = check_fused_wrapper(wrapper, relu_bias, (relu_bias, m, n, dtype))
+        sources.append(source)
+        # Both shapes use 32x32 output tiles, with a partial round on 28 cores.
+        tiles = (m // 32) * (n // 32)
+        assert "T.MixedKernel(28)" in source
+        assert f"T.serial(({tiles + 27} - bx) // 28)" in source
+        assert "if tile <" not in source
+        code = lower_kernel_source(PyCodeCache.load(source).main, target)
+        if target == "ascend":
+            assert code.count("asc_copy_ub2gm_align(") == 2
+        else:
+            mlir = PyCodeCache.load(code).main_kernel.compile().mlir_text()
+            assert mlir.count("pto.mte_ub_gm ") == 2
+    assert sources[0] == sources[1]
+
+
+@pytest.mark.parametrize("case", ["escape-mm", "dense-input"])
+def test_matmul_epilogue_fusion_boundary(case, offline_codegen):
+    x, weight, bias = inputs(13, 64, torch.bfloat16)
+    fn = escape_mm
+    if case == "dense-input":
+        fn = relu_bias
+        bias = bias.expand_as(x).contiguous()
+    wrapper = offline_codegen(fn, (x, weight, bias), "ascend")
+    sources = list(wrapper_kernels(wrapper).values())
+    assert len(sources) == 2
+    assert "T.gemm(" in sources[0] and "T.copy(acc[" in sources[0]
+    assert "T.SimdVF(" in sources[1]
+    assert all("T.MixedKernel(" not in source for source in sources)
+
+
+@pytest.mark.npu
+@pytest.mark.skipif(os.getenv("TLCN_RUN_NPU") != "1", reason="requires NPU opt-in")
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+@pytest.mark.parametrize(
+    "case", [*FUSED_CASES, (escape_mm, 13, 64, torch.bfloat16)], ids=case_id
+)
+def test_compiled_matmul_epilogue(case, target, monkeypatch, tmp_path):
+    fn, m, n, dtype = case
+    tlcn.install()
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "inductor"))
+    actual_compile = compiler.compile_kernel
+    launches = []
+    sources = []
+
+    def observe(source, **options):
+        (tmp_path / f"kernel_{len(sources)}.py").write_text(source)
+        sources.append(source)
+        kernel = actual_compile(source, **options)
+
+        def launch(*args):
+            launches.append((source, args))
+            return kernel(*args)
+
+        return launch
+
+    with config.patch(force_disable_caches=True), torch.inference_mode():
+        args = tuple(arg.to("npu:0") for arg in inputs(m, n, dtype))
+        expected = fn(*args)
+        options = {"npu_backend": "tilelang", "tilelang_options": {"target": target}}
+        # The default post-grad rewrite folds a returned mm + bias into
+        # addmm. Keep the explicit rounding boundary in this test.
+        if fn is add_bias:
+            options["pattern_matcher"] = False
+        compiled = torch.compile(
+            fn,
+            backend="inductor",
+            options=options,
+            dynamic=False,
+            fullgraph=True,
+        )
+        with patch.object(compiler, "compile_kernel", side_effect=observe):
+            actual, (wrapper,) = run_and_get_code(compiled, *args)
+        (tmp_path / "wrapper.py").write_text(wrapper)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    if fn is escape_mm:
+        assert len(launches) == 2
+        assert "T.copy(acc[" in launches[0][0]
+        assert launches[0][1][-1] is actual[0]
+    else:
+        ((source, launch_args),) = launches
+        assert source == check_fused_wrapper(wrapper, fn, case)
+        assert len(launch_args) == 4 and launch_args[-1] is actual
+        assert (
+            actual.dtype == dtype and actual.shape == (m, n) and actual.is_contiguous()
+        )
