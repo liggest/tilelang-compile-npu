@@ -2,18 +2,29 @@
 
 import inspect
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import torch
 
 from tilelang_compile_npu.compiler import compile_kernel
 
 
-@pytest.mark.parametrize("target", ["ascend", "pto"])
-@pytest.mark.parametrize("execution_backend", ["tvm_ffi", "cython"])
+@pytest.mark.parametrize(
+    ("target", "execution_backend", "packed"),
+    [
+        ("ascend", "tvm_ffi", False),
+        ("pto", "tvm_ffi", False),
+        ("ascend", "cython", True),
+        ("pto", "pto", True),
+        ("ascend", "auto", True),
+        ("pto", "auto", True),
+    ],
+)
 def test_frontend_is_inspectable_and_output_is_explicit(
-    monkeypatch, target, execution_backend
+    monkeypatch, target, execution_backend, packed
 ):
     source = "def main(x, y, out):\n    out[0] = x[0] + y[0]\n"
 
@@ -34,6 +45,7 @@ def test_frontend_is_inspectable_and_output_is_explicit(
     )
     kernel = compile_kernel(
         source,
+        packed,
         target=target,
         execution_backend=execution_backend,
         pass_configs={"some.pass": True},
@@ -42,3 +54,51 @@ def test_frontend_is_inspectable_and_output_is_explicit(
     output = [0]
     kernel([2], [3], output)
     assert output == [5]
+
+
+@pytest.mark.parametrize("profile", [False, True])
+def test_generated_wrapper_reuses_the_tvm_ffi_entry(monkeypatch, profile):
+    from unittest.mock import Mock
+
+    from tilelang import tvm
+    from tilelang.ascend import torch_exchange
+    from tilelang.ascend.host_profile import maybe_wrap_host_profile
+
+    monkeypatch.setenv("TILELANG_ASCEND_PROFILE", "1" if profile else "0")
+    record = Mock(side_effect=lambda _: nullcontext())
+    monkeypatch.setattr(torch.profiler, "record_function", record)
+    install = Mock()
+    monkeypatch.setattr(torch_exchange, "install_torch_npu_stream_exchange", install)
+    entry = Mock()
+    module = SimpleNamespace(main=entry)
+    executable = tvm.runtime.Executable(None)
+    executable.jit = Mock(return_value=module)
+    get_executable = Mock(return_value=executable)
+    kernel = SimpleNamespace(
+        adapter=SimpleNamespace(get_exportable_executable=get_executable),
+        execution_backend_spec=SimpleNamespace(wrap_callable=maybe_wrap_host_profile),
+        prim_func=SimpleNamespace(attrs={"global_symbol": "main"}),
+        get_kernel_source=lambda: "generated device source",
+    )
+    monkeypatch.setitem(
+        sys.modules,
+        "tilelang",
+        SimpleNamespace(compile=lambda *args, **kwargs: kernel, tvm=tvm),
+    )
+
+    launch = compile_kernel("def main(inp, out): pass\n", True)
+    source, first, second = object(), object(), object()
+    launch(source, first)
+    launch(source, second)
+
+    install.assert_called_once_with()
+    get_executable.assert_called_once_with()
+    executable.jit.assert_called_once_with()
+    assert [call.args for call in entry.call_args_list] == [
+        (source, first),
+        (source, second),
+    ]
+    assert launch.get_kernel_source() == "generated device source"
+    assert [call.args for call in record.call_args_list] == (
+        [("tilelang::main",)] * 2 if profile else []
+    )

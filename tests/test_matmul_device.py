@@ -75,7 +75,7 @@ def test_compiled_cube_mm(m, n, layout, dtype, target, tmp_path):
     actual_compile = compiler.compile_kernel
     launches = []
 
-    def observe(source, **options):
+    def observe(source, *compile_args, **options):
         (tmp_path / "kernel.py").write_text(source)
         assert options["target"] == target
         assert "T.Kernel(" in source
@@ -84,7 +84,7 @@ def test_compiled_cube_mm(m, n, layout, dtype, target, tmp_path):
         assert "T.MixedKernel(" not in source
         assert "T.SimdVF(" not in source
         try:
-            kernel = actual_compile(source, **options)
+            kernel = actual_compile(source, *compile_args, **options)
         except tvm.error.InternalError as error:
             known_error = (
                 "PTO L0C-to-GM currently supports quant_pre 0 (no conversion) "
@@ -143,8 +143,8 @@ def test_scaled_rhs_transpose_reuses_vector_output_in_cube(target, tmp_path):
     actual_compile = compiler.compile_kernel
     launches = []
 
-    def observe(source, **options):
-        kernel = actual_compile(source, **options)
+    def observe(source, *compile_args, **options):
+        kernel = actual_compile(source, *compile_args, **options)
 
         def launch(*args):
             launches.append(("T.gemm(" in source, args))

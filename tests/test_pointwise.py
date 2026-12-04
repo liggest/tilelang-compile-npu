@@ -84,7 +84,7 @@ def _check(
     original_compile = compiler.compile_kernel
     sources, effective_options, launches = [], [], []
 
-    def observe(source, **options):
+    def observe(source, *compile_args, **options):
         index = len(sources)
         sources.append(source)
         effective_options.append(options)
@@ -92,7 +92,7 @@ def _check(
         (tmp_path / "effective_options.json").write_text(
             json.dumps(effective_options, indent=2, default=repr) + "\n"
         )
-        kernel = original_compile(source, **options)
+        kernel = original_compile(source, *compile_args, **options)
 
         def call(*tensors):
             launches.append(tensors)

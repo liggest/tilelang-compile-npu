@@ -141,9 +141,9 @@ def test_compiled_addmm_matches_eager_npu(addmm_case, target, monkeypatch, tmp_p
     actual_compile = compiler.compile_kernel
     launches = []
 
-    def observe(source, **options):
+    def observe(source, *compile_args, **options):
         (tmp_path / "kernel.py").write_text(source)
-        kernel = actual_compile(source, **options)
+        kernel = actual_compile(source, *compile_args, **options)
 
         def launch(*args):
             launches.append(args)

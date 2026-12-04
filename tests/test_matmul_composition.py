@@ -267,8 +267,8 @@ def test_compiled_matmul_composition(side, dtype, target, monkeypatch, tmp_path)
     actual_compile = compiler.compile_kernel
     launches = []
 
-    def observe(source, **options):
-        kernel = actual_compile(source, **options)
+    def observe(source, *compile_args, **options):
+        kernel = actual_compile(source, *compile_args, **options)
 
         def launch(*args):
             launches.append((source, args))

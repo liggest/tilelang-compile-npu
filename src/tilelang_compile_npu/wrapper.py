@@ -38,6 +38,6 @@ class TileLangWrapperCodeGen(NPUPythonWrapperCodeGen):
             )
             self.define_kernel(
                 name,
-                f"_tlcn_compile_kernel({source!r}, **{compile_options!r})",
+                f"_tlcn_compile_kernel({source!r}, True, **{compile_options!r})",
             )
         return self.src_to_kernel[key]

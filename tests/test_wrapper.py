@@ -36,7 +36,8 @@ def test_pass_config_enum_is_serializable_and_matches_string_key(wrapper):
     expression = ast.parse(definitions[0][1], mode="eval")
     submitted = {}
 
-    def compile_kernel(source, **options):
+    def compile_kernel(source, fast_path, **options):
+        assert fast_path is True
         assert source == "source"
         submitted.update(options)
 
@@ -71,7 +72,7 @@ def test_wrapper_leaves_pass_config_defaults_and_values_to_compiler(
     TileLangWrapperCodeGen.define_tilelang_kernel(wrapper, "source", requested)
     submitted = eval(
         wrapper.definitions[0][1],
-        {"_tlcn_compile_kernel": lambda source, **options: options},
+        {"_tlcn_compile_kernel": lambda source, fast_path, **options: options},
     )
     assert submitted == requested
     if requested.get("pass_configs"):

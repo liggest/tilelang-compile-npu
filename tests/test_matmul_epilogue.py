@@ -290,10 +290,10 @@ def test_compiled_matmul_epilogue(case, target, monkeypatch, tmp_path):
     launches = []
     sources = []
 
-    def observe(source, **options):
+    def observe(source, *compile_args, **options):
         (tmp_path / f"kernel_{len(sources)}.py").write_text(source)
         sources.append(source)
-        kernel = actual_compile(source, **options)
+        kernel = actual_compile(source, *compile_args, **options)
 
         def launch(*args):
             launches.append((source, args))
