@@ -39,6 +39,20 @@ class TileLangOpsHandler(DefaultHandler):
     def store(self, name, index, value, mode=None):
         return self._store(name, index, value, mode=mode)
 
+    def load_vector(self, pointer, dtype: torch.dtype, *, fp32_dist=None):
+        """Load a SIMD register from a tile address chosen by the caller."""
+        dist = fp32_dist if dtype == torch.float32 else "UNPK_B16"
+        option = f', "{dist}"' if dist else ""
+        name = self._emit(f"T.simd.vld({pointer}{option})")
+        return name if dtype == torch.float32 else PackedVector(name, dtype)
+
+    @staticmethod
+    def render_vector_store(pointer, value: str | PackedVector) -> str:
+        """Render a masked store of a value already rounded to its buffer dtype."""
+        if isinstance(value, PackedVector):
+            return f'T.simd.vsts({pointer}, {value.name}, mask, "PK_B32")'
+        return f"T.simd.vsts({pointer}, {value}, mask)"
+
     def constant(self, value, dtype=torch.float32):
         # OpOverrides.relu uses constant(0, torch.int32). This permits that
         # scalar literal, not integer vector arithmetic or integer buffers.
@@ -102,14 +116,26 @@ class TileLangOpsHandler(DefaultHandler):
         right = self.as_fp32(right)
         return self._emit(f"T.simd.{intrinsic}({left}, {right}, mask)")
 
+    def _commutative_binary(self, intrinsic: str, left, right) -> str:
+        for vector, scalar in ((left, right), (right, left)):
+            if isinstance(vector, (str, PackedVector)) and type(scalar) in (int, float):
+                scalar = c_float(scalar).value
+                # Keep nonfinite immediates on the existing vector-broadcast path.
+                if math.isfinite(scalar):
+                    vector = self.as_fp32(vector)
+                    return self._emit(
+                        f"T.simd.{intrinsic}s({vector}, {scalar!r}, mask)"
+                    )
+        return self._binary(intrinsic, left, right)
+
     def add(self, left, right):
-        return self._binary("vadd", left, right)
+        return self._commutative_binary("vadd", left, right)
 
     def sub(self, left, right):
         return self._binary("vsub", left, right)
 
     def mul(self, left, right):
-        return self._binary("vmul", left, right)
+        return self._commutative_binary("vmul", left, right)
 
     def truediv(self, left, right):
         return self._binary("vdiv", left, right)
@@ -123,6 +149,9 @@ class TileLangOpsHandler(DefaultHandler):
     def rsqrt(self, value):
         return self.reciprocal(self._unary("vsqrt", value, precision="ftz_false"))
 
+    def abs(self, value):
+        return self._unary("vabs", value)
+
     def relu(self, value):
         return self._unary("vrelu", value)
 
@@ -135,11 +164,7 @@ class TileLangOpsHandler(DefaultHandler):
                 and math.copysign(1.0, value) > 0
             ):
                 return self.relu(other)
-        left = self.as_fp32(left)
-        right = self.as_fp32(right)
-        # Ordered comparison selects a NaN on the right. A self-comparison
-        # also preserves a NaN on the left.
-        greater = self._emit(f'T.simd.vcmp({left}, {right}, mask, op="gt")')
-        result = self._emit(f"T.simd.vsel({left}, {right}, {greater})")
-        ordered = self._emit(f'T.simd.vcmp({left}, {left}, mask, op="eq")')
-        return self._emit(f"T.simd.vsel({result}, {left}, {ordered})")
+        return self._binary("vmax", left, right)
+
+    def minimum(self, left, right):
+        return self._binary("vmin", left, right)

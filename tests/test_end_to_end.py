@@ -112,7 +112,7 @@ def test_graph_cache_reload_in_fresh_processes(tmp_path):
 
 @pytest.mark.parametrize("target", ["ascend", "pto"])
 @pytest.mark.parametrize(
-    "case,numel", [("div", 1024), ("noncontiguous", 1024), ("dtype", 65)]
+    "case,numel", [("sin", 1024), ("noncontiguous", 1024), ("dtype", 65)]
 )
 def test_unsupported_computation(target, case, numel, tmp_path):
     _run_subprocess(tmp_path, target, case, numel)
@@ -126,7 +126,10 @@ def _run_case(target, case, numel, output_dir):
     from tilelang_compile_npu import compiler
 
     tlcn.install()
-    fn = (lambda a, b: a / b) if case == "div" else (lambda a, b: a + b)
+
+    def fn(a, b):
+        return a.sin() + b if case == "sin" else a + b
+
     compiled = torch.compile(
         fn,
         backend="inductor",
@@ -135,9 +138,12 @@ def _run_case(target, case, numel, output_dir):
         fullgraph=True,
     )
     with torch.inference_mode():
-        dtype = torch.float16 if case == "dtype" else torch.float32
-        a = torch.randn(numel, device="npu", dtype=dtype)
-        b = torch.randn_like(a)
+        if case == "dtype":
+            a = torch.randint(-8, 8, (numel,), device="npu", dtype=torch.int32)
+            b = torch.randint_like(a, -8, 8)
+        else:
+            a = torch.randn(numel, device="npu", dtype=torch.float32)
+            b = torch.randn_like(a)
         if case == "noncontiguous":
             a = torch.randn(numel * 2, device="npu", dtype=torch.float32)[::2]
 

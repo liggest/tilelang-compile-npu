@@ -13,7 +13,7 @@ from torch._inductor.utils import IndentedBuffer
 from torch._inductor.virtualized import V
 
 from .indexing import FLOAT_DTYPES, loop_indices, static_shape
-from .ops import PackedVector, TileLangOpsHandler
+from .ops import TileLangOpsHandler
 
 LANES = 64  # A 256-byte FP32 SIMD register.
 MAX_WIDTH = 4 * LANES
@@ -66,17 +66,14 @@ class RowPhase(WrapperHandler):
         if name not in self.loaded:
             vector = buffer.elements != 1
             index = "offset" if vector else "0"
-            low_precision = buffer.dtype != torch.float32
-            if low_precision:
-                dist = ', "UNPK_B16"'
-            else:
-                dist = "" if vector else ', "BRC_B32"'
-            register = self.emit(f"T.simd.vld({buffer.tile}[{index}]{dist})")
-            if low_precision:
-                register = PackedVector(register, buffer.dtype)
-                if not vector:
-                    wide = self.ops.as_fp32(register)
-                    register = self.emit(f"T.simd.vdupv({wide}, mask)")
+            register = self.ops.load_vector(
+                f"{buffer.tile}[{index}]",
+                buffer.dtype,
+                fp32_dist=None if vector else "BRC_B32",
+            )
+            if not vector and buffer.dtype != torch.float32:
+                wide = self.ops.as_fp32(register)
+                register = self.emit(f"T.simd.vdupv({wide}, mask)")
             self.loaded[name] = register
         return self.loaded[name]
 
@@ -85,10 +82,9 @@ class RowPhase(WrapperHandler):
             raise NotImplementedError("TileLang row maps require direct stores")
         buffer = self.kernel.access(name, index, self.elements, output=True)
         value = self.ops.to_storage(value, buffer.dtype)
-        dist = ""
-        if isinstance(value, PackedVector):
-            value, dist = value.name, ', "PK_B32"'
-        self.lines.writeline(f"T.simd.vsts({buffer.tile}[offset], {value}, mask{dist})")
+        self.lines.writeline(
+            self.ops.render_vector_store(f"{buffer.tile}[offset]", value)
+        )
 
     def reduction(self, dtype, src_dtype, reduction_type, value):
         if (
@@ -200,16 +196,20 @@ class TileLangRowKernel:
         return buffer
 
     def _row_slice(self, shape):
-        if shape == (self.rows, self.width):
+        # The LoopBody index check verifies the row boundaries of the flat
+        # view, including views that split or combine contiguous dimensions.
+        elements = prod(shape)
+        if elements == self.rows * self.width:
             return self.width, self.width
-        if shape in ((self.rows,), (self.rows, 1)) or (self.rows == 1 and shape == ()):
+        if elements == self.rows:
             return 1, 1
         if shape == (self.width,):
             return self.width, 0
-        if prod(shape) == 1:
+        if elements == 1:
             return 1, 0
         raise NotImplementedError(
-            "TileLang row kernel requires a dense rank-2 input or broadcast"
+            "TileLang row kernel requires dense rows or a row broadcast: "
+            f"shape={shape}, rows={self.rows}, width={self.width}"
         )
 
     def replay(self):

@@ -82,11 +82,24 @@ class CpuSimd:
     def vadd(self, left, right, mask):
         return self.binary(torch.add, left, right, mask)
 
+    def vadds(self, vector, scalar, mask):
+        return self.scalar_binary(torch.add, vector, scalar, mask)
+
     def vsub(self, left, right, mask):
         return self.binary(torch.sub, left, right, mask)
 
     def vmul(self, left, right, mask):
         return self.binary(torch.mul, left, right, mask)
+
+    def vmuls(self, vector, scalar, mask):
+        return self.scalar_binary(torch.mul, vector, scalar, mask)
+
+    def scalar_binary(self, fn, vector, scalar, mask):
+        self.active(mask)
+        self.vector(vector)
+        assert type(scalar) is float
+        self.vector_ops += 1
+        return torch.where(mask, fn(vector, scalar), 0.0)
 
     def vdiv(self, left, right, mask):
         return self.binary(torch.div, left, right, mask)
@@ -103,17 +116,11 @@ class CpuSimd:
         assert precision == "ftz_false"
         return torch.where(mask, torch.sqrt(value), 0.0)
 
-    def vcmp(self, left, right, mask, *, op):
-        self.active(mask)
-        self.vector(left)
-        self.vector(right)
-        return mask & {"eq": torch.eq, "gt": torch.gt}[op](left, right)
+    def vmax(self, left, right, mask):
+        return self.binary(torch.maximum, left, right, mask)
 
-    def vsel(self, left, right, predicate):
-        self.active(predicate)
-        self.vector(left)
-        self.vector(right)
-        return torch.where(predicate, left, right)
+    def vmin(self, left, right, mask):
+        return self.binary(torch.minimum, left, right, mask)
 
     def vrelu(self, value, mask):
         self.active(mask)
@@ -192,9 +199,7 @@ def test_real_lowering_uses_actual_input_values(operation):
 
 @pytest.mark.parametrize("operation", ["add", "sub", "mul"])
 @pytest.mark.parametrize("scalar_left", [False, True])
-def test_real_scalar_lowering_broadcasts_without_changing_operand_order(
-    operation, scalar_left
-):
+def test_real_scalar_lowering_preserves_operand_order(operation, scalar_left):
     fn = getattr(lowering, operation)
     emitter = lower_expression(
         lambda left, right: fn(-2.5, left) if scalar_left else fn(left, -2.5)
@@ -204,7 +209,11 @@ def test_real_scalar_lowering_broadcasts_without_changing_operand_order(
     eager = getattr(torch, operation)
     scalar = torch.full_like(values, -2.5)
     expected = eager(scalar, values) if scalar_left else eager(values, scalar)
-    assert runtime.broadcasts.count(-2.5) == 1
+    if operation == "sub":
+        assert runtime.broadcasts == [-2.5]
+    else:
+        assert f"T.simd.v{operation}s(" in emitter.compute.getvalue()
+        assert not runtime.broadcasts
     assert emitter.loaded == ["left"]
     assert_fp32_equal(actual, expected)
 
@@ -265,7 +274,13 @@ def test_nonfinite_and_signed_zero_constants_are_executable_literals(scalar, ope
         8
     )
     actual, runtime = execute(emitter, {"left": values}, result=result)
-    assert runtime.broadcasts
+    if operation != "sub" and scalar == 0:
+        assert f"T.simd.v{operation}s({register}, -0.0, mask)" in (
+            emitter.compute.getvalue()
+        )
+        assert not runtime.broadcasts
+    else:
+        assert runtime.broadcasts
     assert_fp32_equal(
         actual, getattr(torch, operation)(values, torch.full_like(values, scalar))
     )
@@ -299,7 +314,19 @@ def test_true_maximum_propagates_nan_and_compares_valid_lanes():
     torch.testing.assert_close(
         actual[:9], torch.maximum(left, right)[:9], rtol=0, atol=0, equal_nan=True
     )
-    assert "T.simd.vrelu" not in emitter.compute.getvalue()
+    assert "T.simd.vmax(" in emitter.compute.getvalue()
+
+
+def test_minimum_propagates_nan_and_preserves_the_active_lanes():
+    left = torch.tensor([-3.0, 5.0, float("nan"), 3.0, -0.0, 0.0]).repeat(11)[:64]
+    right = torch.tensor([2.0, -5.0, 1.0, float("nan"), 0.0, -0.0]).repeat(11)[:64]
+    emitter = lower_expression(lowering.minimum)
+    actual, _ = execute(emitter, {"left": left, "right": right}, valid=59)
+    expected = torch.minimum(left, right)
+    torch.testing.assert_close(
+        actual[:59], expected[:59], rtol=0, atol=0, equal_nan=True
+    )
+    assert "T.simd.vmin(" in emitter.compute.getvalue()
 
 
 @pytest.mark.parametrize("other", [-0.0, -2.0, float("nan")])
@@ -345,6 +372,17 @@ def test_fp32_overflow_constants_become_infinity_literals(scalar):
     )
 
 
+def test_scalar_instruction_uses_canonical_fp32_literal():
+    emitter = lower_expression(lambda left, right: lowering.mul(left, 0.1))
+    values = torch.linspace(-7, 9, 64)
+    actual, runtime = execute(emitter, {"left": values}, valid=13)
+    assert "T.simd.vmuls(reg0, 0.10000000149011612, mask)" in (
+        emitter.compute.getvalue()
+    )
+    assert not runtime.broadcasts
+    assert_fp32_equal(actual[:13], (values * 0.1)[:13])
+
+
 def test_constants_are_literals_until_an_operation_needs_a_register():
     emitter = OpsHarness()
     left = emitter.ops.constant(2)
@@ -367,7 +405,6 @@ def test_unsupported_constant_dtypes_are_rejected(dtype):
     "operation, args",
     [
         ("sin", ("input",)),
-        ("minimum", ("input", "other")),
         ("floordiv", ("input", "other")),
         ("to_dtype", ("input", torch.float64)),
         ("to_dtype", ("input", torch.float32, torch.int32)),

@@ -85,8 +85,10 @@ class CpuTileLang:
             ),
             vdupv=lambda value, mask: torch.where(mask, value[0].expand(64), 0.0),
             vadd=lambda a, b, mask: torch.where(mask, a + b, 0.0),
+            vadds=lambda a, b, mask: torch.where(mask, a + b, 0.0),
             vsub=lambda a, b, mask: torch.where(mask, a - b, 0.0),
             vmul=lambda a, b, mask: torch.where(mask, a * b, 0.0),
+            vmuls=lambda a, b, mask: torch.where(mask, a * b, 0.0),
             vrelu=lambda value, mask: torch.where(
                 mask, torch.where(value == 0, 0.0, torch.relu(value)), 0.0
             ),
@@ -205,6 +207,59 @@ def test_bias_scalar_and_combined_expression_preserve_rank_and_rows(shape):
     torch.testing.assert_close(result, torch.relu((x - bias) * 0.25 + scale))
     assert result.shape == shape
     assert kernel.has_bias
+
+
+@pytest.mark.parametrize("width", [24, 129])
+def test_per_row_scalar_broadcast_from_native_loopbody(width):
+    x = torch.arange(1, 13 * width + 1, dtype=torch.float32).view(1, 13, width)
+    scale = torch.arange(1, 14, dtype=torch.float32).view(1, 13, 1)
+    with native_graph(torch.mul, (x, scale), realize=False) as (graph, scheduler):
+        (node,) = scheduler.nodes
+        kernel = TileLangKernel(node, max_blocks=4)
+        actual = torch.full_like(x, float("nan"))
+        buffers = dict(zip(graph.graph_inputs, (x, scale), strict=True))
+        buffers[graph.get_output_names()[0]] = actual
+        execute(kernel, graph, buffers)
+
+    assert kernel.has_row_scalar
+    torch.testing.assert_close(actual, x * scale, rtol=0, atol=0)
+
+
+def test_group_scales_and_bias_from_native_repeat_interleave_loopbody():
+    def fn(x, scale, bias):
+        return x * scale.repeat_interleave(32, dim=-1) + bias
+
+    x = torch.arange(1, 13 * 64 + 1, dtype=torch.float32).view(1, 13, 64)
+    scale = torch.arange(1, 27, dtype=torch.float32).view(1, 13, 2)
+    bias = torch.arange(64, dtype=torch.float32)
+    with native_graph(fn, (x, scale, bias), realize=False) as (graph, scheduler):
+        (node,) = scheduler.nodes
+        kernel = TileLangKernel(node, max_blocks=4)
+        actual = torch.full_like(x, float("nan"))
+        buffers = dict(zip(graph.graph_inputs, (x, scale, bias), strict=True))
+        buffers[graph.get_output_names()[0]] = actual
+        execute(kernel, graph, buffers)
+
+    assert kernel.has_group_scale and kernel.has_bias
+    torch.testing.assert_close(actual, fn(x, scale, bias), rtol=0, atol=0)
+
+
+def test_block_scales_broadcast_in_both_weight_dimensions():
+    def fn(x, scale):
+        return x * scale.repeat_interleave(32, dim=0).repeat_interleave(32, dim=1)
+
+    x = torch.arange(1, 64 * 64 + 1, dtype=torch.float32).view(64, 64)
+    scale = torch.tensor([[0.125, 0.25], [-0.5, 2.0]])
+    with native_graph(fn, (x, scale), realize=False) as (graph, scheduler):
+        (node,) = scheduler.nodes
+        kernel = TileLangKernel(node, max_blocks=4)
+        actual = torch.full_like(x, float("nan"))
+        buffers = dict(zip(graph.graph_inputs, (x, scale), strict=True))
+        buffers[graph.get_output_names()[0]] = actual
+        execute(kernel, graph, buffers)
+
+    assert kernel.has_group_scale
+    torch.testing.assert_close(actual, fn(x, scale), rtol=0, atol=0)
 
 
 def test_repeated_input_is_one_parameter_and_two_adds_keep_dataflow():

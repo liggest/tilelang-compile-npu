@@ -15,6 +15,7 @@ FLOAT_DTYPES = {
     torch.float16: "float16",
     torch.bfloat16: "bfloat16",
 }
+SCALE_GROUP_SIZE = 32
 
 
 @dataclass(frozen=True)
@@ -84,7 +85,7 @@ def loop_indices(sizes, linear_index) -> list[sympy.Expr]:
 
 
 def plan_access(graph, name, index, linear_index, output_shape) -> Access:
-    """Recognize only flat dense, tensor scalar, and last-dimension bias loads.
+    """Recognize flat dense, scalar, bias and contiguous scale broadcasts.
 
     The same dense check applies to stores. Classification uses the actual
     LoopBody expression, with the native simplifier joining flattened ranges.
@@ -105,7 +106,8 @@ def plan_access(graph, name, index, linear_index, output_shape) -> Access:
     if index.free_symbols - linear_index.free_symbols:
         raise NotImplementedError(f"TileLang unsupported index: {name}[{index}]")
 
-    ranges = {linear_index: prod(output_shape)}
+    output_numel = prod(output_shape)
+    ranges = {linear_index: output_numel}
 
     def simplify(expr):
         # Canonicalize ordinary SymPy modulo to the native LoopBody spelling.
@@ -117,7 +119,7 @@ def plan_access(graph, name, index, linear_index, output_shape) -> Access:
     simplified = simplify(index)
     if numel == 1 and simplified == 0:
         return Access("scalar", shape, numel, dtype)
-    if numel == prod(output_shape) and simplified == linear_index:
+    if numel == output_numel and simplified == linear_index:
         return Access("dense", shape, numel, dtype)
     if output_shape and output_shape[-1] > 0:
         width = output_shape[-1]
@@ -125,6 +127,30 @@ def plan_access(graph, name, index, linear_index, output_shape) -> Access:
             ModularIndexing(linear_index, 1, width)
         ):
             return Access("bias", shape, numel, dtype)
+        row = FloorDiv(linear_index, width)
+        if numel == output_numel // width and simplified == simplify(row):
+            return Access("row_scalar", shape, numel, dtype)
+        if width % SCALE_GROUP_SIZE == 0:
+            groups = width // SCALE_GROUP_SIZE
+            column = ModularIndexing(linear_index, 1, width)
+            group = FloorDiv(column, SCALE_GROUP_SIZE)
+            flat_group = FloorDiv(linear_index, SCALE_GROUP_SIZE)
+            # Repeat-interleave may retain separate row and column terms.
+            if numel * SCALE_GROUP_SIZE == output_numel and simplified in (
+                simplify(flat_group),
+                simplify(groups * row + group),
+            ):
+                return Access("group_scale", shape, numel, dtype)
+            if (
+                len(output_shape) == 2
+                and output_shape[0] % SCALE_GROUP_SIZE == 0
+                and shape == (output_shape[0] // SCALE_GROUP_SIZE, groups)
+                and simplified
+                == simplify(
+                    groups * FloorDiv(linear_index, width * SCALE_GROUP_SIZE) + group
+                )
+            ):
+                return Access("block_scale", shape, numel, dtype)
     raise NotImplementedError(
         f"TileLang unsupported index or broadcast: {name}[{index}], "
         f"shape={shape}, output_shape={output_shape}"

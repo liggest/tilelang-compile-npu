@@ -3,6 +3,7 @@
 import torch
 
 from .matmul import matmul_template
+from .vector import register_vector_lowerings
 
 
 def register_lowerings():
@@ -19,3 +20,4 @@ def register_lowerings():
     lowering.lowerings[mm] = lower_mm
     # torch_npu's dispatch keeps the CPU lowering while TileLang is active.
     install_device_lowering_dispatch((mm,))
+    register_vector_lowerings()

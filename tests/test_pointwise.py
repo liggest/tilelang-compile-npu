@@ -33,6 +33,8 @@ OPERATIONS = {
     "sub": lambda a, b: a - b,
     "reverse_sub": lambda a, b: b - a,
     "mul": lambda a, b: a * b,
+    "maximum": torch.maximum,
+    "minimum": torch.minimum,
     "relu": lambda a: torch.relu(a),
     "composite": lambda a, b: torch.relu((a - b) * 0.25),
 }
@@ -215,6 +217,28 @@ def test_last_dimension_bias(target, shape, tmp_path):
 
 
 @pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("width", (24, 129))
+def test_per_row_scalar_broadcast(target, width, tmp_path):
+    x = _tensor((1, 13, width))
+    scale = torch.arange(1, 14, device="npu", dtype=torch.float32).view(1, 13, 1)
+    _check(torch.mul, (x, scale), target, tmp_path, exact=True)
+    source = (tmp_path / "kernel_0.py").read_text()
+    assert "[row:row + 1]" in source and "T.simd.vdupv" in source
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_repeat_interleave_group_scale(target, tmp_path):
+    def fn(x, scale):
+        return x * scale.repeat_interleave(32, dim=-1)
+
+    x = _tensor((1, 13, 64))
+    scale = torch.arange(1, 27, device="npu", dtype=torch.float32).view(1, 13, 2)
+    _check(fn, (x, scale), target, tmp_path, exact=True)
+    source = (tmp_path / "kernel_0.py").read_text()
+    assert "base // 32" in source and "T.simd.vdupv" in source
+
+
+@pytest.mark.parametrize("target", TARGETS)
 def test_device_scalar_scale(target, tmp_path):
     a = _tensor((2**20 + 1,))
     scale = torch.tensor(-0.25, device="npu", dtype=torch.float32)
@@ -231,6 +255,23 @@ def test_python_constants(target, tmp_path):
         return torch.relu((1.5 - a) * 0.25 + 2.0)
 
     _check(fn, (_tensor((65,)),), target, tmp_path)
+    source = (tmp_path / "kernel_0.py").read_text()
+    assert "T.simd.vmuls(" in source and "T.simd.vadds(" in source
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("dtype", (torch.float32, torch.float16, torch.bfloat16))
+def test_literal_arithmetic_with_special_values(target, dtype, tmp_path):
+    def fn(a):
+        # The zero multiplier exposes the sign on either side of the sum.
+        return ((a.float() + 0.1) * -0.0).to(a.dtype)
+
+    values = [-0.0, 0.0, -1.0, 1.0, float("inf"), -float("inf"), float("nan")]
+    values = torch.tensor((values * 19)[:129], device="npu", dtype=dtype)
+    _check(fn, (values,), target, tmp_path, exact=True, signed_zero=True)
+    source = (tmp_path / "kernel_0.py").read_text()
+    assert "T.simd.vadds(" in source and ", 0.10000000149011612, mask)" in source
+    assert "T.simd.vmuls(" in source and ", -0.0, mask)" in source
 
 
 @pytest.mark.parametrize("target", TARGETS)
@@ -291,7 +332,9 @@ def test_bias_reuse_across_pipelined_rows(target, width, tmp_path):
 
 
 @pytest.mark.parametrize("target", TARGETS)
-@pytest.mark.parametrize("operation", ("add", "sub", "mul", "relu", "composite"))
+@pytest.mark.parametrize(
+    "operation", ("add", "sub", "mul", "relu", "composite", "maximum", "minimum")
+)
 def test_special_values(target, operation, tmp_path):
     # Repeat across a full tile and its tail. Both signs of zero and both NaN
     # operand positions are compared against eager on this same NPU.
@@ -303,7 +346,19 @@ def test_special_values(target, operation, tmp_path):
     left = torch.tensor((a * 5)[:65], device="npu", dtype=torch.float32)
     right = torch.tensor((b * 5)[:65], device="npu", dtype=torch.float32)
     inputs = (left,) if operation == "relu" else (left, right)
-    _check(OPERATIONS[operation], inputs, target, tmp_path, signed_zero=True)
+    extrema = {"maximum": "vmax", "minimum": "vmin"}
+    _check(
+        OPERATIONS[operation],
+        inputs,
+        target,
+        tmp_path,
+        signed_zero=True,
+        exact=operation in extrema,
+    )
+    if operation in extrema:
+        source = (tmp_path / "kernel_0.py").read_text()
+        assert f"T.simd.{extrema[operation]}(" in source
+        assert "T.simd.vcmp(" not in source and "T.simd.vsel(" not in source
 
 
 @pytest.mark.parametrize("target", TARGETS)

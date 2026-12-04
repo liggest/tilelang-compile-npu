@@ -5,13 +5,21 @@ from __future__ import annotations
 import math
 
 import sympy
-import torch
 from torch._inductor.codegen.common import KernelArgs
 from torch._inductor.utils import IndentedBuffer
 from torch._inductor.virtualized import V
 
-from .indexing import FLOAT_DTYPES, loop_indices, plan_access, static_shape
-from .ops import PackedVector, TileLangOpsHandler
+from .indexing import (
+    FLOAT_DTYPES,
+    SCALE_GROUP_SIZE,
+    loop_indices,
+    plan_access,
+    static_shape,
+)
+from .ops import TileLangOpsHandler
+
+GROUP_BROADCASTS = ("group_scale", "block_scale")
+SCALAR_LOADS = ("scalar", "row_scalar", *GROUP_BROADCASTS)
 
 
 class TileLangKernel:
@@ -43,6 +51,8 @@ class TileLangKernel:
         self.values = {}
         self.loaded = {}
         self.has_bias = False
+        self.has_row_scalar = False
+        self.has_group_scale = False
         self.ops = TileLangOpsHandler(
             emit=self.emit_compute, load=self.load, store=self.store
         )
@@ -60,6 +70,8 @@ class TileLangKernel:
     def _buffer(self, name, access, *, output=False):
         self.buffers[name] = access
         self.has_bias |= access.kind == "bias"
+        self.has_row_scalar |= access.kind == "row_scalar"
+        self.has_group_scale |= access.kind in GROUP_BROADCASTS
         parameter = self.args.output(name) if output else self.args.input(name)
         return f"{parameter}_flat"
 
@@ -85,13 +97,25 @@ class TileLangKernel:
         if name in self.loaded:
             return self.loaded[name]
         flat = self._buffer(name, access)
-        register = self._new_register()
-        tile = f"{register}_ub"
-        scalar = access.kind == "scalar"
+        tile = f"{flat}_ub"
+        broadcast = access.kind in SCALAR_LOADS
+        offset = "0" if broadcast else "offset"
+        register = self.ops.load_vector(f"{tile}[{offset}]", access.dtype)
+        if broadcast:
+            value = self.ops.as_fp32(register)
+            register = self.emit_compute(f"T.simd.vdupv({value}, mask)")
+        self.loaded[name] = register
+        return register
+
+    def _load_tile(self, name, tile_step):
+        access = self.buffers[name]
+        flat = f"{self.args.input(name)}_flat"
+        tile = f"{flat}_ub"
+        scalar = access.kind in SCALAR_LOADS
         # A bias that fits in one tile has the same column range on every row.
         # Load it once per core, outside the pipeline's rotating DMA buffers.
-        invariant = scalar or (
-            access.kind == "bias" and self.output_shape[-1] <= self.tile_size
+        invariant = access.kind == "scalar" or (
+            access.kind == "bias" and self.output_shape[-1] <= tile_step
         )
         self._allocate_tile(
             tile,
@@ -100,27 +124,32 @@ class TileLangKernel:
             scalar=scalar,
             invariant=invariant,
         )
-        start = "0" if invariant else {"dense": "base", "bias": "column"}[access.kind]
-        length = str(access.numel) if invariant else "valid"
+        starts = {
+            "dense": "base",
+            "bias": "column",
+            "row_scalar": "row",
+            "group_scale": f"base // {SCALE_GROUP_SIZE}",
+        }
+        if access.kind == "block_scale":
+            groups = access.shape[-1]
+            starts["block_scale"] = (
+                f"(row // {SCALE_GROUP_SIZE}) * {groups} + column // {SCALE_GROUP_SIZE}"
+            )
+        start = "0" if invariant else starts[access.kind]
+        length = str(access.numel) if invariant else "1" if scalar else "valid"
         loads = self.prologue if invariant else self.loads
         loads.writeline(
             f"T.copy({flat}[{start}:{start} + {length}], {tile}[:{length}])"
         )
-        offset = "0" if scalar else "offset"
-        dist = "" if access.dtype == torch.float32 else ', "UNPK_B16"'
-        self.compute.writeline(f"{register} = T.simd.vld({tile}[{offset}]{dist})")
-        if dist:
-            register = PackedVector(register, access.dtype)
-        if scalar:
-            value = self.ops.as_fp32(register)
-            register = self.emit_compute(f"T.simd.vdupv({value}, mask)")
-        self.loaded[name] = register
-        return register
 
     def store(self, name, index, value, mode=None):
         if mode is not None:
             raise NotImplementedError(f"TileLang does not implement store mode {mode}")
         access = plan_access(V.graph, name, index, self.index, self.output_shape)
+        if access.kind not in ("dense", "scalar"):
+            raise NotImplementedError(
+                f"TileLang requires dense stores: {name}[{index}]"
+            )
         # A fused consumer must see the declared buffer precision even when
         # the producer's writeback is eliminated.
         value = self.ops.to_storage(value, access.dtype)
@@ -129,13 +158,7 @@ class TileLangKernel:
             return
         flat = self._buffer(name, access, output=True)
         tile = f"{self.args.output(name)}_ub"
-        self._allocate_tile(tile, access.dtype)
-        if isinstance(value, PackedVector):
-            self.compute.writeline(
-                f'T.simd.vsts({tile}[offset], {value.name}, mask, "PK_B32")'
-            )
-        else:
-            self.compute.writeline(f"T.simd.vsts({tile}[offset], {value}, mask)")
+        self.compute.writeline(self.ops.render_vector_store(f"{tile}[offset]", value))
         self.stores.writeline(f"T.copy({tile}[:valid], {flat}[base:base + valid])")
 
     def codegen(self) -> str | None:
@@ -171,14 +194,28 @@ class TileLangKernel:
         return self._render_source()
 
     def _render_source(self):
+        # A group tile processes 32 useful lanes in one full-sized register.
+        tile_step = SCALE_GROUP_SIZE if self.has_group_scale else self.tile_size
+        self.tile_size = max(tile_step, self.block_size)
+        for name in self.loaded:
+            self._load_tile(name, tile_step)
+        for name in self.values:
+            if name not in self.removed_buffers:
+                self._allocate_tile(
+                    f"{self.args.output(name)}_ub", self.buffers[name].dtype
+                )
         argdefs, self.call_args, _, _ = self.args.python_argdefs()
         parameters = ", ".join(
             f"{arg.name}: T.Tensor({self.buffers[name].shape!r}, "
             f'"{FLOAT_DTYPES[self.buffers[name].dtype]}")'
             for arg, name in zip(argdefs, self.call_args, strict=True)
         )
-        width = self.output_shape[-1] if self.has_bias else self.numel
-        tiles_per_row = (width + self.tile_size - 1) // self.tile_size
+        width = (
+            self.output_shape[-1]
+            if self.has_bias or self.has_row_scalar or self.has_group_scale
+            else self.numel
+        )
+        tiles_per_row = (width + tile_step - 1) // tile_step
         tile_count = self.numel // width * tiles_per_row
         grid = min(tile_count, self.max_blocks)
         rounds = (tile_count + grid - 1) // grid
@@ -209,13 +246,15 @@ class TileLangKernel:
                     with source.indent():
                         source.writeline(f"row = tile // {tiles_per_row}")
                         source.writeline(
-                            f"column = tile % {tiles_per_row} * {self.tile_size}"
+                            f"column = tile % {tiles_per_row} * {tile_step}"
                         )
                         source.writeline(f"base = row * {width} + column")
                         source.writeline(
-                            f"valid = T.min({self.tile_size}, {width} - column)"
+                            f"valid = T.min({tile_step}, {width} - column)"
                         )
-                        if width % self.tile_size and self.initializations.getvalue():
+                        if (
+                            width % tile_step or tile_step < self.tile_size
+                        ) and self.initializations.getvalue():
                             source.writeline(f"if valid < {self.tile_size}:")
                             with source.indent():
                                 source.splice(self.initializations)

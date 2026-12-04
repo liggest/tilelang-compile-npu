@@ -1,4 +1,4 @@
-"""Check row sum dataflow and dispatch through Inductor."""
+"""Check row reduction dataflow and dispatch through Inductor."""
 
 import ast
 import os
@@ -43,12 +43,21 @@ class CpuReduction(CpuTileLang):
         self.simd.pset = lambda bits: self.simd.update_mask(64, bits)
         self.simd.alloc_var = lambda _: None
         self.simd.vsel = lambda src, zero, mask: torch.where(mask, src, zero)
+        self.simd.vabs = lambda value, mask: torch.where(mask, value.abs(), 0.0)
+        self.simd.vmax = lambda a, b, mask: torch.where(mask, torch.maximum(a, b), 0.0)
         self.simd.vcadd = self.horizontal_sum
+        self.simd.vcmax = self.horizontal_max
 
     @staticmethod
     def horizontal_sum(value, mask):
         result = torch.full_like(value, torch.nan)
         result[0] = value[mask].sum()
+        return result
+
+    @staticmethod
+    def horizontal_max(value, mask):
+        result = torch.full_like(value, torch.nan)
+        result[0] = value[mask].amax()
         return result
 
     @staticmethod
@@ -66,7 +75,7 @@ def execute(source, x, output_shape):
     tree.body.pop(0)  # Use the CPU dataflow fixture in place of TileLang.
     runtime = CpuReduction()
     namespace = {"T": runtime}
-    exec(compile(tree, "<generated row sum CPU check>", "exec"), namespace)
+    exec(compile(tree, "<generated row reduction CPU check>", "exec"), namespace)
     guarded = torch.full((output_shape.numel() + 2,), 12345.0)
     result = guarded[1:-1].view(output_shape)
     result.fill_(torch.nan)
@@ -102,12 +111,28 @@ def test_row_sum_replays_reduction_and_has_no_tail_or_row_overrun(rows, width, f
     )
 
 
+@pytest.mark.parametrize("input_shape", [(1, 13, 2, 32), (1, 13, 64)])
+def test_rank_four_abs_amax_replays_contiguous_rows(input_shape):
+    def abs_amax(x):
+        return x.view(1, 13, 2, 32).abs().amax(-1, keepdim=True)
+
+    x = -torch.arange(1, 833, dtype=torch.float32).view(input_shape)
+    source, _, _ = emit(abs_amax, x)
+    assert "T.view(in_ptr0, (832,))" in source
+    assert "T.simd.vabs" in source and "T.simd.vcmax" in source
+    expected = abs_amax(x)
+    assert expected.shape == (1, 13, 2, 1)
+    torch.testing.assert_close(
+        execute(source, x, expected.shape), expected, rtol=0, atol=0
+    )
+
+
 @pytest.mark.parametrize(
     ("fn", "x", "message"),
     [
         (sum_rows, torch.empty((129, 13)).T, "requires contiguous buffers"),
         (sum_rows, torch.empty((14, 129))[1:], "zero storage offset"),
-        (lambda x: x.sum(0), torch.empty((13, 129)), "dense rank-2 input"),
+        (lambda x: x.sum(0), torch.empty((13, 129)), "same-row dense accesses"),
         (lambda x: x.amin(-1), torch.empty((13, 129)), "sum or max by row"),
         (sum_rows, torch.empty((13, 129), dtype=torch.float16), "requires an FP32 sum"),
         (sum_rows, torch.empty((13, 257)), "width 2"),
