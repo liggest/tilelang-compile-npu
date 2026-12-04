@@ -1,0 +1,75 @@
+"""Source coverage for the BF16 row-bias addmm tiling policy."""
+
+import pytest
+import torch
+from test_matmul_epilogue import offline_codegen as offline_codegen
+from test_matmul_epilogue import wrapper_kernels
+
+
+def row_bias_addmm(a, b, bias):
+    return torch.addmm(bias, a, b)
+
+
+def check_tile(source, tile_m, tile_n, tile_k, steps, blocks):
+    assert f"T.MixedKernel({blocks})" in source
+    assert f"a_l0 = T.alloc_l0a(({tile_m}, {tile_k})," in source
+    assert f"b_l0 = T.alloc_l0b(({tile_n}, {tile_k})," in source
+    assert f"for step in T.serial({steps}):" in source
+    assert f"mask = T.simd.update_mask({tile_n}, 32)" in source
+
+
+@pytest.mark.parametrize("m,n", [(512, 512), (256, 512)])
+def test_wide_addmm_shared_frontend(m, n, offline_codegen):
+    args = (
+        torch.empty((m, 512), dtype=torch.bfloat16),
+        torch.empty((512, n), dtype=torch.bfloat16),
+        torch.empty(n, dtype=torch.bfloat16),
+    )
+    sources = []
+    for target in ("ascend", "pto"):
+        wrapper = offline_codegen(row_bias_addmm, args, target)
+        (source,) = wrapper_kernels(wrapper).values()
+        check_tile(source, 64, 64, 512, 1, 28)
+        assert "T.dual_copy(acc[:64, :], acc_ub[:32, :])" in source
+        assert "T.copy(bias[col:col + 64], bias_ub[:64])" in source
+        sources.append(source)
+    assert sources[0] == sources[1]
+
+
+@pytest.mark.parametrize(
+    "m,n,k,layout,case,tile_m,tile_k,blocks",
+    [
+        (512, 512, 496, "row", "addmm", 32, 16, 28),
+        (512, 512, 1024, "row", "addmm", 32, 256, 28),
+        (32, 32, 512, "row", "addmm", 32, 256, 1),
+        (192, 512, 512, "row", "addmm", 32, 256, 28),
+        (496, 512, 512, "row", "addmm", 16, 256, 28),
+        (512, 512, 512, "column", "addmm", 32, 256, 28),
+        (512, 512, 512, "row", "fp16", 32, 256, 28),
+        (512, 512, 512, "row", "no-bias", 32, 256, 28),
+        (512, 512, 512, "row", "epilogue", 32, 256, 28),
+    ],
+)
+def test_addmm_retains_legacy_tile(
+    m, n, k, layout, case, tile_m, tile_k, blocks, offline_codegen
+):
+    dtype = torch.float16 if case == "fp16" else torch.bfloat16
+    a = torch.empty((m, k), dtype=dtype)
+    b = (
+        torch.empty((k, n), dtype=dtype)
+        if layout == "row"
+        else torch.empty((n, k), dtype=dtype).t()
+    )
+    bias = torch.empty(n, dtype=dtype)
+
+    def graph(a, b, bias):
+        if case == "no-bias":
+            return torch.addmm(bias, a, b, beta=0)
+        out = row_bias_addmm(a, b, bias)
+        return out.relu() if case == "epilogue" else out
+
+    wrapper = offline_codegen(graph, (a, b, bias), "ascend")
+    (source,) = wrapper_kernels(wrapper).values()
+    check_tile(source, tile_m, tile_m, tile_k, k // tile_k, blocks)
+    if case == "epilogue":
+        assert "T.simd.vrelu(" in source

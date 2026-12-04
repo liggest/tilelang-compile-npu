@@ -101,6 +101,31 @@ def plan_matmul(
     )
 
 
+def _plan_epilogue(plan, max_blocks, *, row_bias_addmm):
+    # A square tile keeps the PTO L0C-to-UB copy pitch aligned with M and N.
+    # Use one FP32 SIMD register per row. At that width, 512 BF16 elements
+    # per row fill each 64 KiB L0A/L0B buffer without double buffering.
+    wide = MatmulEpilogue.lanes
+    full_k = (64 * 1024) // (wide * 2)
+    wide_tiles = (plan.m // wide) * (plan.n // wide)
+    if (
+        row_bias_addmm
+        and plan.dtype == torch.bfloat16
+        and not plan.rhs_transposed
+        and plan.k == full_k
+        and plan.m % wide == 0
+        and plan.n % wide == 0
+        and wide_tiles >= max_blocks
+    ):
+        # Each tile uses one MAD and there is enough work for every Cube core.
+        return replace(plan, tile_m=wide, tile_n=wide, tile_k=full_k, blocks=max_blocks)
+
+    # PTO derives the L0C-to-UB copy pitch from the M extent rounded up to 16.
+    tile_n = min(plan.tile_n, plan.tile_m)
+    tiles = max(1, plan.m // plan.tile_m) * (plan.n // tile_n)
+    return replace(plan, tile_n=tile_n, blocks=min(tiles, max_blocks))
+
+
 class MatmulArguments:
     """Bind external tensors in source order, retaining each Cube input view."""
 
@@ -151,11 +176,13 @@ class MatmulKernel:
             self.removed_buffers.add(self.prologue.output)
             plan = replace(plan, tile_k=PROLOGUE_TILE)
         if epilogue_nodes or template.addmm:
-            # PTO derives the L0C-to-UB copy pitch from the M extent,
-            # rounded up to 16 rows.
-            tile_n = min(plan.tile_n, plan.tile_m)
-            tiles = max(1, plan.m // plan.tile_m) * (plan.n // tile_n)
-            plan = replace(plan, tile_n=tile_n, blocks=min(tiles, max_blocks))
+            plan = _plan_epilogue(
+                plan,
+                max_blocks,
+                row_bias_addmm=template.addmm
+                and len(template.inputs) == 3
+                and not (prologue_nodes or epilogue_nodes),
+            )
             if epilogue_nodes:
                 self.removed_buffers.add(template.get_name())
         if not self.removed_buffers <= eliminated:
