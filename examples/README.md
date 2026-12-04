@@ -26,7 +26,7 @@ python examples/pointwise.py --target pto --width 1024
 
 ## 末轴求和、RMSNorm 和稳定 softmax
 
-[rowwise.py](rowwise.py) 对连续二维 Tensor 按行计算。求和返回 FP32，RMSNorm 和 softmax 用 FP32 做中间计算并转回输入 dtype。
+[rowwise.py](rowwise.py) 对连续二维 Tensor 按行计算。RMSNorm 把输入按行归一化，再逐列乘一维权重，整段由一个 Vector kernel 完成。求和返回 FP32，RMSNorm 和 softmax 用 FP32 做中间计算并转回输入 dtype。
 
 ```bash
 python examples/rowwise.py --op sum --target ascend --width 129
@@ -45,7 +45,34 @@ python examples/matmul.py --target ascend
 python examples/matmul.py --target pto --dtype bfloat16
 ```
 
-使用 TileLang 0.1.16 时，FP16 示例请选择 `ascend`。该版本的 `pto` 在编译 FP32 累加器到 FP16 输出的 L0C→GM 直接写回时失败。见 [TileLang #4132](https://github.com/tile-ai/tilelang/issues/4132)。
+使用 TileLang 0.1.16 时，`matmul.py` 的 FP16 用例请选择 `ascend`。该版本的 `pto` 在编译 FP32 累加器到 FP16 输出的 L0C→GM 直接写回时失败。见 [TileLang #4132](https://github.com/tile-ai/tilelang/issues/4132)。
+
+## Cube 与 Vector 融合
+
+[matmul_fusion.py](matmul_fusion.py) 有两个用例。`scaled-relu` 先缩放转置权重，再做矩阵乘，最后加 bias 并执行 ReLU。前后两段 Vector 运算和 Cube 矩阵乘合在一个 kernel 里。`addmm` 使用默认系数和一维 bias，展示 13 行输入的混合 kernel。
+
+```bash
+python examples/matmul_fusion.py --op scaled-relu --target ascend
+python examples/matmul_fusion.py --op addmm --target pto
+```
+
+两个用例都支持 BF16 和 FP16，默认使用 BF16。
+
+## 分组归约与线性层
+
+[reductions_and_linear.py](reductions_and_linear.py) 提供几个来自 [deepseek-v41-mini-repro](https://github.com/erhsh/deepseek-v41-mini-repro) 模型的例子。
+
+- `group-amax` 将绝对值和每 32 个元素的最大值归约融合成一个 Vector kernel。
+- `rms-scaled-linear` 用二维权重把每行从 256 维投影到 24 维，再除以对应输入行的 RMS。两个 TileLang Vector kernel 分别处理输入转换和归约、输出缩放，中间调用原生 FP32 矩阵乘。
+- `fp8-linear` 将非均匀 E8M0 scale 应用到 FP8 权重的各个 `32×32` 块。解码后的权重用于原生 FP32 矩阵乘，输出为 BF16。
+
+```bash
+python examples/reductions_and_linear.py --op group-amax --target ascend
+python examples/reductions_and_linear.py --op rms-scaled-linear --target pto
+python examples/reductions_and_linear.py --op fp8-linear --target pto
+```
+
+三个用例都可切换 target。给上述命令加上 `TORCH_LOGS=output_code` 可以查看生成的代码，矩阵乘融合例子的 TileLang 源码中会出现 `T.MixedKernel`。
 
 ## 检查编译工具链
 
