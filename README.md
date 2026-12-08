@@ -71,6 +71,7 @@ python examples/minimal_add.py --target ascend
 python examples/pointwise.py --target pto --width 65
 python examples/rowwise.py --op rmsnorm --target pto --dtype bfloat16
 python examples/matmul.py --target ascend
+python examples/matmul_fusion.py --op addmm --target pto
 ```
 
 更多样例及参数见 [examples/README.md](examples/README.md)。含 Triton 的环境还需注意 [C++20 启动方式](scripts/README.md#triton-对照环境)。
@@ -103,7 +104,8 @@ TLCN_RUN_NPU=1 python -m pytest -q -m npu
 - 支持 Python 数值常量、零维 Tensor 和末维一维 bias 广播；支持空输出和不足一个 tile 的尾块。
 - 支持同形状逐元素计算链的融合、多输出，并可消除不再需要的中间 buffer。
 - 支持连续二维输入上宽度 2 至 256 的末轴 FP32 求和、RMSNorm 和稳定 softmax，可在一个 kernel 中完成同行计算。
-- 部分静态 FP16、BF16 `mm` 可生成 TileLang Cube kernel，支持连续左矩阵和连续或转置的右矩阵。支持的形状要求 `K`、`N` 为 16 的倍数，`M` 为 1 至 15 或 16 的倍数。模板范围外的 `mm` 由 PyTorch/torch_npu 执行。
+- 支持部分静态 FP16、BF16、FP32 `mm`，左矩阵连续，右矩阵连续或由连续权重转置。模板范围外的矩阵乘由 PyTorch/torch_npu 执行。
+- FP16 和 BF16 矩阵乘可以融合输入缩放、输出 bias、逐行缩放、残差和 ReLU。符合模板条件的 `addmm` 也支持非默认的 `alpha` 和 `beta`。[矩阵乘融合示例](examples/README.md#cube-与-vector-融合)
 - `ascend` 和 `pto` 的 Cube `mm` 共用 L0C→GM 直接写回。TileLang 0.1.16 的 PTO 代码生成会拒绝从 FP32 累加器直接写回 FP16 输出（`quant_pre=1`），直接写回 BF16 输出可正常生成代码。见 [TileLang #4132](https://github.com/tile-ai/tilelang/issues/4132)。
 - 当前范围限于静态推理。任意广播、通用非连续布局、其它 dtype 和更通用的归约在编译时可能报告不支持。
 - NPU 图捕获（NPUGraph）、跨设备输入和其它 TileLang 调用方式尚未验证。接入使用了 PyTorch/torch_npu 的内部接口，升级这些依赖后需要重新验证。

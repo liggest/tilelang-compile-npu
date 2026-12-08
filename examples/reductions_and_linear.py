@@ -8,8 +8,8 @@ import torch.nn.functional as F
 import tilelang_compile_npu as tlcn
 
 
-def group_amax(x):
-    return x.abs().amax(dim=-1, keepdim=True)
+def group_amax(x, weight, token_scale):
+    return (x * weight * token_scale).abs().amax(dim=-1, keepdim=True)
 
 
 def rms_scaled_linear(x, weight):
@@ -28,7 +28,10 @@ def fp8_linear(x, weight, encoded_scale):
 def make_case(name):
     generator = torch.Generator().manual_seed(42)
     if name == "group-amax":
-        return group_amax, (torch.randn(1, 13, 2, 32, generator=generator).npu(),)
+        x = torch.arange(13 * 2 * 32, dtype=torch.float32).view(13, 2, 32) - 57
+        weight = torch.arange(1, 65, dtype=torch.float32).view(2, 32) / 32
+        token_scale = torch.arange(1, 14, dtype=torch.float32).view(13, 1, 1) / 16
+        return group_amax, (x.npu(), weight.npu(), token_scale.npu())
     if name == "rms-scaled-linear":
         x = torch.randn(1, 13, 4, 64, generator=generator).bfloat16().npu()
         weight = (torch.randn(24, 256, generator=generator) * 0.0625).npu()

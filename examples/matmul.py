@@ -14,7 +14,9 @@ def matmul(x, weight):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", choices=("ascend", "pto"), default="ascend")
-    parser.add_argument("--dtype", choices=("float16", "bfloat16"), default="float16")
+    parser.add_argument(
+        "--dtype", choices=("float16", "bfloat16", "float32"), default="float16"
+    )
     args = parser.parse_args()
 
     tlcn.install()
