@@ -1,14 +1,20 @@
 """Lower supported NPU matrix multiplies to a Cube template."""
 
+import math
+from ctypes import c_float
+
 import sympy
 import torch
 from torch._inductor import ir
 from torch._inductor.virtualized import V
-from torch._prims_common import is_expandable_to
+from torch._prims_common import check_contiguous_sizes_strides, is_expandable_to
 from torch.utils._ordered_set import OrderedSet
 
+from ..codegen.indexing import FLOAT_DTYPES
 from ..codegen.matmul import plan_matmul
-from ..codegen.matmul_prologue import supports_matmul_prologue
+from ..codegen.matmul_prologue import PROLOGUE_TILE
+
+_FLOAT32_EPS = torch.finfo(torch.float32).eps
 
 
 def register_matmul_lowerings():
@@ -37,7 +43,7 @@ def register_matmul_lowerings():
 
 
 class TileLangMatmulBuffer(ir.TemplateBuffer):
-    def __init__(self, plan, device, inputs, *, prologue_inputs, addmm):
+    def __init__(self, plan, device, inputs, *, prologue_inputs, addmm_scales):
         super().__init__(
             layout=ir.FixedLayout(device, plan.dtype, [plan.m, plan.n]),
             inputs=inputs,
@@ -45,7 +51,7 @@ class TileLangMatmulBuffer(ir.TemplateBuffer):
             allowed_prologue_inps=prologue_inputs or None,
         )
         self.plan = plan
-        self.addmm = addmm
+        self.addmm_scales = addmm_scales
         if not prologue_inputs:
             self.allow_prologue_fusion = False
 
@@ -74,8 +80,8 @@ def _has_zero_offset_storage(storage, dtype):
     )
 
 
-def _row_bias_view(bias, shape, dtype, device, n):
-    if shape not in ((n,), (1, n)):
+def _addmm_bias_view(bias, shape, dtype, device, m, n):
+    if shape not in ((n,), (1, n), (m, n)):
         return None
     try:
         storage, layout = ir.as_storage_and_layout(bias, freeze=False)
@@ -84,10 +90,15 @@ def _row_bias_view(bias, shape, dtype, device, n):
     if (
         not _has_zero_offset_storage(storage, dtype)
         or layout.offset != 0
-        or layout.stride[-1] != 1
+        or not all(isinstance(value, (int, sympy.Integer)) for value in layout.stride)
     ):
         return None
-    return ir.ReinterpretView(data=storage, layout=ir.FixedLayout(device, dtype, [n]))
+    sizes = tuple(map(int, shape))
+    strides = tuple(map(int, layout.stride))
+    if not check_contiguous_sizes_strides(sizes, strides):
+        return None
+    shape = [n] if shape in ((n,), (1, n)) else [m, n]
+    return ir.ReinterpretView(data=storage, layout=ir.FixedLayout(device, dtype, shape))
 
 
 def matmul_template(a, b, *, bias=None, alpha=1, beta=1):
@@ -95,22 +106,32 @@ def matmul_template(a, b, *, bias=None, alpha=1, beta=1):
     if (
         device != b.get_device()
         or dtype != b.get_dtype()
-        or dtype not in (torch.float16, torch.bfloat16)
+        or dtype not in FLOAT_DTYPES
         or not V.graph.is_inference
     ):
         return None
 
     addmm = bias is not None
+    addmm_scales = None
     if addmm:
-        # Native NPU addmm can round the matmul result before applying
-        # non-unit scales. Only lower the verified FP32 accumulator cases.
         if (
-            bias.get_device() != device
+            dtype == torch.float32
+            or bias.get_device() != device
             or bias.get_dtype() != dtype
             or type(alpha) not in (int, float)
             or type(beta) not in (int, float)
-            or alpha != 1
-            or beta not in (0, 1)
+            or alpha == 0
+        ):
+            return None
+        addmm_scales = (c_float(alpha).value, c_float(beta).value)
+        # CANN's zero and one fast paths also match nearby coefficients.
+        if any(
+            not math.isfinite(narrow)
+            or (
+                original not in (0, 1)
+                and min(abs(narrow), abs(narrow - 1)) <= _FLOAT32_EPS
+            )
+            for original, narrow in zip((alpha, beta), addmm_scales, strict=True)
         ):
             return None
 
@@ -153,23 +174,30 @@ def matmul_template(a, b, *, bias=None, alpha=1, beta=1):
         if not is_expandable_to(shape, (plan.m, plan.n)):
             return None
         if beta != 0:
-            bias_view = _row_bias_view(bias, shape, dtype, device, plan.n)
+            bias_view = _addmm_bias_view(bias, shape, dtype, device, plan.m, plan.n)
             if bias_view is None:
                 return None
             inputs.append(bias_view)
     prologue_inputs = OrderedSet()
-    if a_storage.get_name() != b_storage.get_name():
-        for slot, storage in enumerate((a_storage, b_storage)):
+    if (
+        dtype != torch.float32
+        and plan.k % PROLOGUE_TILE == 0
+        and a_storage.get_name() != b_storage.get_name()
+    ):
+        for storage in (a_storage, b_storage):
             buffer = storage.data
             if (
-                supports_matmul_prologue(plan, slot)
-                and (bias_view is None or bias_view.get_name() != storage.get_name())
+                (bias_view is None or bias_view.get_name() != storage.get_name())
                 and isinstance(buffer, ir.ComputedBuffer)
                 and isinstance(buffer.data, ir.Pointwise)
             ):
                 prologue_inputs.add(storage.get_name())
     return ir.TensorBox.create(
         TileLangMatmulBuffer(
-            plan, device, inputs, prologue_inputs=prologue_inputs, addmm=addmm
+            plan,
+            device,
+            inputs,
+            prologue_inputs=prologue_inputs,
+            addmm_scales=addmm_scales,
         )
     )

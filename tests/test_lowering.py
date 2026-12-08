@@ -31,7 +31,7 @@ def test_mm_dispatch_preserves_cpu_lowering(monkeypatch):
     register_lowerings()
     cpu = SimpleNamespace(get_device=lambda: torch.device("cpu"))
     npu = SimpleNamespace(
-        get_device=lambda: torch.device("npu:0"), get_dtype=lambda: torch.float32
+        get_device=lambda: torch.device("npu:0"), get_dtype=lambda: torch.float64
     )
     assert active[mm](cpu, cpu) == ("original", cpu, cpu)
     assert active[mm](npu, npu) == ("extern", npu, npu)

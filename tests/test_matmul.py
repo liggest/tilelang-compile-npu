@@ -45,7 +45,7 @@ def make_plan(m, n, k, dtype, *, transpose_rhs, max_blocks=2):
         {"rhs_stride": (64, 0)},
         {"lhs_offset": 1},
         {"rhs_offset": 1},
-        {"dtype": torch.float32},
+        {"dtype": torch.float64},
         {"max_blocks": 0},
     ],
 )
@@ -145,6 +145,19 @@ def test_generated_matmul_dataflow(dtype, m, n, k, transpose_rhs, tile_k):
         runtime.block = block
         namespace["main"](a, b_storage, out)
     torch.testing.assert_close(out, (a.float() @ b.float()).to(dtype), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("transpose_rhs", [False, True])
+def test_fp32_tile_pads_mad_and_crops_output(transpose_rhs):
+    plan = make_plan(13, 24, 256, torch.float32, transpose_rhs=transpose_rhs)
+    assert plan is not None
+    assert (plan.tile_m, plan.tile_n, plan.tile_k, plan.blocks) == (16, 32, 256, 1)
+    source = matmul_source(plan)
+    assert "T.set_hf32_mode(None)" in source
+    assert "T.fill(a_l1[13:16, :], 0)" in source
+    assert "T.fill(b_l1[24:32, :], 0)" in source
+    assert "T.gemm(a_l0, b_l0, acc," in source
+    assert "T.copy(acc[:13, :24], C[" in source
 
 
 @pytest.mark.parametrize("target", ["ascend", "pto"])

@@ -38,7 +38,7 @@ def escape_mm(x, weight, scale, bias):
 
 
 def unsupported_rhs(x, weight, scale, bias):
-    return (torch.mm(x, (weight + scale).T) + bias).relu()
+    return (torch.mm(x, (weight + scale.reshape(-1, 1)).T) + bias).relu()
 
 
 def composition_inputs(dtype, side="rhs"):
@@ -100,7 +100,7 @@ def check_composed_wrapper(wrapper, dtype, side):
         source.index("T.simd.vmul("),
         source.index(convert),
         source.index("T.simd.vsts("),
-        source.index(f"T.dual_copy(scaled_ub, {l1})"),
+        source.index(f"T.dual_copy(pre{int(side == 'rhs')}_staged, {l1})"),
         source.index("T.gemm("),
         source.index("T.dual_copy(acc["),
         source.index(convert, source.index("T.dual_copy(acc[")),
@@ -208,13 +208,16 @@ def test_matmul_composition_input_slot_and_dtype(
 def test_matmul_composition_split(fn, prologue, epilogue, fused, offline_codegen):
     dtype = torch.bfloat16
     args = composition_inputs(dtype)
+    if fn is unsupported_rhs:
+        x, weight, scale, bias = args
+        args = (x, weight, scale[: weight.shape[0]].clone(), bias)
     with config.patch(prologue_fusion=prologue, epilogue_fusion=epilogue):
         wrapper = offline_codegen(fn, args, "ascend")
     sources = tuple(wrapper_kernels(wrapper).values())
     assert len(sources) == (2 if fused else 3)
     (cube,) = [source for source in sources if "T.gemm(" in source]
     assert ("T.MixedKernel(" in cube) == bool(fused)
-    assert ("T.dual_copy(scaled_ub, b_l1)" in cube) == (fused == "prologue")
+    assert ("T.dual_copy(pre1_staged, b_l1)" in cube) == (fused == "prologue")
     assert ("T.dual_copy(acc[" in cube) == (fused == "epilogue")
 
 

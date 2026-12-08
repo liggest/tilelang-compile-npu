@@ -7,7 +7,7 @@ from torch._inductor.virtualized import V
 
 from .fusion import _pointwise_domain
 from .indexing import FLOAT_DTYPES, loop_indices, plan_access
-from .ops import TileLangOpsHandler
+from .ops import PackedVector, TileLangOpsHandler
 
 
 class MatmulEpilogue:
@@ -32,6 +32,7 @@ class MatmulEpilogue:
             f'acc_ub = T.alloc_shared(({self.ub_rows}, {self.tile_n}), "float32")'
         )
         self.loads = IndentedBuffer()
+        self.residuals = []
         self.compute = IndentedBuffer()
         self.stores = IndentedBuffer()
         self.num_registers = 0
@@ -47,7 +48,15 @@ class MatmulEpilogue:
         access = plan_access(V.graph, name, index, self.index, self.shape)
         same_row = access.kind == "dense" and access.shape == self.shape
         bias = access.shape == (self.shape[1],) and access.kind in ("bias", "dense")
-        if (same_row or bias) and name in self.values:
+        row_scale = access.shape == (self.shape[0], 1) and access.kind in (
+            "row_scalar",
+            "scalar",  # M=1 is a singleton.
+        )
+        if not (same_row or bias or row_scale):
+            raise NotImplementedError(
+                "TileLang matmul epilogues require a dense operand, bias, or row scale"
+            )
+        if name in self.values:
             return self.values[name]
 
         if name == self.mm and same_row:
@@ -55,11 +64,14 @@ class MatmulEpilogue:
             # An unfused consumer reads the low-precision mm result. Preserve
             # that rounding before the scheduler's pointwise arithmetic.
             value = self.ops.to_storage(acc, access.dtype)
-        elif bias:
-            param = self.args.bind(name, access.shape, access.dtype)
-            value = self._load_row_bias(param, access.dtype)
         else:
-            raise NotImplementedError("TileLang matmul epilogues require a row bias")
+            param = self.args.bind(name, access.shape, access.dtype)
+            if same_row:
+                value = self._load_residual(param, access.dtype)
+            elif bias:
+                value = self._load_row_bias(param, access.dtype)
+            else:
+                value = self._load_row_scale(param, access.dtype)
         self.values[name] = value
         return value
 
@@ -74,18 +86,76 @@ class MatmulEpilogue:
         self.loads.writeline(f"T.copy({param}[col:col + {tn}], {tile}[:{tn}])")
         return self.ops.load_vector(f"{tile}[0]", dtype)
 
-    def addmm(self, dtype, bias):
-        # This addmm path adds row bias before the output conversion.
+    def _load_residual(self, param, dtype):
+        tile = f"{param}_ub"
+        self.allocations.writeline(
+            f'{tile} = T.alloc_shared(({self.ub_rows}, {self.tile_n}), "{FLOAT_DTYPES[dtype]}")'
+        )
+        self.residuals.append(param)
+        return self.ops.load_vector(f"{tile}[vector, 0]", dtype)
+
+    def _load_row_scale(self, param, dtype):
+        tile = f"{param}_ub"
+        # Both Vector subcores can reuse these few scalars from the same M tile.
+        self.allocations.writeline(
+            f'{tile} = T.alloc_shared(({self.cube_rows},), "{FLOAT_DTYPES[dtype]}")'
+        )
+        self.loads.writeline(
+            f"T.copy({param}[row:row + {self.valid_rows}, 0], {tile}[:{self.valid_rows}])"
+        )
+        if self.valid_rows < self.cube_rows:
+            self.loads.writeline(f"T.fill({tile}[{self.valid_rows}:], 0)")
+        pointer = f"{tile}[sid * {self.half_rows} + vector]"
+        if dtype == torch.float32:
+            return self.ops.load_vector(pointer, dtype, fp32_dist="BRC_B32")
+        # Every B16 lane has the same scalar, including the even lanes vcvt reads.
+        value = self.emit(f'T.simd.vld({pointer}, "BRC_B16")')
+        return self.ops.as_fp32(PackedVector(value, dtype))
+
+    def _emit_residual_loads(self, source, row, rows):
+        tn = self.tile_n
+        for param in self.residuals:
+            tile = f"{param}_ub"
+            if rows:
+                source.writeline(
+                    f"T.copy({param}[{row}:{row} + {rows}, col:col + {tn}], "
+                    f"{tile}[:{rows}, :])"
+                )
+            if rows < self.ub_rows:
+                source.writeline(f"T.fill({tile}[{rows}:, :], 0)")
+
+    def addmm(self, dtype, bias, alpha, beta):
+        shape = tuple(bias.get_size()) if bias is not None else None
         value = self.ops.load_vector("acc_flat[offset]", torch.float32)
+        if alpha != 1 or beta not in (0, 1) or shape == self.shape:
+            # Native scaled addmm and same-shape bias round the matmul first.
+            value = self.ops.to_storage(value, dtype)
         if bias is not None:
             param = self.args.bind(
                 bias.get_name(),
-                (self.shape[1],),
+                shape,
                 dtype,
                 parameter="bias",
                 layout=bias.get_layout(),
             )
-            value = self.ops.add(value, self._load_row_bias(param, dtype))
+            if shape == self.shape:
+                operand = self._load_residual(param, dtype)
+            else:
+                operand = self._load_row_bias(param, dtype)
+            if beta != 1:
+                operand = self.ops.to_storage(self.ops.mul(operand, beta), dtype)
+            if alpha == 1:
+                value = self.ops.add(value, operand)
+            else:
+                bias_fp32 = self.ops.as_fp32(operand)
+                mm_fp32 = self.ops.as_fp32(value)
+                value = self.emit('T.simd.alloc_var("float32")')
+                self.compute.writeline(f"{value} = {bias_fp32}")
+                self.compute.writeline(
+                    f"T.simd.vaxpy({value}, {mm_fp32}, {alpha!r}, mask)"
+                )
+        elif alpha != 1:
+            value = self.ops.mul(value, alpha)
         self._store(self.mm, dtype, value)
 
     def store(self, name, index, value, mode=None):
@@ -131,6 +201,20 @@ class MatmulEpilogue:
         if self.ub_rows > self.half_rows:
             source.writeline(f"T.fill(acc_ub[{self.half_rows}:, :], 0)")
         source.splice(self.loads)
+        if self.residuals:
+            if self.valid_rows == self.cube_rows:
+                source.writeline(f"residual_row = row + sid * {self.half_rows}")
+                self._emit_residual_loads(source, "residual_row", self.half_rows)
+            else:
+                source.writeline("if sid == 0:")
+                with source.indent():
+                    self._emit_residual_loads(source, "row", self.half_rows)
+                source.writeline("else:")
+                with source.indent():
+                    source.writeline(f"residual_row = row + {self.half_rows}")
+                    self._emit_residual_loads(
+                        source, "residual_row", self.valid_rows - self.half_rows
+                    )
         source.splice(f"""
             with T.SimdVF():
                 acc_flat = T.reshape(acc_ub, ({self.ub_rows * tn},))

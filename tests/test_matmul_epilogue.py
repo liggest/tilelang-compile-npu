@@ -2,6 +2,7 @@
 
 import ast
 import os
+from collections import Counter
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -33,6 +34,24 @@ def relu_bias(x, weight, bias):
 def escape_mm(x, weight, bias):
     mm = torch.mm(x, weight.t())
     return mm, (mm + bias).relu()
+
+
+def relu_residual(x, weight, residual):
+    return (torch.mm(x, weight.t()) + residual).relu()
+
+
+def scale_rows(x, weight, scale):
+    return torch.mm(x, weight.t()) * scale
+
+
+def combined_operands(x, weight, pre_scale, residual, bias, row_scale):
+    mm = torch.mm(x, (weight * pre_scale).t())
+    return (mm + residual + bias).relu() * row_scale
+
+
+def escape_residual(x, weight, residual):
+    mm = torch.mm(x, weight.t())
+    return mm, (mm + residual).relu()
 
 
 def inputs(m, n, dtype):
@@ -261,12 +280,10 @@ def test_matmul_epilogue_partial_round_source(m, n, k, offline_codegen):
     assert sources[0] == sources[1]
 
 
-@pytest.mark.parametrize("case", ["escape-mm", "dense-input"])
-def test_matmul_epilogue_fusion_boundary(case, offline_codegen):
+@pytest.mark.parametrize("fn", [escape_mm, escape_residual])
+def test_matmul_epilogue_fusion_boundary(fn, offline_codegen):
     x, weight, bias = inputs(13, 64, torch.bfloat16)
-    fn = escape_mm
-    if case == "dense-input":
-        fn = relu_bias
+    if fn is escape_residual:
         bias = bias.expand_as(x).contiguous()
     wrapper = offline_codegen(fn, (x, weight, bias), "ascend")
     sources = list(wrapper_kernels(wrapper).values())
@@ -274,6 +291,142 @@ def test_matmul_epilogue_fusion_boundary(case, offline_codegen):
     assert "T.gemm(" in sources[0] and "T.copy(acc[" in sources[0]
     assert "T.SimdVF(" in sources[1]
     assert all("T.MixedKernel(" not in source for source in sources)
+
+
+@pytest.fixture(
+    params=[
+        pytest.param((relu_residual, 13, 48, torch.bfloat16), id="residual-odd-n48"),
+        pytest.param((relu_residual, 1, 64, torch.float16), id="residual-single-row"),
+        pytest.param((relu_residual, 64, 96, torch.float16), id="residual-multi-tile"),
+        pytest.param((scale_rows, 13, 64, torch.bfloat16), id="scale-odd"),
+        pytest.param((scale_rows, 1, 48, torch.float16), id="scale-single-row"),
+        pytest.param(
+            (scale_rows, 32, 64, torch.bfloat16, torch.float32), id="scale-fp32"
+        ),
+        pytest.param((combined_operands, 32, 32, torch.bfloat16), id="combined-bf16"),
+        pytest.param((combined_operands, 32, 32, torch.float16), id="combined-fp16"),
+    ]
+)
+def operand_case(request):
+    fn, m, n, dtype, *scale_dtype = request.param
+    x, weight, bias = inputs(m, n, dtype)
+    row = torch.arange(m).unsqueeze(1)
+    col = torch.arange(n)
+    residual = ((row % 3 - col % 5) / 8).to(dtype)
+    residual[:, 0] = -1
+    scale = ((row % 13 - 6) / 8).to(scale_dtype[0] if scale_dtype else dtype)
+    if fn is relu_residual:
+        return fn, (x, weight, residual)
+    if fn is scale_rows:
+        return fn, (x, weight, scale)
+    pre_scale = ((torch.arange(x.shape[-1]) % 3 + 3) / 4).to(dtype)
+    pre_scale[:2] = 1
+    bias[0] = 0
+    return fn, (x, weight, pre_scale, residual, bias, scale)
+
+
+def check_operand_wrapper(wrapper, fn, args):
+    ((kernel, source),) = wrapper_kernels(wrapper).items()
+    call = next(
+        node
+        for node in ast.walk(ast.parse(wrapper))
+        if isinstance(node, ast.FunctionDef) and node.name == "call"
+    )
+    calls = [
+        node
+        for node in ast.walk(call)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    ]
+    (launch,) = [node for node in calls if node.func.id == kernel]
+    assert len(launch.args) == len(args) + 1
+    (allocate,) = [node for node in calls if node.func.id.startswith("empty_strided")]
+    expected = (args[0].shape[0], args[1].shape[0])
+    assert ast.literal_eval(allocate.args[0]) == expected
+    assert source.count("T.MixedKernel(") == 1
+    assert source.count("T.gemm(") == 1
+    assert "T.dual_copy(acc[" in source
+    assert "T.copy(acc[" not in source
+    post = source[source.index("T.dual_copy(acc[") :]
+    dtype = str(args[0].dtype).removeprefix("torch.")
+    first_op = "T.simd.vmul(" if fn is scale_rows else "T.simd.vadd("
+    assert post.index(f', "{dtype}", mask=mask, sat=False)') < post.index(first_op)
+    parameters = ast.parse(source).body[-1].args.args
+    assert Counter(
+        ast.literal_eval(param.annotation.args[0]) for param in parameters[:-1]
+    ) == Counter(tuple(arg.shape) for arg in args)
+    if fn is not scale_rows:
+        assert "T.simd.vadd(" in source and "T.simd.vrelu(" in source
+    if fn is not relu_residual:
+        assert "T.simd.vmul(" in source
+        dist = "BRC_B32" if args[-1].dtype == torch.float32 else "BRC_B16"
+        assert f', "{dist}")' in source
+    if fn is combined_operands:
+        assert "T.dual_copy(pre1_staged, b_l1)" in source
+    return source
+
+
+def test_matmul_epilogue_operands_source(operand_case, offline_codegen, tmp_path):
+    fn, args = operand_case
+    sources = []
+    for target in ("ascend", "pto"):
+        wrapper = offline_codegen(fn, args, target)
+        (tmp_path / f"{target}-wrapper.py").write_text(wrapper)
+        source = check_operand_wrapper(wrapper, fn, args)
+        code = lower_kernel_source(PyCodeCache.load(source).main, target)
+        if target == "ascend":
+            assert "asc_mmad" in code and "asc_copy_l0c2ub" in code
+        else:
+            mlir = PyCodeCache.load(code).main_kernel.compile().mlir_text()
+            assert "pto.mad " in mlir and "pto.mte_l0c_ub " in mlir
+        sources.append(source)
+    assert sources[0] == sources[1]
+    (tmp_path / "frontend.py").write_text(sources[0])
+
+
+@pytest.mark.npu
+@pytest.mark.skipif(os.getenv("TLCN_RUN_NPU") != "1", reason="requires NPU opt-in")
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+def test_compiled_matmul_epilogue_operands(operand_case, target, monkeypatch, tmp_path):
+    fn, cpu_args = operand_case
+    tlcn.install()
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "inductor"))
+    actual_compile = compiler.compile_kernel
+    launches = []
+
+    def observe(source, *compile_args, **options):
+        kernel = actual_compile(source, *compile_args, **options)
+
+        def launch(*args):
+            launches.append((source, args))
+            return kernel(*args)
+
+        return launch
+
+    options = {"npu_backend": "tilelang", "tilelang_options": {"target": target}}
+    with config.patch(force_disable_caches=True), torch.inference_mode():
+        args = tuple(arg.to("npu:0") for arg in cpu_args)
+        expected = fn(*args)
+        if fn is combined_operands:
+            x, weight, pre_scale, residual, bias, scale = args
+            mm = torch.mm(x, (weight * pre_scale).t())
+            # Inductor keeps inlined pointwise arithmetic in FP32 after mm rounds.
+            expected = (
+                (mm.float() + residual.float() + bias.float()).relu() * scale.float()
+            ).to(x.dtype)
+        compiled = torch.compile(fn, fullgraph=True, dynamic=False, options=options)
+        with patch.object(compiler, "compile_kernel", side_effect=observe):
+            actual, (wrapper,) = run_and_get_code(compiled, *args)
+        (tmp_path / "wrapper.py").write_text(wrapper)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+    ((source, launch_args),) = launches
+    assert source == check_operand_wrapper(wrapper, fn, cpu_args)
+    assert launch_args[-1] is actual
+    assert {arg.data_ptr() for arg in launch_args[:-1]} == {
+        arg.data_ptr() for arg in args
+    }
+    assert actual.is_contiguous()
+    (tmp_path / "frontend.py").write_text(source)
 
 
 @pytest.mark.npu

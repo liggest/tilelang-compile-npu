@@ -50,7 +50,7 @@ def plan_matmul(
     The caller checks that both inputs share a dtype and device and supplies
     the finalized layouts. A rejected layout can stay on Inductor's extern path.
     """
-    if dtype not in (torch.float16, torch.bfloat16):
+    if dtype not in FLOAT_DTYPES:
         return None
     if any(
         len(values) != 2 for values in (lhs_shape, rhs_shape, lhs_stride, rhs_stride)
@@ -72,7 +72,10 @@ def plan_matmul(
 
     m, k = map(int, lhs_shape)
     rhs_k, n = map(int, rhs_shape)
-    if min(m, n, k) <= 0 or rhs_k != k or n % 16 or k % 16:
+    if min(m, n, k) <= 0 or rhs_k != k or k % 16:
+        return None
+    # A narrow FP32 N tail can use one complete Cube tile and a cropped store.
+    if n % 16 and (dtype != torch.float32 or n > 32):
         return None
     if m >= 16 and m % 16:
         return None
@@ -83,11 +86,14 @@ def plan_matmul(
         return None
 
     tile_m = 32 if m % 32 == 0 else 16
-    tile_n = next(tile for tile in (64, 32, 16) if n % tile == 0)
+    if n % 16:
+        tile_n = 16 if n < 16 else 32
+    else:
+        tile_n = next(tile for tile in (64, 32, 16) if n % tile == 0)
     # Each copy and MAD uses a full K tile. Take the largest aligned divisor
     # up to the measured K256 limit so the loop covers K without a tail.
     tile_k = next(tile for tile in (256, 128, 64, 32, 16) if k % tile == 0)
-    tiles = max(1, m // tile_m) * (n // tile_n)
+    tiles = max(1, m // tile_m) * max(1, n // tile_n)
     return MatmulPlan(
         m,
         n,
@@ -166,21 +172,40 @@ class MatmulKernel:
         self, template, prologue_nodes, epilogue_nodes, *, eliminated, max_blocks
     ):
         plan = template.plan
+        addmm_scales = template.addmm_scales
+        if plan.dtype == torch.float32 and (prologue_nodes or epilogue_nodes):
+            raise NotImplementedError(
+                "TileLang FP32 mm requires a standalone Cube tile"
+            )
         self.args = MatmulArguments()
         self.removed_buffers = set()
-        self.prologue = self.epilogue = None
-        if len(prologue_nodes) > 1:
-            raise NotImplementedError("TileLang supports one matmul prologue")
-        if prologue_nodes:
-            self.prologue = MatmulPrologue(template, prologue_nodes[0])
-            self.removed_buffers.add(self.prologue.output)
-            plan = replace(plan, tile_k=PROLOGUE_TILE)
-        if epilogue_nodes or template.addmm:
+        self.prologues = {}
+        self.epilogue = None
+        for producer in prologue_nodes:
+            prologue = MatmulPrologue(template, producer)
+            if prologue.slot in self.prologues:
+                raise NotImplementedError("TileLang requires one prologue per operand")
+            self.prologues[prologue.slot] = prologue
+            self.removed_buffers.add(prologue.output)
+        if self.prologues:
+            self.prologues = dict(sorted(self.prologues.items()))
+            tile_n = (
+                min(plan.tile_n, PROLOGUE_TILE) if 1 in self.prologues else plan.tile_n
+            )
+            tiles = max(1, plan.m // plan.tile_m) * (plan.n // tile_n)
+            plan = replace(
+                plan,
+                tile_n=tile_n,
+                tile_k=PROLOGUE_TILE,
+                blocks=min(tiles, max_blocks),
+            )
+        if epilogue_nodes or addmm_scales:
             plan = _plan_epilogue(
                 plan,
                 max_blocks,
-                row_bias_addmm=template.addmm
+                row_bias_addmm=addmm_scales == (1, 1)
                 and len(template.inputs) == 3
+                and len(template.inputs[2].get_size()) == 1
                 and not (prologue_nodes or epilogue_nodes),
             )
             if epilogue_nodes:
@@ -192,7 +217,7 @@ class MatmulKernel:
         for slot, param, value in zip(
             range(2), ("A", "B"), template.inputs[:2], strict=True
         ):
-            if self.prologue is None or self.prologue.slot != slot:
+            if slot not in self.prologues:
                 self.args.bind(
                     value.get_name(),
                     tuple(map(int, value.get_size())),
@@ -200,15 +225,19 @@ class MatmulKernel:
                     parameter=param,
                     layout=value.get_layout(),
                 )
-        if self.prologue:
-            self.prologue.replay(self.args)
-        if epilogue_nodes or template.addmm:
+        for prologue in self.prologues.values():
+            prologue.replay(self.args, plan)
+        if self.removed_buffers.intersection(
+            name for name, _, _, _ in self.args.arguments.values()
+        ):
+            raise NotImplementedError("TileLang requires independent matmul prologues")
+        if epilogue_nodes or addmm_scales:
             self.epilogue = MatmulEpilogue(
                 plan, template.get_name(), self.args, eliminated
             )
-            if template.addmm:
+            if addmm_scales:
                 (bias,) = template.inputs[2:] or (None,)
-                self.epilogue.addmm(plan.dtype, bias)
+                self.epilogue.addmm(plan.dtype, bias, *addmm_scales)
             self.epilogue.replay(epilogue_nodes)
             self.removed_buffers.update(self.epilogue.removed_buffers)
         else:
@@ -220,7 +249,7 @@ class MatmulKernel:
         return matmul_source(
             self.plan,
             params=self.args.declarations(),
-            prologue=self.prologue,
+            prologues=self.prologues,
             epilogue=self.epilogue,
         )
 
@@ -230,15 +259,20 @@ def _parameter(name, shape, dtype):
 
 
 def matmul_source(
-    plan: MatmulPlan, *, params=None, prologue=None, epilogue=None
+    plan: MatmulPlan, *, params=None, prologues=None, epilogue=None
 ) -> str:
     """Emit one Cube kernel with optional Vector stages before and after MAD."""
     tm, tn, tk = plan.tile_m, plan.tile_n, plan.tile_k
     valid_m = min(plan.m, tm)
+    valid_n = min(plan.n, tn)
+    full_precision = plan.dtype == torch.float32
     dtype = FLOAT_DTYPES[plan.dtype]
     blocks = plan.blocks
-    mixed = prologue is not None or epilogue is not None
-    tiles_n = plan.n // tn
+    prologues = prologues or {}
+    mixed = bool(prologues) or epilogue is not None
+    b_transposed = plan.rhs_transposed or 1 not in prologues
+    b_shape = (tn, tk) if b_transposed else (tk, tn)
+    tiles_n = max(1, plan.n // tn)
     tile_count = max(1, plan.m // tm) * tiles_n
     rounds, tail = divmod(tile_count, blocks)
     if params is None:
@@ -262,21 +296,27 @@ def matmul_source(
         else f"T.Kernel({blocks}) as bx"
     )
     short_rows = f"[:{valid_m}, :]" if valid_m < tm else ""
-    copy_rows = "" if epilogue else short_rows
-    gemm_rows = (
-        f"[:{epilogue.cube_rows}, :]" if epilogue and valid_m < tm else short_rows
-    )
+    short_rhs = f"[:{valid_n}, :]" if valid_n < tn else ""
+    copy_rows = "" if epilogue or full_precision else short_rows
+    gemm_rows = copy_rows
+    if epilogue and short_rows:
+        gemm_rows = f"[:{epilogue.cube_rows}, :]"
+    output_region = short_rows
+    if short_rhs:
+        output_region = f"[:{valid_m}, :{valid_n}]"
     with source.indent():
         source.writeline(f"with {launch}:")
         with source.indent():
             source.splice(f'''
                 a_l1 = T.alloc_l1(({tm}, {tk}), "{dtype}")
-                b_l1 = T.alloc_l1(({tn}, {tk}), "{dtype}")
+                b_l1 = T.alloc_l1({b_shape}, "{dtype}")
                 a_l0 = T.alloc_l0a(({tm}, {tk}), "{dtype}")
-                b_l0 = T.alloc_l0b(({tn}, {tk}), "{dtype}")
+                b_l0 = T.alloc_l0b({b_shape}, "{dtype}")
                 acc = T.alloc_l0c(({tm}, {tn}), "float32")
             ''')
-            if prologue:
+            if full_precision:
+                source.writeline("T.set_hf32_mode(None)")
+            for prologue in prologues.values():
                 source.splice(prologue.allocations)
             if epilogue:
                 source.splice(epilogue.allocations)
@@ -300,38 +340,40 @@ def matmul_source(
                     steps = plan.k // tk
                     k_loop = (
                         f"T.Pipelined({steps}, num_stages=1)"
-                        if prologue
+                        if prologues
                         else f"T.serial({steps})"
                     )
                     source.writeline(f"for step in {k_loop}:")
                     with source.indent():
                         source.writeline(f"kk = step * {tk}")
-                        if prologue:
+                        for prologue in prologues.values():
                             prologue.emit_tile(source)
-                        if prologue is None or prologue.slot != 0:
+                        if 0 not in prologues:
                             source.writeline(
                                 f"T.copy(A[row:row + {valid_m}, kk:kk + {tk}], a_l1{short_rows})"
                             )
-                            if epilogue and short_rows:
+                            if (epilogue or full_precision) and short_rows:
                                 source.writeline(f"T.fill(a_l1[{valid_m}:{tm}, :], 0)")
-                        if prologue is None or prologue.slot != 1:
+                        if 1 not in prologues:
                             if plan.rhs_transposed:
                                 source.writeline(
-                                    f"T.copy(B[col:col + {tn}, kk:kk + {tk}], b_l1)"
+                                    f"T.copy(B[col:col + {valid_n}, kk:kk + {tk}], b_l1{short_rhs})"
                                 )
                             else:
                                 source.writeline(
-                                    f"T.copy(B[kk:kk + {tk}, col:col + {tn}], b_l1, transpose=True)"
+                                    f"T.copy(B[kk:kk + {tk}, col:col + {valid_n}], b_l1{short_rhs}, transpose=True)"
                                 )
+                            if short_rhs:
+                                source.writeline(f"T.fill(b_l1[{valid_n}:{tn}, :], 0)")
                         source.splice(f"""
                             T.copy(a_l1{copy_rows}, a_l0{copy_rows})
                             T.copy(b_l1, b_l0)
-                            T.gemm(a_l0{gemm_rows}, b_l0, acc{gemm_rows}, transpose_B=True, clear_accum=step == 0)
+                            T.gemm(a_l0{gemm_rows}, b_l0, acc{gemm_rows}, transpose_B={b_transposed}, clear_accum=step == 0)
                         """)
                     if epilogue:
                         epilogue.emit_tile(source)
                     else:
                         source.writeline(
-                            f"T.copy(acc{short_rows}, C[row:row + {valid_m}, col:col + {tn}])"
+                            f"T.copy(acc{output_region}, C[row:row + {valid_m}, col:col + {valid_n}])"
                         )
     return source.getvalue()

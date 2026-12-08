@@ -170,10 +170,33 @@ def test_scaled_rhs_transpose_reuses_vector_output_in_cube(target, tmp_path):
     torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("case", ["float32", "unaligned", "offset"])
+@pytest.mark.parametrize("transpose_rhs", [False, True])
+def test_fp32_mm_rounds_only_the_accumulation(transpose_rhs, tmp_path):
+    from test_matmul_epilogue import wrapper_kernels
+
+    rng = torch.Generator().manual_seed(59)
+    a = (torch.randn((13, 256), generator=rng) / 8).npu()
+    b_shape = (24, 256) if transpose_rhs else (256, 24)
+    b = (torch.randn(b_shape, generator=rng) / 8).npu()
+    fn = transpose_mm if transpose_rhs else direct_mm
+    expected = fn(a, b)
+    sources = []
+    for target in ("ascend", "pto"):
+        result, (wrapper,) = run_and_get_code(compile_mm(fn, target), a, b)
+        (source,) = wrapper_kernels(wrapper).values()
+        assert "T.set_hf32_mode(None)" in source
+        assert "torch.ops.aten.mm.default(" not in wrapper
+        assert result.dtype == torch.float32 and result.shape == (13, 24)
+        torch.testing.assert_close(result, expected, rtol=1e-5, atol=1e-7)
+        sources.append(source)
+        (tmp_path / f"{target}_wrapper.py").write_text(wrapper)
+    assert sources[0] == sources[1]
+
+
+@pytest.mark.parametrize("case", ["unaligned-fp32", "unaligned", "offset"])
 def test_compiled_mm_uses_native_fallback(case, tmp_path):
-    m, k, n = (32, 63, 64) if case == "unaligned" else (32, 64, 64)
-    dtype = torch.float32 if case == "float32" else torch.float16
+    m, k, n = (32, 63, 64) if case.startswith("unaligned") else (32, 64, 64)
+    dtype = torch.float32 if case == "unaligned-fp32" else torch.float16
     if case == "offset":
         a = torch.randn(m * k + 1, device="npu", dtype=dtype)[1:].view(m, k)
         assert a.is_contiguous() and a.storage_offset() == 1

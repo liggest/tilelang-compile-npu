@@ -59,7 +59,7 @@ class TileLangScheduling(BaseScheduling):
         template = template_node.node
         assert isinstance(template, TileLangMatmulBuffer)
         max_blocks = template.plan.blocks
-        if epilogue_nodes or template.addmm:
+        if prologue_nodes or epilogue_nodes or template.addmm_scales:
             device = template.get_device()
             max_blocks = torch.npu.get_device_properties(device.index).cube_core_num
         eliminated = private_buffers(group)

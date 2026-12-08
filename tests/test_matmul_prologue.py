@@ -1,7 +1,8 @@
-"""Native RHS LoopBody fusion and the two-AIV to Cube handoff."""
+"""Native matmul LoopBody fusion and the two-AIV to Cube handoff."""
 
 import ast
 import os
+import re
 from unittest.mock import patch
 
 import pytest
@@ -23,19 +24,23 @@ def scaled_mm(x, weight, scale):
     return torch.mm(x, (weight * scale).T)
 
 
+def scaled_lhs_mm(x, weight, scale):
+    return torch.mm(x * scale, weight.T)
+
+
 def escaped_rhs(x, weight, scale):
     rhs = weight * scale
     return torch.mm(x, rhs.T), rhs
 
 
-def unsupported_add(x, weight, scale):
-    return torch.mm(x, (weight + scale).T)
+def unsupported_row_scale(x, weight, scale):
+    return torch.mm(x, (weight * scale.reshape(-1, 1)).T)
 
 
-def inputs(k, m=32):
+def inputs(k, m=32, n=32):
     rng = torch.Generator().manual_seed(43)
     x = (torch.randint(-15, 16, (m, k), generator=rng) / 32).bfloat16()
-    weight = (torch.randint(-63, 64, (32, k), generator=rng) / 128).bfloat16()
+    weight = (torch.randint(-63, 64, (n, k), generator=rng) / 128).bfloat16()
     scale = (torch.randint(-113, 114, (k,), generator=rng) / 64).bfloat16()
     # A halfway BF16 product, followed by cancellation after rounding.
     x[0, :] = 0
@@ -60,7 +65,9 @@ def check_reference(args):
     return expected
 
 
-def check_fused_wrapper(wrapper, k, m=32):
+def check_fused_wrapper(
+    wrapper, k, m=32, n=32, *, slot="rhs", blocks=1, epilogue=False
+):
     ((kernel, source),) = wrapper_kernels(wrapper).items()
     call = next(
         node
@@ -75,19 +82,48 @@ def check_fused_wrapper(wrapper, k, m=32):
     (launch,) = [node for node in calls if node.func.id == kernel]
     assert len(launch.args) == 4
     (allocate,) = [node for node in calls if node.func.id.startswith("empty_strided")]
-    assert ast.literal_eval(allocate.args[0]) == (m, 32)
-    assert "T.MixedKernel(1)" in source
+    assert ast.literal_eval(allocate.args[0]) == (m, n)
+    assert f"T.MixedKernel({blocks})" in source
+    slot_index = 0 if slot == "lhs" else 1
+    assert f'pre{slot_index}_staged = T.alloc_shared((16, 32), "bfloat16")' in source
     assert f"T.Pipelined({k // 32}, num_stages=1)" in source
     rounded = source.index(', "bfloat16", mask=mask, sat=False)')
     assert source.index("T.simd.vmul(") < rounded < source.index("T.simd.vsts(")
-    assert source.index("T.simd.vsts(") < source.index("T.dual_copy(scaled_ub, b_l1)")
-    assert source.index("T.dual_copy(scaled_ub, b_l1)") < source.index(
-        "T.gemm(a_l0, b_l0, acc, transpose_B=True, clear_accum=step == 0)"
-    )
+    axis, l1 = ("row", "a_l1") if slot == "lhs" else ("col", "b_l1")
+    assert f"[{axis}:{axis} + 32, kk:kk + 32]" in source
+    staging = source.index(f"T.dual_copy(pre{slot_index}_staged, {l1})")
+    assert source.index("T.simd.vsts(") < staging < source.index("T.gemm(")
+    assert ("T.dual_copy(acc[" in source) == epilogue
     return source
 
 
-@pytest.mark.parametrize("k", [96, 64])
+def check_device_source(source, target, tmp_path, *, epilogue=False):
+    code = lower_kernel_source(PyCodeCache.load(source).main, target)
+    if target == "ascend":
+        (tmp_path / "ascend.cpp").write_text(code)
+        assert code.count("asc_copy_ub2l1(") == 2
+        flags = {
+            int(flag)
+            for flag in re.findall(r"asc_sync_intra_wait\(PIPE_MTE1, (\d+)\)", code)
+        }
+        assert any(flag + 16 in flags for flag in flags)
+        assert ("asc_copy_l0c2gm(" in code) != epilogue
+        assert ("asc_copy_ub2gm" in code) == epilogue
+    else:
+        mlir = PyCodeCache.load(code).main_kernel.compile().mlir_text()
+        (tmp_path / "pto.mlir").write_text(mlir)
+        assert mlir.count("pto.mte_ub_l1 ") == 2
+        flags = {
+            int(flag)
+            for flag in re.findall(r"pto.wait_intra_block <PIPE_MTE1>, (\d+)", mlir)
+        }
+        assert any(flag + 16 in flags for flag in flags)
+        assert "pto.mad " in mlir
+        assert ("pto.mte_l0c_gm " in mlir) != epilogue
+        assert ("pto.mte_ub_gm " in mlir) == epilogue
+
+
+@pytest.mark.parametrize("k", [96, 64, 32])
 def test_matmul_prologue_source(k, offline_codegen, monkeypatch, tmp_path):
     args = inputs(k)
     check_reference(args)
@@ -117,21 +153,7 @@ def test_matmul_prologue_source(k, offline_codegen, monkeypatch, tmp_path):
         (tmp_path / f"{target}-wrapper.py").write_text(wrapper)
         source = check_fused_wrapper(wrapper, k)
         sources.append(source)
-        code = lower_kernel_source(PyCodeCache.load(source).main, target)
-        if target == "ascend":
-            (tmp_path / "ascend.cpp").write_text(code)
-            assert code.count("asc_copy_ub2l1(") == 2
-            assert "asc_sync_intra_wait(PIPE_MTE1, 1)" in code
-            assert "asc_sync_intra_wait(PIPE_MTE1, 17)" in code
-            assert "asc_copy_l0c2gm(" in code and "asc_copy_ub2gm" not in code
-        else:
-            mlir = PyCodeCache.load(code).main_kernel.compile().mlir_text()
-            (tmp_path / "pto.mlir").write_text(mlir)
-            assert mlir.count("pto.mte_ub_l1 ") == 2
-            assert "pto.wait_intra_block <PIPE_MTE1>, 1" in mlir
-            assert "pto.wait_intra_block <PIPE_MTE1>, 17" in mlir
-            assert "pto.mad " in mlir and "pto.mte_l0c_gm " in mlir
-            assert "pto.mte_ub_gm " not in mlir
+        check_device_source(source, target, tmp_path)
     assert sources[0] == sources[1]
     (tmp_path / "frontend.py").write_text(sources[0])
     assert (
@@ -143,12 +165,14 @@ def test_matmul_prologue_source(k, offline_codegen, monkeypatch, tmp_path):
     )
 
 
-@pytest.mark.parametrize("case", ["escape", "add", "dense-scale", "disabled"])
+@pytest.mark.parametrize("case", ["escape", "row-scale", "disabled"])
 def test_matmul_prologue_split_source(case, offline_codegen):
     args = inputs(96)
-    if case == "dense-scale":
-        args = (*args[:2], args[2].expand_as(args[1]).clone())
-    fn = {"escape": escaped_rhs, "add": unsupported_add}.get(case, scaled_mm)
+    if case == "row-scale":
+        args = (*args[:2], args[2][: args[1].shape[0]].clone())
+    fn = {"escape": escaped_rhs, "row-scale": unsupported_row_scale}.get(
+        case, scaled_mm
+    )
     with config.patch(prologue_fusion=case != "disabled"):
         wrapper = offline_codegen(fn, args, "ascend")
     pointwise, cube = wrapper_kernels(wrapper).values()
@@ -161,7 +185,7 @@ def test_matmul_prologue_split_source(case, offline_codegen):
 @pytest.mark.parametrize("target", ["ascend", "pto"])
 @pytest.mark.parametrize(
     ("fn", "k"),
-    [(scaled_mm, 96), (scaled_mm, 64), (escaped_rhs, 96), (unsupported_add, 96)],
+    [(scaled_mm, 96), (scaled_mm, 64), (escaped_rhs, 96), (unsupported_row_scale, 96)],
 )
 def test_compiled_matmul_prologue(fn, k, target, monkeypatch, tmp_path):
     tlcn.install()
@@ -179,6 +203,8 @@ def test_compiled_matmul_prologue(fn, k, target, monkeypatch, tmp_path):
         return launch
 
     cpu_args = inputs(k)
+    if fn is unsupported_row_scale:
+        cpu_args = (*cpu_args[:2], cpu_args[2][: cpu_args[1].shape[0]].clone())
     expected = check_reference(cpu_args) if fn is scaled_mm else fn(*cpu_args)
     compiled = torch.compile(
         fn,
@@ -208,3 +234,228 @@ def test_compiled_matmul_prologue(fn, k, target, monkeypatch, tmp_path):
         assert pointwise_args[-1].data_ptr() == cube_args[1].data_ptr()
         if fn is escaped_rhs:
             assert pointwise_args[-1] is actual[1]
+
+
+GEOMETRIES = [
+    pytest.param("lhs", 64, 48, 6, False, id="lhs-m64-n48"),
+    pytest.param("rhs", 48, 64, 6, False, id="rhs-m48-n64"),
+    pytest.param("lhs", 32, 16, 1, False, id="lhs-m32-n16"),
+    pytest.param("rhs", 13, 64, 2, False, id="rhs-m13-n64"),
+    pytest.param("rhs", 64, 128, 8, True, id="rhs-m64-n128-relu"),
+]
+
+
+def scaled_matmul(slot, epilogue):
+    matmul = scaled_lhs_mm if slot == "lhs" else scaled_mm
+    if not epilogue:
+        return matmul
+
+    def graph(x, weight, scale):
+        return matmul(x, weight, scale).relu()
+
+    return graph
+
+
+@pytest.mark.parametrize(("slot", "m", "n", "blocks", "epilogue"), GEOMETRIES)
+def test_matmul_prologue_geometry_source(
+    slot, m, n, blocks, epilogue, offline_codegen, tmp_path
+):
+    args = inputs(96, m, n)
+    graph = scaled_matmul(slot, epilogue)
+    sources = []
+    for target in ("ascend", "pto"):
+        wrapper = offline_codegen(graph, args, target)
+        source = check_fused_wrapper(
+            wrapper, 96, m, n, slot=slot, blocks=blocks, epilogue=epilogue
+        )
+        sources.append(source)
+        check_device_source(source, target, tmp_path, epilogue=epilogue)
+    assert sources[0] == sources[1]
+    (tmp_path / "frontend.py").write_text(sources[0])
+
+
+def test_matmul_prologue_partial_round(offline_codegen, tmp_path):
+    m, n, k = 96, 320, 96
+    args = inputs(k, m, n)
+    sources = []
+    for target in ("ascend", "pto"):
+        wrapper = offline_codegen(scaled_mm, args, target)
+        source = check_fused_wrapper(wrapper, k, m, n, blocks=28)
+        assert "T.serial((57 - bx) // 28)" in source
+        check_device_source(source, target, tmp_path)
+        sources.append(source)
+    assert sources[0] == sources[1]
+
+
+@pytest.mark.npu
+@pytest.mark.skipif(os.getenv("TLCN_RUN_NPU") != "1", reason="requires NPU opt-in")
+@pytest.mark.parametrize(("slot", "m", "n", "blocks", "epilogue"), GEOMETRIES)
+def test_compiled_matmul_prologue_geometry(slot, m, n, blocks, epilogue, tmp_path):
+    tlcn.install()
+    graph = scaled_matmul(slot, epilogue)
+    cpu_args = inputs(96, m, n)
+    args = tuple(arg.to("npu:0") for arg in cpu_args)
+    expected = graph(*args)
+    sources = []
+    for target in ("ascend", "pto"):
+        compiled = torch.compile(
+            graph,
+            fullgraph=True,
+            options={
+                "npu_backend": "tilelang",
+                "tilelang_options": {"target": target},
+            },
+        )
+        with config.patch(force_disable_caches=True), torch.inference_mode():
+            actual, (wrapper,) = run_and_get_code(compiled, *args)
+        torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+        (tmp_path / f"{target}-wrapper.py").write_text(wrapper)
+        sources.append(
+            check_fused_wrapper(
+                wrapper, 96, m, n, slot=slot, blocks=blocks, epilogue=epilogue
+            )
+        )
+    assert sources[0] == sources[1]
+
+
+def scaled_rhs_contiguous(x, weight, scale):
+    return (x @ (weight * scale)).relu()
+
+
+def scaled_both(x, weight, x_scale, weight_scale):
+    return ((x * x_scale) @ (weight * weight_scale).T).relu()
+
+
+def scaled_both_contiguous(x, weight, x_scale, weight_scale):
+    return ((x * x_scale) @ (weight * weight_scale)).relu()
+
+
+def affine_rhs(x, weight, scale, shift):
+    return x @ (weight.float() * scale.float() + shift.float()).to(x.dtype).T
+
+
+def cast_rhs(x, weight, bias):
+    return (x @ (weight + bias).to(x.dtype).T).relu()
+
+
+EXTENDED_CASES = [
+    pytest.param("lhs", 1, 16, 32, id="lhs-m1-k32"),
+    pytest.param("lhs", 13, 32, 96, id="lhs-m13-k96"),
+    pytest.param("lhs", 48, 64, 96, id="lhs-m48-k96"),
+    pytest.param("rhs", 64, 48, 96, id="rhs-n48-k96"),
+    pytest.param("rhs-contiguous", 48, 48, 96, id="rhs-contiguous-n48-k96"),
+    pytest.param("affine", 32, 32, 64, id="rhs-affine"),
+    pytest.param("cast", 32, 32, 64, id="rhs-fp32-to-fp16"),
+    pytest.param("both", 48, 48, 96, id="dual-transposed"),
+    pytest.param("both-contiguous", 48, 48, 32, id="dual-contiguous-k32"),
+]
+
+
+def extended_graph(case, m, n, k):
+    x, weight, scale = inputs(k, m, n)
+    if case == "rhs-contiguous":
+        return scaled_rhs_contiguous, (x, weight.T.contiguous(), scale[:n].clone()), {1}
+    if case == "both":
+        return scaled_both, (x, weight, scale, scale.flip(0)), {0, 1}
+    if case == "both-contiguous":
+        return (
+            scaled_both_contiguous,
+            (x, weight.T.contiguous(), scale, scale.flip(0).repeat(2)[:n].clone()),
+            {0, 1},
+        )
+    if case == "affine":
+        shift = -torch.full_like(scale, 1.5)
+        return affine_rhs, (x, weight, scale, shift), {1}
+    if case == "cast":
+        return cast_rhs, (x.half(), weight.float(), scale.float() / 32), {1}
+    return scaled_matmul(case, epilogue=True), (x, weight, scale), {int(case == "rhs")}
+
+
+def check_extended_wrapper(wrapper, slots):
+    ((kernel, source),) = wrapper_kernels(wrapper).items()
+    call = next(
+        node
+        for node in ast.walk(ast.parse(wrapper))
+        if isinstance(node, ast.FunctionDef) and node.name == "call"
+    )
+    calls = [
+        node.func.id
+        for node in ast.walk(call)
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name)
+    ]
+    assert calls.count(kernel) == 1
+    assert sum(name.startswith("empty_strided") for name in calls) == 1
+    assert source.count("T.MixedKernel(") == 1 and source.count("T.gemm(") == 1
+    assert {
+        slot for slot in range(2) if f"pre{slot}_staged = T.alloc_shared" in source
+    } == slots
+    return source
+
+
+@pytest.mark.parametrize(("case", "m", "n", "k"), EXTENDED_CASES)
+def test_extended_prologue_source(case, m, n, k, offline_codegen, tmp_path):
+    fn, args, slots = extended_graph(case, m, n, k)
+    sources = []
+    for target in ("ascend", "pto"):
+        wrapper = offline_codegen(fn, args, target)
+        source = check_extended_wrapper(wrapper, slots)
+        sources.append(source)
+        if case == "affine":
+            x, weight, scale, shift = args
+            eager_low = x @ (weight * scale + shift).T
+            assert eager_low[0, 0] == 0
+            assert fn(*args)[0, 0] != 0
+            multiply = source.index("T.simd.vmul(")
+            add = source.index("T.simd.vadd(", multiply)
+            mul_result = source[:multiply].rsplit(None, 2)[-2]
+            assert f"T.simd.vcvt({mul_result}," not in source[multiply:add]
+            rounded = source.index(', "bfloat16", mask=mask, sat=False)', add)
+            assert rounded < source.index("T.simd.vsts(", add)
+        if case.endswith("contiguous"):
+            assert "transpose_B=False" in source
+        code = lower_kernel_source(PyCodeCache.load(source).main, target)
+        if target == "ascend":
+            assert "asc_copy_ub2l1(" in code and "asc_mmad(" in code
+        else:
+            code = PyCodeCache.load(code).main_kernel.compile().mlir_text()
+            assert "pto.mte_ub_l1 " in code and "pto.mad " in code
+        (tmp_path / f"{target}-device.txt").write_text(code)
+    assert sources[0] == sources[1]
+
+
+def test_keep_exposed_operand_in_dual_candidate(offline_codegen):
+    def graph(x, weight, scale):
+        left, right = x * scale, weight * scale
+        return torch.mm(left, right.T), left
+
+    wrapper = offline_codegen(graph, inputs(64), "ascend")
+    pointwise, cube = wrapper_kernels(wrapper).values()
+    assert "T.SimdVF(" in pointwise and "T.gemm(" in cube
+    assert "pre1_staged = T.alloc_shared" in cube
+    assert "pre0_staged = T.alloc_shared" not in cube
+
+
+@pytest.mark.npu
+@pytest.mark.skipif(os.getenv("TLCN_RUN_NPU") != "1", reason="requires NPU opt-in")
+@pytest.mark.parametrize(("case", "m", "n", "k"), EXTENDED_CASES)
+def test_compiled_extended_prologue(case, m, n, k, tmp_path):
+    tlcn.install()
+    fn, cpu_args, slots = extended_graph(case, m, n, k)
+    args = tuple(arg.to("npu:0") for arg in cpu_args)
+    sources = []
+    with config.patch(force_disable_caches=True), torch.inference_mode():
+        expected = fn(*args)
+        for target in ("ascend", "pto"):
+            compiled = torch.compile(
+                fn,
+                fullgraph=True,
+                options={
+                    "npu_backend": "tilelang",
+                    "tilelang_options": {"target": target},
+                },
+            )
+            actual, (wrapper,) = run_and_get_code(compiled, *args)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            sources.append(check_extended_wrapper(wrapper, slots))
+            (tmp_path / f"{target}-wrapper.py").write_text(wrapper)
+    assert sources[0] == sources[1]
