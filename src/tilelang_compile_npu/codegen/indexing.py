@@ -9,6 +9,8 @@ import sympy
 import torch
 from torch._prims_common import check_contiguous_sizes_strides
 from torch.utils._sympy.functions import FloorDiv, ModularIndexing
+from torch.utils._sympy.printers import PythonPrinter
+from torch.utils._sympy.value_ranges import ValueRanges, bound_sympy
 
 FLOAT_DTYPES = {
     torch.float32: "float32",
@@ -16,6 +18,19 @@ FLOAT_DTYPES = {
     torch.bfloat16: "bfloat16",
 }
 SCALE_GROUP_SIZE = 32
+ROW = sympy.Symbol("row", integer=True, nonnegative=True)
+COLUMN = sympy.Symbol("column", integer=True, nonnegative=True)
+
+
+@dataclass(frozen=True)
+class RowSlice:
+    """A statically bounded read of `start(row) + stride * column`."""
+
+    start: sympy.Expr
+    stride: int
+
+    def render_start(self):
+        return PythonPrinter().doprint(self.start)
 
 
 @dataclass(frozen=True)
@@ -24,9 +39,59 @@ class Access:
     shape: tuple[int, ...]
     numel: int
     dtype: torch.dtype
+    row_slice: RowSlice | None = None
 
 
-def _static_sizes(sizes) -> tuple[int, ...]:
+def plan_row_slice(sizevars, index, rows, width, numel):
+    """Separate a row-dependent origin from a constant in-row stride."""
+    ranges = {ROW: rows, COLUMN: width}
+    index = sympy.sympify(index).subs(
+        {axis: 0 for axis, extent in ranges.items() if extent == 1}
+    )
+    expr = sizevars.simplify_with_ranges(sympy.expand(index), ranges)
+    start = expr.subs(COLUMN, 0)
+    stride = expr.subs(COLUMN, 1) - start if width > 1 else sympy.S.Zero
+    if expr.free_symbols - {ROW, COLUMN} or not isinstance(stride, sympy.Integer):
+        return None
+    if stride not in (0, 1) or sympy.expand(expr - start - stride * COLUMN) != 0:
+        return None
+    origin = bound_sympy(start, {ROW: ValueRanges(0, rows - 1)})
+    if origin.lower < 0 or origin.upper + stride * (width - 1) >= numel:
+        return None
+    return RowSlice(start, int(stride))
+
+
+def _split_flat_index(index, linear_index, width):
+    def divide(base, divisor):
+        if base == linear_index and isinstance(divisor, sympy.Integer):
+            if divisor % width == 0:
+                return FloorDiv(ROW, divisor // width)
+            if width % divisor == 0:
+                return (width // divisor) * ROW + FloorDiv(COLUMN, divisor)
+        return FloorDiv(base, divisor)
+
+    def modulo(base, divisor, modulus):
+        if (
+            base == linear_index
+            and isinstance(divisor, sympy.Integer)
+            and isinstance(modulus, sympy.Integer)
+            and 0 < divisor <= width
+            and width % divisor == 0
+        ):
+            per_row = width // divisor
+            if modulus % per_row == 0:
+                # Each row lies entirely inside one modulus interval.
+                return per_row * ModularIndexing(ROW, 1, modulus // per_row) + FloorDiv(
+                    COLUMN, divisor
+                )
+        return ModularIndexing(divide(base, divisor), 1, modulus)
+
+    index = index.replace(FloorDiv, divide)
+    index = index.replace(ModularIndexing, modulo)
+    return index.subs(linear_index, ROW * width + COLUMN)
+
+
+def static_sizes(sizes) -> tuple[int, ...]:
     sizes = tuple(sizes)
     if not all(isinstance(s, (int, sympy.Integer)) and s >= 0 for s in sizes):
         raise NotImplementedError(
@@ -46,11 +111,15 @@ def static_shape(buffer) -> tuple[int, ...]:
         raise NotImplementedError(
             f"TileLang unsupported dtype: {name} {buffer.get_dtype()}"
         )
-    shape = _static_sizes(buffer.get_size())
+    shape = static_sizes(buffer.get_size())
     strides = tuple(buffer.get_stride())
-    if not all(isinstance(s, (int, sympy.Integer)) and s > 0 for s in strides):
+    if len(strides) != len(shape) or not all(
+        isinstance(stride, (int, sympy.Integer))
+        and (stride > 0 or (size == 1 and stride == 0))
+        for size, stride in zip(shape, strides, strict=True)
+    ):
         raise NotImplementedError(
-            f"TileLang requires static positive contiguous strides: {name} {strides}"
+            f"TileLang requires static contiguous strides: {name} {strides}"
         )
     if not check_contiguous_sizes_strides(shape, strides):
         raise NotImplementedError(
@@ -67,7 +136,7 @@ def loop_indices(sizes, linear_index) -> list[sympy.Expr]:
     An empty iteration domain has no valid index; zero placeholders let callers
     keep the same replay interface without constructing divisions by zero.
     """
-    sizes = _static_sizes(sizes)
+    sizes = static_sizes(sizes)
     if 0 in sizes:
         return [sympy.S.Zero for _ in sizes]
     linear_index = sympy.sympify(linear_index)
@@ -85,7 +154,7 @@ def loop_indices(sizes, linear_index) -> list[sympy.Expr]:
 
 
 def plan_access(graph, name, index, linear_index, output_shape) -> Access:
-    """Recognize flat dense, scalar, bias and contiguous scale broadcasts.
+    """Recognize flat dense, broadcasts and contiguous reads within each tile row.
 
     The same dense check applies to stores. Classification uses the actual
     LoopBody expression, with the native simplifier joining flattened ranges.
@@ -100,7 +169,7 @@ def plan_access(graph, name, index, linear_index, output_shape) -> Access:
     shape = static_shape(buffer)
     dtype = buffer.get_dtype()
     numel = prod(shape)
-    output_shape = _static_sizes(output_shape)
+    output_shape = static_sizes(output_shape)
     linear_index = sympy.sympify(linear_index)
     index = sympy.sympify(index)
     if index.free_symbols - linear_index.free_symbols:
@@ -121,7 +190,7 @@ def plan_access(graph, name, index, linear_index, output_shape) -> Access:
         return Access("scalar", shape, numel, dtype)
     if numel == output_numel and simplified == linear_index:
         return Access("dense", shape, numel, dtype)
-    if output_shape and output_shape[-1] > 0:
+    if output_numel and output_shape:
         width = output_shape[-1]
         if shape == (width,) and simplified == simplify(
             ModularIndexing(linear_index, 1, width)
@@ -151,6 +220,15 @@ def plan_access(graph, name, index, linear_index, output_shape) -> Access:
                 )
             ):
                 return Access("block_scale", shape, numel, dtype)
+        row_slice = plan_row_slice(
+            graph.sizevars,
+            _split_flat_index(index, linear_index, width),
+            output_numel // width,
+            width,
+            numel,
+        )
+        if row_slice is not None:
+            return Access("row_slice", shape, numel, dtype, row_slice)
     raise NotImplementedError(
         f"TileLang unsupported index or broadcast: {name}[{index}], "
         f"shape={shape}, output_shape={output_shape}"

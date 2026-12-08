@@ -146,6 +146,9 @@ class TileLangOpsHandler(DefaultHandler):
     def exp(self, value):
         return self._unary("vexp", value, precision="ftz_false")
 
+    def sigmoid(self, value):
+        return self.reciprocal(self.add(self.exp(self.sub(0.0, value)), 1.0))
+
     def rsqrt(self, value):
         return self.reciprocal(self._unary("vsqrt", value, precision="ftz_false"))
 

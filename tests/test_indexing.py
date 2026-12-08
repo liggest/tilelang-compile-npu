@@ -14,7 +14,9 @@ from torch._inductor.virtualized import V, ops
 from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 
 from tilelang_compile_npu.codegen.indexing import (
+    ROW,
     Access,
+    RowSlice,
     loop_indices,
     plan_access,
     static_shape,
@@ -111,8 +113,9 @@ def test_static_shape_accepts_torch_empty_strides(shape):
     assert static_shape(buffer("empty", shape, stride=tensor.stride())) == shape
 
 
-def test_static_shape_uses_torch_singleton_stride_semantics():
-    tensor = torch.empty_strided((2, 1, 65), (65, 999, 1))
+@pytest.mark.parametrize("singleton_stride", [0, 999])
+def test_static_shape_uses_torch_singleton_stride_semantics(singleton_stride):
+    tensor = torch.empty_strided((2, 1, 65), (65, singleton_stride, 1))
     assert tensor.is_contiguous()
     assert static_shape(buffer("input", tensor.shape, stride=tensor.stride())) == (
         2,
@@ -127,9 +130,8 @@ def test_static_shape_uses_torch_singleton_stride_semantics():
         ((2, 65), {"dtype": torch.float64}, "unsupported dtype"),
         ((2, 65), {"stride": (1, 2)}, "contiguous"),
         ((65,), {"stride": (2,)}, "contiguous"),
-        ((2, 65), {"stride": (0, 1)}, "positive"),
-        ((65,), {"stride": (-1,)}, "positive"),
-        ((2, 1, 65), {"stride": (65, 0, 1)}, "positive"),
+        ((2, 65), {"stride": (0, 1)}, "static contiguous strides"),
+        ((65,), {"stride": (-1,)}, "static contiguous strides"),
         ((65,), {"offset": 1}, "zero offset"),
         ((), {"offset": 1}, "zero offset"),
         ((sympy.Symbol("n", integer=True, positive=True),), {}, "static"),
@@ -256,20 +258,56 @@ def test_dense_access_may_have_a_different_tensor_rank(graph):
     ) == Access("dense", (390,), 390, torch.float32)
 
 
+def test_rope_pairs_stay_inside_the_source_slice(graph):
+    shape = (13, 128)
+    graph.graph_inputs = {"input": buffer("input", shape)}
+    index = 64 * FloorDiv(LINEAR_INDEX, 16) + ModularIndexing(LINEAR_INDEX, 1, 16) + 48
+    access = plan_access(graph, "input", index, LINEAR_INDEX, (1, 13, 2, 8, 2))
+    assert access.row_slice.stride == 1
+    assert [
+        int(access.row_slice.start.subs(ROW, row)) for row in range(13 * 2 * 8)
+    ] == [64 * (row // 8) + 2 * (row % 8) + 48 for row in range(13 * 2 * 8)]
+
+
+@pytest.mark.parametrize("tokens", [1, 13])
+def test_split_tail_reads_only_the_selected_columns(graph, tokens):
+    graph.graph_inputs = {"input": buffer("input", (tokens, 24))}
+    output = (1, tokens, 4, 4)
+    _, token, row, column = loop_indices(output, LINEAR_INDEX)
+    access = plan_access(
+        graph, "input", 24 * token + 4 * row + column + 8, LINEAR_INDEX, output
+    )
+    assert access.row_slice.stride == 1
+    assert [int(access.row_slice.start.subs(ROW, r)) for r in range(tokens * 4)] == [
+        token * 24 + row * 4 + 8 for token in range(tokens) for row in range(4)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("shape", "index", "origin", "stride"),
+    [
+        ((390,), sympy.S.Zero, sympy.S.Zero, 0),
+        ((390,), ModularIndexing(LINEAR_INDEX, 1, 65), sympy.S.Zero, 1),
+        ((1, 65), ModularIndexing(LINEAR_INDEX, 1, 65), sympy.S.Zero, 1),
+        ((2, 1), FloorDiv(LINEAR_INDEX, 195), FloorDiv(ROW, 3), 0),
+    ],
+)
+def test_regular_read_broadcasts(graph, shape, index, origin, stride):
+    graph.graph_inputs = {"input": buffer("input", shape)}
+    access = plan_access(graph, "input", index, LINEAR_INDEX, (2, 3, 65))
+    assert access.row_slice == RowSlice(origin, stride)
+
+
 @pytest.mark.parametrize(
     "shape, index",
     [
         ((390,), LINEAR_INDEX + 1),
         ((390,), 389 - LINEAR_INDEX),
-        ((390,), sympy.S.Zero),
-        ((390,), ModularIndexing(LINEAR_INDEX, 1, 65)),
         ((389,), LINEAR_INDEX),
         ((65,), LINEAR_INDEX),
         ((65,), ModularIndexing(LINEAR_INDEX + 1, 1, 65)),
         ((65,), ModularIndexing(LINEAR_INDEX, 1, 64)),
         ((65,), FloorDiv(LINEAR_INDEX, 6)),
-        ((1, 65), ModularIndexing(LINEAR_INDEX, 1, 65)),
-        ((2, 1), FloorDiv(LINEAR_INDEX, 195)),
         ((), sympy.S.One),
         ((), LINEAR_INDEX),
         ((390,), sympy.Symbol("unknown", integer=True)),

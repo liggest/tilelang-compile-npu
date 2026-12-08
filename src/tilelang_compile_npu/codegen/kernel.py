@@ -5,21 +5,30 @@ from __future__ import annotations
 import math
 
 import sympy
+from torch._inductor import ir
 from torch._inductor.codegen.common import KernelArgs
 from torch._inductor.utils import IndentedBuffer
 from torch._inductor.virtualized import V
 
 from .indexing import (
     FLOAT_DTYPES,
+    ROW,
     SCALE_GROUP_SIZE,
     loop_indices,
     plan_access,
     static_shape,
+    static_sizes,
 )
 from .ops import TileLangOpsHandler
 
 GROUP_BROADCASTS = ("group_scale", "block_scale")
 SCALAR_LOADS = ("scalar", "row_scalar", *GROUP_BROADCASTS)
+
+
+def _scalar_load(access):
+    return access.kind in SCALAR_LOADS or (
+        access.row_slice is not None and access.row_slice.stride == 0
+    )
 
 
 class TileLangKernel:
@@ -47,12 +56,14 @@ class TileLangKernel:
         self.num_registers = 0
         self.numel = 0
         self.output_shape = ()
+        self.mutation_target = None
         self.buffers = {}
         self.values = {}
         self.loaded = {}
         self.has_bias = False
         self.has_row_scalar = False
         self.has_group_scale = False
+        self.has_row_slice = False
         self.ops = TileLangOpsHandler(
             emit=self.emit_compute, load=self.load, store=self.store
         )
@@ -72,6 +83,7 @@ class TileLangKernel:
         self.has_bias |= access.kind == "bias"
         self.has_row_scalar |= access.kind == "row_scalar"
         self.has_group_scale |= access.kind in GROUP_BROADCASTS
+        self.has_row_slice |= access.row_slice is not None
         parameter = self.args.output(name) if output else self.args.input(name)
         return f"{parameter}_flat"
 
@@ -91,27 +103,42 @@ class TileLangKernel:
                 self.initializations.writeline(f"T.fill({name}, 0.0)")
 
     def load(self, name, index):
+        if self.mutation_target is not None:
+            scheduler = V.graph.scheduler
+            storage = (
+                scheduler.mutation_real_name.get(name, name) if scheduler else name
+            )
+            if storage == self.mutation_target:
+                raise NotImplementedError(
+                    "TileLang slice write requires a separate source"
+                )
         access = plan_access(V.graph, name, index, self.index, self.output_shape)
         if name in self.values:
+            if access.kind not in ("dense", "scalar"):
+                raise NotImplementedError(f"TileLang requires same-index reuse: {name}")
             return self.values[name]
-        if name in self.loaded:
-            return self.loaded[name]
+        key = (name, access)
+        if key in self.loaded:
+            return self.loaded[key][1]
+        another_access = name in self.buffers
         flat = self._buffer(name, access)
         tile = f"{flat}_ub"
-        broadcast = access.kind in SCALAR_LOADS
+        # One argument can have several access patterns, e.g. both x[row]
+        # and x[column]. Each tile must retain its own loaded values.
+        if another_access:
+            tile = f"{flat}_{len(self.loaded)}_ub"
+        broadcast = _scalar_load(access)
         offset = "0" if broadcast else "offset"
         register = self.ops.load_vector(f"{tile}[{offset}]", access.dtype)
         if broadcast:
             value = self.ops.as_fp32(register)
             register = self.emit_compute(f"T.simd.vdupv({value}, mask)")
-        self.loaded[name] = register
+        self.loaded[key] = (tile, register)
         return register
 
-    def _load_tile(self, name, tile_step):
-        access = self.buffers[name]
+    def _load_tile(self, name, access, tile, tile_step):
         flat = f"{self.args.input(name)}_flat"
-        tile = f"{flat}_ub"
-        scalar = access.kind in SCALAR_LOADS
+        scalar = _scalar_load(access)
         # A bias that fits in one tile has the same column range on every row.
         # Load it once per core, outside the pipeline's rotating DMA buffers.
         invariant = access.kind == "scalar" or (
@@ -135,7 +162,12 @@ class TileLangKernel:
             starts["block_scale"] = (
                 f"(row // {SCALE_GROUP_SIZE}) * {groups} + column // {SCALE_GROUP_SIZE}"
             )
-        start = "0" if invariant else starts[access.kind]
+        if access.row_slice is not None:
+            start = access.row_slice.render_start()
+            if not scalar:
+                start += " + column"
+        else:
+            start = "0" if invariant else starts[access.kind]
         length = str(access.numel) if invariant else "1" if scalar else "valid"
         loads = self.prologue if invariant else self.loads
         loads.writeline(
@@ -145,8 +177,29 @@ class TileLangKernel:
     def store(self, name, index, value, mode=None):
         if mode is not None:
             raise NotImplementedError(f"TileLang does not implement store mode {mode}")
+        name = self.mutation_target or name
         access = plan_access(V.graph, name, index, self.index, self.output_shape)
-        if access.kind not in ("dense", "scalar"):
+        start = "base"
+        if self.mutation_target is not None and access.row_slice is not None:
+            width = self.output_shape[-1]
+            row_slice = access.row_slice
+            if self.numel != width:
+                step = row_slice.start.coeff(ROW)
+                offset = row_slice.start.subs(ROW, 0)
+                if (
+                    not isinstance(step, sympy.Integer)
+                    or step < width
+                    or row_slice.start != step * ROW + offset
+                ):
+                    raise NotImplementedError(
+                        "TileLang slice write requires disjoint rows"
+                    )
+            if row_slice.stride != 1 and width != 1:
+                raise NotImplementedError(
+                    "TileLang slice write requires contiguous rows"
+                )
+            start = f"{row_slice.render_start()} + column"
+        elif access.kind != "dense" and (access.kind != "scalar" or self.numel != 1):
             raise NotImplementedError(
                 f"TileLang requires dense stores: {name}[{index}]"
             )
@@ -159,7 +212,9 @@ class TileLangKernel:
         flat = self._buffer(name, access, output=True)
         tile = f"{self.args.output(name)}_ub"
         self.compute.writeline(self.ops.render_vector_store(f"{tile}[offset]", value))
-        self.stores.writeline(f"T.copy({tile}[:valid], {flat}[base:base + valid])")
+        self.stores.writeline(
+            f"T.copy({tile}[:valid], {flat}[{start}:{start} + valid])"
+        )
 
     def codegen(self) -> str | None:
         if not V.graph.is_inference:
@@ -167,8 +222,19 @@ class TileLangKernel:
         nodes = self.node.get_nodes()
         if self.node.is_reduction():
             raise NotImplementedError("TileLang does not implement reductions")
-        output = nodes[0].get_outputs()[0].get_name()
-        self.output_shape = static_shape(V.graph.get_buffer(output))
+        output = V.graph.get_buffer(nodes[0].get_outputs()[0].get_name())
+        layout = output.get_layout()
+        if isinstance(layout, ir.MutationLayoutSHOULDREMOVE):
+            if len(nodes) != 1:
+                raise NotImplementedError(
+                    "TileLang slice writes require a standalone node"
+                )
+            # Iterate over the view. Inductor owns the base allocation and
+            # keeps readers ordered around the write.
+            self.mutation_target = layout.get_buffer().get_name()
+            self.output_shape = static_sizes(output.get_size())
+        else:
+            self.output_shape = static_shape(output)
         self.numel = math.prod(self.output_shape)
         if not self.numel:
             return None
@@ -186,7 +252,7 @@ class TileLangKernel:
                 raise NotImplementedError(
                     "TileLang does not implement masked or indirect indexing"
                 )
-            if node.node.get_mutation_names():
+            if node.node.get_mutation_names() and self.mutation_target is None:
                 raise NotImplementedError("TileLang does not implement mutation")
             with V.set_ops_handler(self.ops):
                 body(loop_indices(sizes, self.index), [])
@@ -197,8 +263,8 @@ class TileLangKernel:
         # A group tile processes 32 useful lanes in one full-sized register.
         tile_step = SCALE_GROUP_SIZE if self.has_group_scale else self.tile_size
         self.tile_size = max(tile_step, self.block_size)
-        for name in self.loaded:
-            self._load_tile(name, tile_step)
+        for (name, access), (tile, _) in self.loaded.items():
+            self._load_tile(name, access, tile, tile_step)
         for name in self.values:
             if name not in self.removed_buffers:
                 self._allocate_tile(
@@ -212,7 +278,10 @@ class TileLangKernel:
         )
         width = (
             self.output_shape[-1]
-            if self.has_bias or self.has_row_scalar or self.has_group_scale
+            if self.has_bias
+            or self.has_row_scalar
+            or self.has_group_scale
+            or self.has_row_slice
             else self.numel
         )
         tiles_per_row = (width + tile_step - 1) // tile_step

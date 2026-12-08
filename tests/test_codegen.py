@@ -225,6 +225,25 @@ def test_per_row_scalar_broadcast_from_native_loopbody(width):
     torch.testing.assert_close(actual, x * scale, rtol=0, atol=0)
 
 
+def test_distinct_loads_of_the_same_input_get_separate_tiles():
+    def expression(loads, indices):
+        row, column = indices
+        bias = loads["x"]([column])
+        scale = loads["x"]([row])
+        return virtualized.ops.add(virtualized.ops.add(bias, scale), bias)
+
+    kernel, graph = make_kernel((4, 4), inputs={"x": (4,)}, expression=expression)
+    x = torch.tensor([-4.0, -1.0, 2.0, 5.0])
+    result = torch.full((4, 4), float("nan"))
+    execute(kernel, graph, {"x": x, "result": result})
+    assert [tile for tile, _ in kernel.loaded.values()] == [
+        "in_ptr0_flat_ub",
+        "in_ptr0_flat_1_ub",
+    ]
+    assert kernel.call_args == ["x", "result"]
+    torch.testing.assert_close(result, x + x[:, None] + x, rtol=0, atol=0)
+
+
 def test_group_scales_and_bias_from_native_repeat_interleave_loopbody():
     def fn(x, scale, bias):
         return x * scale.repeat_interleave(32, dim=-1) + bias
@@ -398,6 +417,90 @@ def test_fused_low_precision_intermediate_rounds_with_or_without_writeback(
         execute(kernel, graph, buffers)
     assert (intermediate in kernel.call_args) is escapes
     torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+
+
+def write_row_slice(x, replacement):
+    x[..., -replacement.shape[-1] :].copy_(replacement)
+    return x
+
+
+def test_slice_write_uses_base_storage_and_preserves_other_columns():
+    x = torch.arange(26 * 64, dtype=torch.float32).reshape(1, 13, 2, 64)
+    replacement = -torch.arange(26 * 16, dtype=torch.float32).reshape(1, 13, 2, 16)
+    with native_graph(write_row_slice, (x, replacement), realize=False) as (
+        graph,
+        scheduler,
+    ):
+        (node,) = scheduler.nodes
+        kernel = TileLangKernel(node, max_blocks=4)
+        actual = x.clone()
+        buffers = dict(zip(graph.graph_inputs, (actual, replacement), strict=True))
+        execute(kernel, graph, buffers)
+        assert set(kernel.call_args) == set(buffers)
+    torch.testing.assert_close(
+        actual, write_row_slice(x.clone(), replacement), rtol=0, atol=0
+    )
+
+
+def test_slice_write_rejects_overlapping_rows():
+    def graph(x, replacement):
+        x.as_strided((2, 16), (8, 1)).copy_(replacement)
+        return x
+
+    with native_graph(graph, (torch.zeros(32), torch.ones(2, 16)), realize=False) as (
+        _,
+        scheduler,
+    ):
+        (node,) = scheduler.nodes
+        kernel = TileLangKernel(node, max_blocks=4)
+        with pytest.raises(NotImplementedError, match="disjoint rows"):
+            kernel.codegen()
+
+
+@pytest.mark.npu
+@pytest.mark.skipif(os.getenv("TLCN_RUN_NPU") != "1", reason="requires NPU opt-in")
+@pytest.mark.parametrize("width", [7, 16])
+def test_compiled_slice_write_preserves_storage_and_neighbors(
+    width, tmp_path, monkeypatch
+):
+    from torch._inductor.utils import run_and_get_code
+
+    import tilelang_compile_npu as tlcn
+
+    tlcn.install()
+    monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path))
+    x = (torch.arange(26 * 64, dtype=torch.float32) / 16).reshape(1, 13, 2, 64)
+    replacement = (-torch.arange(26 * width, dtype=torch.float32) / 16).reshape(
+        1, 13, 2, width
+    )
+    expected = write_row_slice(x.bfloat16(), replacement)
+    sources = []
+    with config.patch(force_disable_caches=True), torch.inference_mode():
+        for target in ("ascend", "pto"):
+            compiled = torch.compile(
+                write_row_slice,
+                fullgraph=True,
+                dynamic=False,
+                options={
+                    "npu_backend": "tilelang",
+                    "tilelang_options": {"target": target},
+                },
+            )
+            dst = x.bfloat16().npu()
+            actual, (wrapper,) = run_and_get_code(compiled, dst, replacement.npu())
+            assert actual.data_ptr() == dst.data_ptr()
+            torch.testing.assert_close(dst.cpu(), expected, rtol=0, atol=0)
+            source = [
+                ast.literal_eval(node.value.args[0])
+                for node in ast.parse(wrapper).body
+                if isinstance(node, ast.Assign)
+                and isinstance(node.value, ast.Call)
+                and ast.unparse(node.value.func) == "_tlcn_compile_kernel"
+            ]
+            (kernel,) = source
+            (tmp_path / f"{target}_kernel.py").write_text(kernel)
+            sources.append(kernel)
+    assert sources[0] == sources[1]
 
 
 @pytest.mark.npu

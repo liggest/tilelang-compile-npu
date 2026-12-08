@@ -111,6 +111,16 @@ def check_both_targets(fn, inputs, tmp_path, monkeypatch, *, equal_nan=False):
     assert sources["ascend"] == sources["pto"]
 
 
+def test_grouped_amax_reuses_the_token_scale(tmp_path, monkeypatch):
+    def grouped_amax(x, weight, scale):
+        return (x * weight * scale).abs().amax(dim=-1, keepdim=True)
+
+    x = torch.arange(13 * 2 * 32, dtype=torch.float32).view(13, 2, 32) - 57
+    weight = torch.arange(1, 65, dtype=torch.float32).view(2, 32) / 32
+    scale = torch.arange(1, 14, dtype=torch.float32).view(13, 1, 1) / 16
+    check_both_targets(grouped_amax, (x, weight, scale), tmp_path, monkeypatch)
+
+
 @pytest.mark.parametrize(
     ("fn", "shape", "dtype", "weighted"),
     [

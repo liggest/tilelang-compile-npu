@@ -12,7 +12,15 @@ from torch._inductor.scheduler import SchedulerNode
 from torch._inductor.utils import IndentedBuffer
 from torch._inductor.virtualized import V
 
-from .indexing import FLOAT_DTYPES, loop_indices, static_shape
+from .indexing import (
+    COLUMN,
+    FLOAT_DTYPES,
+    ROW,
+    RowSlice,
+    loop_indices,
+    plan_row_slice,
+    static_shape,
+)
 from .ops import TileLangOpsHandler
 
 LANES = 64  # A 256-byte FP32 SIMD register.
@@ -29,7 +37,7 @@ class RowBuffer:
     shape: tuple[int, ...]
     dtype: torch.dtype
     elements: int
-    row_stride: int
+    row_slice: RowSlice
 
     @property
     def allocation_size(self):
@@ -37,9 +45,7 @@ class RowBuffer:
 
     @property
     def start(self):
-        if self.row_stride == 0:
-            return "0"
-        return "row" if self.row_stride == 1 else f"row * {self.row_stride}"
+        return self.row_slice.render_start()
 
 
 class RowPhase(WrapperHandler):
@@ -153,33 +159,35 @@ class TileLangRowKernel:
             raise NotImplementedError(
                 "TileLang row kernels require zero storage offset"
             )
-        if name not in self.buffers:
-            ir_buffer = graph.get_buffer(name)
-            shape = static_shape(ir_buffer)
-            size, row_stride = self._row_slice(shape)
-            self.buffers[name] = RowBuffer(
+        buffer = self.buffers.get(name)
+        ir_buffer = graph.get_buffer(name)
+        shape = buffer.shape if buffer else static_shape(ir_buffer)
+        numel = prod(shape)
+        row_slice = plan_row_slice(graph.sizevars, index, self.rows, elements, numel)
+        if row_slice is None:
+            raise NotImplementedError(
+                "TileLang row kernel requires same-row dense accesses"
+            )
+        size = elements if row_slice.stride else 1
+        if output and (
+            size != elements
+            or numel != self.rows * elements
+            or row_slice.start != self.row * elements
+        ):
+            raise NotImplementedError(
+                "TileLang row kernel requires dense nonoverlapping stores"
+            )
+        if buffer is None:
+            buffer = self.buffers[name] = RowBuffer(
                 f"tile{len(self.buffers)}",
                 shape,
                 ir_buffer.get_dtype(),
                 size,
-                row_stride,
+                row_slice,
             )
-        buffer = self.buffers[name]
-        size = buffer.elements
-        expected = self.row * buffer.row_stride + (self.col if size != 1 else 0)
-        if (size != 1 and size != elements) or (
-            output and (size != elements or buffer.row_stride == 0)
-        ):
+        elif (buffer.elements, buffer.row_slice) != (size, row_slice):
             raise NotImplementedError(
-                "TileLang row kernel requires same-row dense accesses"
-            )
-        ranges = {self.col: self.width}
-        if self.rows > 1:
-            ranges[self.row] = self.rows
-        difference = sympy.expand(index - expected)
-        if graph.sizevars.simplify_with_ranges(difference, ranges) != 0:
-            raise NotImplementedError(
-                "TileLang row kernel requires same-row dense accesses"
+                "TileLang row kernel requires the same tile per buffer"
             )
         if output:
             self.produced.add(name)
@@ -194,23 +202,6 @@ class TileLangRowKernel:
                 )
             self.inputs[name] = self.args.input(name)
         return buffer
-
-    def _row_slice(self, shape):
-        # The LoopBody index check verifies the row boundaries of the flat
-        # view, including views that split or combine contiguous dimensions.
-        elements = prod(shape)
-        if elements == self.rows * self.width:
-            return self.width, self.width
-        if elements == self.rows:
-            return 1, 1
-        if shape == (self.width,):
-            return self.width, 0
-        if elements == 1:
-            return 1, 0
-        raise NotImplementedError(
-            "TileLang row kernel requires dense rows or a row broadcast: "
-            f"shape={shape}, rows={self.rows}, width={self.width}"
-        )
 
     def replay(self):
         if not V.graph.is_inference:
@@ -230,10 +221,8 @@ class TileLangRowKernel:
 
         first_reduction = next(node for node in self.nodes if node.is_reduction())
         spatial, reduction = first_reduction.get_ranges()
-        if len(spatial) > 1 or len(reduction) != 1:
-            raise NotImplementedError(
-                "TileLang row kernel requires a single row and column axis"
-            )
+        if len(reduction) != 1:
+            raise NotImplementedError("TileLang row kernel requires one reduction axis")
         rows, width = prod(spatial), reduction[0]
         if (
             not isinstance(rows, (int, sympy.Integer))
@@ -245,10 +234,8 @@ class TileLangRowKernel:
                 f"TileLang sum requires static rows and width 2..{MAX_WIDTH}"
             )
         self.rows, self.width = int(rows), int(width)
-        self.row = (
-            sympy.Symbol("row", integer=True, nonnegative=True) if rows > 1 else 0
-        )
-        self.col = sympy.Symbol("col", integer=True, nonnegative=True)
+        self.row = ROW if rows > 1 else 0
+        self.col = COLUMN
         self.producer_names = {node.node.get_name() for node in self.nodes}
 
         for node in self.nodes:
