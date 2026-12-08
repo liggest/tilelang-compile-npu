@@ -12,13 +12,7 @@ from unittest import mock
 
 import pytest
 
-pytestmark = [
-    pytest.mark.npu,
-    pytest.mark.skipif(
-        os.getenv("TLCN_RUN_NPU") != "1",
-        reason="Set TLCN_RUN_NPU=1 for explicit device acceptance",
-    ),
-]
+pytestmark = pytest.mark.npu
 
 
 def _run_subprocess(tmp_path, target, case, numel, *, cache_dir=None):

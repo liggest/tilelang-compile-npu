@@ -1,17 +1,13 @@
 """Stream/lifetime acceptance; the device runner executes these tests serially."""
 
 import json
-import os
 
 import pytest
 import torch
 
 import tilelang_compile_npu as tlcn
 
-pytestmark = [
-    pytest.mark.npu,
-    pytest.mark.skipif(os.getenv("TLCN_RUN_NPU") != "1", reason="requires NPU opt-in"),
-]
+pytestmark = pytest.mark.npu
 NUMEL = 2**20 + 1
 SLEEP_CYCLES = 50_000_000
 PRESSURE_ALLOCS = 16

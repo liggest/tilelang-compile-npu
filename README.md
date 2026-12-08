@@ -82,9 +82,11 @@ python examples/matmul_fusion.py --op addmm --target pto
 # 不执行 NPU 计算的测试
 python -m pytest -q -m 'not npu'
 
-# NPU 测试
-TLCN_RUN_NPU=1 python -m pytest -q -m npu
+# 只选择 NPU 测试
+python -m pytest -q -m npu
 ```
+
+找不到可用的昇腾 NPU 时，带 `npu` 标记的测试会自动跳过。直接运行 `pytest` 会执行当前环境可运行的全部测试。
 
 设备测试覆盖数值结果、生成代码、尾块、融合、多输出、缓存和流之间的数据交接。性能结果及测量命令见 [benchmarks/README.md](benchmarks/README.md)。
 

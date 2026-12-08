@@ -169,7 +169,6 @@ def test_real_row_sum_lowers_without_device_compilation(
 
 
 @pytest.mark.npu
-@pytest.mark.skipif(os.getenv("TLCN_RUN_NPU") != "1", reason="requires NPU opt-in")
 @pytest.mark.parametrize("target", ["ascend", "pto"])
 @pytest.mark.parametrize("fn", [sum_rows, square_sum_keepdim])
 @pytest.mark.parametrize("shape", [(1, 64), (13, 129)])

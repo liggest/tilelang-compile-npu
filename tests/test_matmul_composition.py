@@ -1,7 +1,6 @@
 """Exercise both Vector stages in one native Inductor matmul group."""
 
 import ast
-import os
 from unittest.mock import patch
 
 import pytest
@@ -253,7 +252,6 @@ def test_matmul_aliased_input_slots(transpose, offline_codegen):
 
 
 @pytest.mark.npu
-@pytest.mark.skipif(os.getenv("TLCN_RUN_NPU") != "1", reason="requires NPU opt-in")
 @pytest.mark.parametrize("target", ["ascend", "pto"])
 @pytest.mark.parametrize(
     ("side", "dtype"),

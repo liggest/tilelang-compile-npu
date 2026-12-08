@@ -1,7 +1,6 @@
 """Native TemplateBuffer fusion, generated source and NPU matmul epilogues."""
 
 import ast
-import os
 from collections import Counter
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -384,7 +383,6 @@ def test_matmul_epilogue_operands_source(operand_case, offline_codegen, tmp_path
 
 
 @pytest.mark.npu
-@pytest.mark.skipif(os.getenv("TLCN_RUN_NPU") != "1", reason="requires NPU opt-in")
 @pytest.mark.parametrize("target", ["ascend", "pto"])
 def test_compiled_matmul_epilogue_operands(operand_case, target, monkeypatch, tmp_path):
     fn, cpu_args = operand_case
@@ -430,7 +428,6 @@ def test_compiled_matmul_epilogue_operands(operand_case, target, monkeypatch, tm
 
 
 @pytest.mark.npu
-@pytest.mark.skipif(os.getenv("TLCN_RUN_NPU") != "1", reason="requires NPU opt-in")
 @pytest.mark.parametrize("target", ["ascend", "pto"])
 @pytest.mark.parametrize(
     "case", [*FUSED_CASES, (escape_mm, 13, 64, torch.bfloat16)], ids=case_id

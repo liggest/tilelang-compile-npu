@@ -1,11 +1,10 @@
-"""Pointwise device acceptance; opt in with TLCN_RUN_NPU=1 pytest -m npu.
+"""Pointwise device tests, selectable with pytest -m npu.
 
 All cases compile in the pytest process. run_and_get_code resets Dynamo between
 shapes, so the add boundary matrix does not exhaust its recompile limit.
 """
 
 import json
-import os
 import traceback
 from unittest import mock
 
@@ -15,13 +14,7 @@ import torch
 import tilelang_compile_npu as tlcn
 from tilelang_compile_npu.codegen.kernel import TileLangKernel
 
-pytestmark = [
-    pytest.mark.npu,
-    pytest.mark.skipif(
-        os.getenv("TLCN_RUN_NPU") != "1",
-        reason="Set TLCN_RUN_NPU=1 for explicit device acceptance",
-    ),
-]
+pytestmark = pytest.mark.npu
 
 TARGETS = ("ascend", "pto")
 BLOCK_SIZE = TileLangKernel.block_size

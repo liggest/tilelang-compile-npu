@@ -2,7 +2,6 @@
 
 import ast
 import json
-import os
 from unittest import mock
 
 import pytest
@@ -17,10 +16,7 @@ from tilelang_compile_npu.codegen.fusion import private_buffers
 from tilelang_compile_npu.codegen.kernel import TileLangKernel
 from tilelang_compile_npu.scheduling import TileLangScheduling
 
-pytestmark = [
-    pytest.mark.npu,
-    pytest.mark.skipif(os.getenv("TLCN_RUN_NPU") != "1", reason="requires NPU opt-in"),
-]
+pytestmark = pytest.mark.npu
 
 
 def realize_pointwise(graph):

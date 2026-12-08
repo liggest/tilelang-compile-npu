@@ -1,6 +1,5 @@
 """End-to-end Cube matrix multiply on the caller's current NPU stream."""
 
-import os
 from importlib.metadata import version
 from unittest.mock import patch
 
@@ -12,10 +11,7 @@ from torch._inductor.utils import run_and_get_code
 import tilelang_compile_npu as tlcn
 from tilelang_compile_npu import compiler
 
-pytestmark = [
-    pytest.mark.npu,
-    pytest.mark.skipif(os.getenv("TLCN_RUN_NPU") != "1", reason="requires NPU opt-in"),
-]
+pytestmark = pytest.mark.npu
 
 
 @pytest.fixture(autouse=True)

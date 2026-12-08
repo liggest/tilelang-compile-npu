@@ -2,7 +2,6 @@
 
 import ast
 import math
-import os
 from contextlib import nullcontext
 from types import SimpleNamespace
 
@@ -458,7 +457,6 @@ def test_slice_write_rejects_overlapping_rows():
 
 
 @pytest.mark.npu
-@pytest.mark.skipif(os.getenv("TLCN_RUN_NPU") != "1", reason="requires NPU opt-in")
 @pytest.mark.parametrize("width", [7, 16])
 def test_compiled_slice_write_preserves_storage_and_neighbors(
     width, tmp_path, monkeypatch
@@ -504,7 +502,6 @@ def test_compiled_slice_write_preserves_storage_and_neighbors(
 
 
 @pytest.mark.npu
-@pytest.mark.skipif(os.getenv("TLCN_RUN_NPU") != "1", reason="requires NPU opt-in")
 @pytest.mark.parametrize("target", ["ascend", "pto"])
 def test_generated_pipeline_preserves_output_guard(target, tmp_path):
     import tilelang

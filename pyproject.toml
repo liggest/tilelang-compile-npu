@@ -43,7 +43,7 @@ environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-markers = ["npu: requires NPU and explicit TLCN_RUN_NPU=1"]
+markers = ["npu: requires an available Ascend NPU"]
 
 [dependency-groups]
 dev = [

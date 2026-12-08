@@ -1,15 +1,10 @@
 """Device checks for every SIMD tail length and guarded global stores."""
 
-import os
-
 import pytest
 
 from tilelang_compile_npu.codegen.kernel import TileLangKernel
 
-pytestmark = [
-    pytest.mark.npu,
-    pytest.mark.skipif(os.getenv("TLCN_RUN_NPU") != "1", reason="requires NPU opt-in"),
-]
+pytestmark = pytest.mark.npu
 
 
 def tail_prim_func():

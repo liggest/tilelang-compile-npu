@@ -65,8 +65,7 @@ source scripts/env.sh both
 
 ```bash
 bash scripts/with_triton_compiler.sh python examples/minimal_add.py --target pto
-TLCN_RUN_NPU=1 bash scripts/with_triton_compiler.sh \
-  python -m pytest -q -m npu
+bash scripts/with_triton_compiler.sh python -m pytest -q -m npu
 ```
 
 默认编译器为 `/usr/bin/clang++`，可用 `TLCN_TRITON_CXX` 指定其它兼容的 C++20 编译器。该设置只作用于当前命令。

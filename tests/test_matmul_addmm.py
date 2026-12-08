@@ -1,6 +1,5 @@
 """Generated source and eager NPU parity for the shared addmm template."""
 
-import os
 from ctypes import c_float
 from functools import partial
 from unittest.mock import patch
@@ -179,7 +178,6 @@ def test_addmm_native_fallback(case, offline_codegen):
 
 
 @pytest.mark.npu
-@pytest.mark.skipif(os.getenv("TLCN_RUN_NPU") != "1", reason="requires NPU opt-in")
 @pytest.mark.parametrize("target", ["ascend", "pto"])
 def test_compiled_addmm_matches_eager_npu(addmm_case, target, monkeypatch, tmp_path):
     fn, cpu_args, alpha, beta = addmm_case

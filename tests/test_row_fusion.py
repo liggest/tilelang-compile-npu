@@ -1,7 +1,6 @@
 """Model-shaped row fusion through torch.compile on both TileLang targets."""
 
 import ast
-import os
 
 import pytest
 import torch
@@ -11,10 +10,7 @@ from torch.utils._pytree import tree_map_only
 
 import tilelang_compile_npu as tlcn
 
-pytestmark = [
-    pytest.mark.npu,
-    pytest.mark.skipif(os.getenv("TLCN_RUN_NPU") != "1", reason="requires NPU opt-in"),
-]
+pytestmark = pytest.mark.npu
 
 
 def rmsnorm_and_inverse(x, weight=None):

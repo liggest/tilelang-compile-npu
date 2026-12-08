@@ -1,7 +1,6 @@
 """Native matmul LoopBody fusion and the two-AIV to Cube handoff."""
 
 import ast
-import os
 import re
 from unittest.mock import patch
 
@@ -181,7 +180,6 @@ def test_matmul_prologue_split_source(case, offline_codegen):
 
 
 @pytest.mark.npu
-@pytest.mark.skipif(os.getenv("TLCN_RUN_NPU") != "1", reason="requires NPU opt-in")
 @pytest.mark.parametrize("target", ["ascend", "pto"])
 @pytest.mark.parametrize(
     ("fn", "k"),
@@ -288,7 +286,6 @@ def test_matmul_prologue_partial_round(offline_codegen, tmp_path):
 
 
 @pytest.mark.npu
-@pytest.mark.skipif(os.getenv("TLCN_RUN_NPU") != "1", reason="requires NPU opt-in")
 @pytest.mark.parametrize(("slot", "m", "n", "blocks", "epilogue"), GEOMETRIES)
 def test_compiled_matmul_prologue_geometry(slot, m, n, blocks, epilogue, tmp_path):
     tlcn.install()
@@ -436,7 +433,6 @@ def test_keep_exposed_operand_in_dual_candidate(offline_codegen):
 
 
 @pytest.mark.npu
-@pytest.mark.skipif(os.getenv("TLCN_RUN_NPU") != "1", reason="requires NPU opt-in")
 @pytest.mark.parametrize(("case", "m", "n", "k"), EXTENDED_CASES)
 def test_compiled_extended_prologue(case, m, n, k, tmp_path):
     tlcn.install()
