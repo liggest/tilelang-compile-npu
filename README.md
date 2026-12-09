@@ -76,6 +76,8 @@ python examples/matmul_fusion.py --op addmm --target pto
 
 更多样例及参数见 [examples/README.md](examples/README.md)。含 Triton 的环境还需注意 [C++20 启动方式](scripts/README.md#triton-对照环境)。
 
+查看编译图、调度 IR 和生成的源码见 [examples/DEBUG.md](examples/DEBUG.md)。
+
 `uv sync` 已安装测试和开发工具，可直接运行：
 
 ```bash
