@@ -99,7 +99,7 @@ python -m pytest -q -m npu
 | [src/tilelang_compile_npu/](src/tilelang_compile_npu/) | 后端注册、Inductor 调度、TileLang 代码生成和调用代码生成 |
 | [examples/](examples/README.md) | 逐元素计算、按行归约、矩阵乘和独立 kernel 检查 |
 | [tests/](tests/) | 代码生成、后端集成和 NPU 测试 |
-| [benchmarks/](benchmarks/README.md) | 与 Triton 的性能比较、分层计时和 profiler 诊断 |
+| [benchmarks/](benchmarks/README.md) | 样例模型、逐元素和融合套件的四后端性能对照，可导出 NPU trace |
 | [scripts/](scripts/README.md) | 环境准备、依赖检查和编译器适配 |
 
 ## 实现状态与限制

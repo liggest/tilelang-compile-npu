@@ -62,7 +62,7 @@ source scripts/env.sh both
 
 脚本自动安装可选的 `triton` 依赖。Triton 和 Triton-Ascend 共用 Python 包目录，脚本会最后重装 Triton-Ascend，确保使用昇腾版编译器。
 
-当前 Triton launcher 使用的 PyTorch 头文件需要 C++20。运行样例、测试或 benchmark 时使用：
+当前 Triton launcher 使用的 PyTorch 头文件需要 C++20。手动运行样例和测试时，可通过下面的启动脚本指定 C++20 编译器。
 
 ```bash
 bash scripts/with_triton_compiler.sh python examples/minimal_add.py --target pto
