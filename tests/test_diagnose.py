@@ -12,7 +12,7 @@ import torch
 
 @pytest.fixture
 def diagnose(monkeypatch):
-    root = Path(__file__).resolve().parents[1] / "benchmarks"
+    root = Path(__file__).resolve().parents[1] / "benchmarks" / "archive" / "stage1"
     monkeypatch.syspath_prepend(str(root))
     spec = importlib.util.spec_from_file_location(
         "benchmark_diagnose", root / "diagnose.py"

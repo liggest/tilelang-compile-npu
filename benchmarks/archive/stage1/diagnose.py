@@ -1,7 +1,7 @@
 """Explore wall latency at three call layers and real profiler device tasks.
 
 Run one backend per process, serially on an idle device. For example:
-python benchmarks/diagnose.py --backend pto --output tmp/diagnose-pto.json
+python benchmarks/archive/stage1/diagnose.py --backend pto --output tmp/diagnose-pto.json
 The default three cases are diagnostic only; this never passes the full gate.
 """
 
