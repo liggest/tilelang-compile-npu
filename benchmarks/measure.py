@@ -1,0 +1,294 @@
+"""Measure one torch.compile backend in its own process."""
+
+import csv
+import importlib.metadata
+import json
+import math
+import os
+import shutil
+import tempfile
+import traceback
+from collections import Counter, defaultdict
+from inspect import signature
+from pathlib import Path
+from statistics import median
+from time import perf_counter_ns
+
+import torch
+import torch_npu
+from torch._inductor import config
+from torch.utils._pytree import tree_map
+
+KERNEL_CORES = {"AI_CORE", "AI_VECTOR_CORE", "AI_CPU", "MIX_AIC", "MIX_AIV"}
+MIN_WARMUP_CALLS = 20
+PROFILE_WARMUP_CALLS = 3
+MAX_PROFILE_ATTEMPTS = 3
+
+
+class IncompleteProfileError(RuntimeError):
+    """The export did not capture all the expected device work."""
+
+
+def prepare_triton():
+    from torch._inductor import lowering
+    from torch_npu.utils._dynamo import _NpuBackendScope
+
+    # Load the native backend before inspecting the replacement installed by torch_npu.
+    with _NpuBackendScope("default"):
+        make_reduction = lowering.make_reduction
+    if "strict_sum" in signature(make_reduction).parameters:
+        return False
+
+    # PyTorch 2.14 passes strict_sum=False for NPU sum. torch_npu 2.14's
+    # replacement predates the keyword and already implements that behavior.
+    def compatible_reduction(
+        reduction_type, override_return_dtype=None, *, strict_sum=False
+    ):
+        if strict_sum:
+            raise NotImplementedError("The native TorchNPU lowering has no strict sum")
+        return make_reduction(reduction_type, override_return_dtype)
+
+    lowering.make_reduction = compatible_reduction
+    return True
+
+
+def compile_model(model, backend):
+    if backend == "eager":
+        return torch.compile(model, backend="eager", fullgraph=True, dynamic=False)
+
+    options = {"npu_backend": "default"}
+    if backend != "triton":
+        import tilelang_compile_npu as tlcn
+
+        tlcn.install()
+        options = {
+            "npu_backend": "tilelang",
+            "tilelang_options": {"target": backend, "execution_backend": "tvm_ffi"},
+        }
+    return torch.compile(
+        model, backend="inductor", fullgraph=True, dynamic=False, options=options
+    )
+
+
+def synchronized_call(compiled, inputs):
+    output = compiled(*inputs)
+    torch.npu.synchronize()
+    return output
+
+
+def kernel_summary(csv_path, calls):
+    timings = defaultdict(list)
+    excluded = Counter()
+    with csv_path.open(newline="") as handle:
+        rows = csv.DictReader(handle)
+        required = {"Name", "Accelerator Core", "Duration(us)"}
+        if not required.issubset(rows.fieldnames or ()):
+            raise RuntimeError(f"Missing kernel timing columns in {csv_path}")
+        for row in rows:
+            core = row["Accelerator Core"].strip().upper().replace(" ", "_")
+            if core not in KERNEL_CORES:
+                excluded[core] += 1
+                continue
+            duration = float(row["Duration(us)"])
+            if not math.isfinite(duration) or duration < 0:
+                raise RuntimeError(f"Invalid kernel duration in {csv_path}: {duration}")
+            timings[row["Name"], core].append(duration)
+
+    task_count = sum(map(len, timings.values()))
+    if task_count < calls or task_count % calls:
+        raise IncompleteProfileError(
+            f"Expected a fixed number of kernel tasks per call, got {task_count} "
+            f"tasks across {calls} forwards"
+        )
+    kernels = [
+        {
+            "name": name,
+            "core": core,
+            "tasks": len(durations),
+            "total_us": math.fsum(durations),
+        }
+        for (name, core), durations in sorted(timings.items())
+    ]
+    total_us = math.fsum(kernel["total_us"] for kernel in kernels)
+    return {
+        "profile_calls": calls,
+        "task_count": task_count,
+        "total_us": total_us,
+        "sum_per_call_us": total_us / calls,
+        "kernels": kernels,
+        "excluded_tasks_by_core": dict(excluded),
+    }
+
+
+def validate_trace(path, calls, tasks):
+    if not path.is_file():
+        raise IncompleteProfileError("Missing profiler trace_view.json")
+    events = json.loads(path.read_text())
+    if isinstance(events, dict):
+        events = events["traceEvents"]
+    counts = Counter(event["name"] for event in events if event.get("ph") == "X")
+    forwards = counts["benchmark.forward"]
+    if forwards != calls:
+        raise IncompleteProfileError(f"Captured {forwards} of {calls} forward markers")
+    launches = sum(
+        count
+        for name, count in counts.items()
+        if name.startswith("Runtime@LaunchKernel")
+    )
+    if launches and launches != tasks:
+        raise IncompleteProfileError(
+            f"Captured {tasks} device kernel tasks for {launches} runtime kernel launches"
+        )
+    return launches
+
+
+def profile_once(compiled, inputs, calls, artifacts, keep_trace):
+    profiler_api = torch_npu.profiler
+    with tempfile.TemporaryDirectory(prefix="benchprof_") as profile_dir:
+        for _ in range(PROFILE_WARMUP_CALLS):
+            output = synchronized_call(compiled, inputs)
+        with profiler_api.profile(
+            activities=[
+                profiler_api.ProfilerActivity.CPU,
+                profiler_api.ProfilerActivity.NPU,
+            ],
+            schedule=profiler_api.schedule(wait=0, warmup=0, active=1, repeat=1),
+            experimental_config=profiler_api._ExperimentalConfig(
+                profiler_level=profiler_api.ProfilerLevel.Level2,
+                aic_metrics=profiler_api.AiCMetrics.AiCoreNone,
+            ),
+            on_trace_ready=profiler_api.tensorboard_trace_handler(profile_dir),
+        ) as profiler:
+            for _ in range(calls):
+                with torch.profiler.record_function("benchmark.forward"):
+                    output = compiled(*inputs)
+                torch.npu.synchronize()
+            profiler.step()
+        del output
+
+        csv_paths = list(
+            Path(profile_dir).glob("*/ASCEND_PROFILER_OUTPUT/kernel_details.csv")
+        )
+        if len(csv_paths) != 1:
+            raise IncompleteProfileError(
+                f"Expected one profiler kernel_details.csv, got {csv_paths}"
+            )
+        csv_path = csv_paths[0]
+        trace_path = csv_path.with_name("trace_view.json")
+        summary = kernel_summary(csv_path, calls)
+        summary["runtime_launches"] = validate_trace(
+            trace_path, calls, summary["task_count"]
+        )
+        artifacts.mkdir(parents=True)
+        shutil.copyfile(csv_path, artifacts / "kernel_details.csv")
+        if keep_trace:
+            shutil.copyfile(trace_path, artifacts / "trace_view.json")
+        return summary
+
+
+def profile_kernels(compiled, inputs, calls, artifacts, keep_trace):
+    errors = []
+    for _ in range(MAX_PROFILE_ATTEMPTS):
+        try:
+            summary = profile_once(compiled, inputs, calls, artifacts, keep_trace)
+        except IncompleteProfileError as error:
+            errors.append(str(error))
+            print(
+                f"Incomplete profile {len(errors)}/{MAX_PROFILE_ATTEMPTS}: {error}",
+                flush=True,
+            )
+        else:
+            summary["incomplete_captures"] = errors
+            return summary
+    raise IncompleteProfileError(f"After {len(errors)} captures: {errors[-1]}")
+
+
+def measure_case(case, args, artifacts):
+    generator = torch.Generator(device="cpu").manual_seed(args.seed)
+    model, inputs = case.build(generator=generator, device=f"npu:{args.device}")
+    torch._dynamo.reset()
+    reference = synchronized_call(model, inputs)
+    compiled = compile_model(model, args.worker)
+    output = synchronized_call(compiled, inputs)
+    tolerance = (
+        dict(zip(("rtol", "atol"), case.tolerance, strict=True))
+        if case.tolerance
+        else {}
+    )
+    torch.testing.assert_close(
+        tree_map(torch.Tensor.cpu, output),
+        tree_map(torch.Tensor.cpu, reference),
+        **tolerance,
+    )
+    del reference, output
+
+    with torch.compiler.set_stance("fail_on_recompile"):
+        warmup_start = perf_counter_ns()
+        warmup_calls = 0
+        while (
+            warmup_calls < MIN_WARMUP_CALLS
+            or perf_counter_ns() - warmup_start < args.warmup_ms * 1_000_000
+        ):
+            output = synchronized_call(compiled, inputs)
+            warmup_calls += 1
+
+        samples = []
+        for _ in range(args.samples):
+            started = perf_counter_ns()
+            output = synchronized_call(compiled, inputs)
+            samples.append((perf_counter_ns() - started) / 1_000)
+        del output
+        kernel = profile_kernels(
+            compiled, inputs, args.profile_calls, artifacts, args.trace
+        )
+
+    return {
+        "status": "ok",
+        "inputs": [
+            {"shape": list(value.shape), "dtype": str(value.dtype)} for value in inputs
+        ],
+        "warmup_calls": warmup_calls,
+        "end_to_end_us": {"median": median(samples), "samples": samples},
+        "kernel": kernel,
+    }
+
+
+def measure_backend(args, cases):
+    torch.set_num_threads(1)
+    torch.set_num_interop_threads(1)
+    torch.npu.set_device(args.device)
+    report = {
+        "device": torch.npu.get_device_name(),
+        "versions": {
+            package: importlib.metadata.version(package)
+            for package in ("torch", "torch-npu", "triton-ascend", "tilelang", "ptoas")
+        },
+        "cann": os.environ.get("ASCEND_HOME_PATH"),
+        "msprof": shutil.which("msprof"),
+        "min_warmup_calls": MIN_WARMUP_CALLS,
+        "profile_warmup_calls": PROFILE_WARMUP_CALLS,
+        "cases": {},
+    }
+    if args.worker == "triton":
+        report["triton_strict_sum_compatibility"] = prepare_triton()
+    with torch.inference_mode(), config.patch({"triton.cudagraphs": False}):
+        for name, case in cases.items():
+            print(f"{args.worker} / {name}", flush=True)
+            artifacts = args.output_dir / "artifacts" / name / args.worker
+            try:
+                result = measure_case(case, args, artifacts)
+                result["kernel_csv"] = str(
+                    (artifacts / "kernel_details.csv").relative_to(args.output_dir)
+                )
+                if args.trace:
+                    result["trace"] = str(
+                        (artifacts / "trace_view.json").relative_to(args.output_dir)
+                    )
+            except Exception as error:
+                traceback.print_exc()
+                result = {
+                    "status": "error",
+                    "error": f"{type(error).__name__}: {error}",
+                }
+            report["cases"][name] = result
+    return report

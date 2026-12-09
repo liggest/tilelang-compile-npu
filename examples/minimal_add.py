@@ -7,6 +7,10 @@ import torch
 import tilelang_compile_npu as tlcn
 
 
+def add(a, b):
+    return a + b
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", choices=("ascend", "pto"), default="ascend")
@@ -20,7 +24,7 @@ def main():
         a = torch.randn(args.numel, device="npu", dtype=torch.float32)
         b = torch.randn_like(a)
         compiled_add = torch.compile(
-            lambda a, b: a + b,
+            add,
             backend="inductor",
             options={
                 "npu_backend": "tilelang",
