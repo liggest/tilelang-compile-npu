@@ -1,5 +1,6 @@
 """Define module-owned TileLang callables using Inductor's Python wrapper."""
 
+from torch._inductor import config
 from torch_npu._inductor.codegen.wrapper import NPUPythonWrapperCodeGen
 
 
@@ -14,6 +15,17 @@ class TileLangWrapperCodeGen(NPUPythonWrapperCodeGen):
                 "TileLang demo does not support subgraph wrappers"
             )
         return cls()
+
+    def generate_end(self, result):
+        super().generate_end(result)
+        dump_dir = config.tilelang_dump_dir
+        if dump_dir:
+            # Export from the loaded module so its actual compiled kernels are
+            # available on both a fresh compile and a graph-cache reload.
+            result.writeline(
+                "from tilelang_compile_npu.debug import dump_sources as _tlcn_dump_sources"
+            )
+            result.writeline(f"_tlcn_dump_sources({dump_dir!r}, __file__, globals())")
 
     def define_tilelang_kernel(self, source, compile_options):
         pass_configs = compile_options.get("pass_configs")

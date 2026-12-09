@@ -29,7 +29,10 @@ def test_install_is_explicit_and_idempotent(monkeypatch):
     tlcn.install()
     from tilelang_compile_npu.loader import load_tilelang_backend
 
-    assert set(config.get_config_copy()) - original_options <= {"tilelang_options"}
+    assert set(config.get_config_copy()) - original_options <= {
+        "tilelang_options",
+        "tilelang_dump_dir",
+    }
     assert loaders == first
     assert loaders["tilelang"] is load_tilelang_backend
     assert "tilelang_pto" not in loaders
@@ -150,6 +153,7 @@ def test_options_are_per_compile_and_restore_after_scope():
     default = config.get_config_copy()
     requested = {
         "npu_backend": "tilelang",
+        "tilelang_dump_dir": "codegen",
         "tilelang_options": {
             "target": "pto",
             "execution_backend": "tvm_ffi",
@@ -161,6 +165,7 @@ def test_options_are_per_compile_and_restore_after_scope():
     patch_options = getattr(common, "patch_compile_options", config.patch)
     with patch_options(wrapper.config):
         pto = TileLangScheduling(None)
+        assert config.tilelang_dump_dir == "codegen"
     ascend = TileLangScheduling(None)
 
     assert pto.compile_options == requested["tilelang_options"]
@@ -169,6 +174,7 @@ def test_options_are_per_compile_and_restore_after_scope():
         "execution_backend": "tvm_ffi",
     }
     assert config.tilelang_options == default["tilelang_options"]
+    assert config.tilelang_dump_dir == default["tilelang_dump_dir"]
 
     other = torch._TorchCompileInductorWrapper(
         None,

@@ -104,6 +104,33 @@ def test_graph_cache_reload_in_fresh_processes(tmp_path):
     assert [item["target"] for item in results] == ["ascend", "ascend", "pto", "ascend"]
 
 
+def test_source_dump_with_environment_and_options(tmp_path, monkeypatch):
+    env_dump = tmp_path / "env-dump"
+    cache = tmp_path / "inductor"
+    monkeypatch.setenv("TLCN_DUMP_DIR", str(env_dump))
+    for label, case, target in (
+        ("first", "add", "pto"),
+        ("cached", "add", "pto"),
+        ("options", "dump", "ascend"),
+    ):
+        output = tmp_path / label
+        output.mkdir()
+        _run_subprocess(output, target, case, 1024, cache_dir=cache)
+
+    cached = json.loads((tmp_path / "cached" / "evidence.json").read_text())
+    assert cached["fxgraph_cache_hit"] >= 1
+    env_graphs = sorted(env_dump.glob("graph-*"))
+    assert len(env_graphs) == 2
+    (option_graph,) = (tmp_path / "options" / "dump").glob("graph-*")
+    for graph, extension in [
+        *((graph, ".ptodsl.py") for graph in env_graphs),
+        (option_graph, ".asc"),
+    ]:
+        assert "def call(" in (graph / "wrapper.py").read_text()
+        assert "@T.prim_func" in (graph / "tilelang_0.py").read_text()
+        assert "main_kernel" in (graph / f"tilelang_0_device{extension}").read_text()
+
+
 @pytest.mark.parametrize("target", ["ascend", "pto"])
 @pytest.mark.parametrize(
     "case,numel", [("sin", 1024), ("noncontiguous", 1024), ("dtype", 65)]
@@ -112,7 +139,7 @@ def test_unsupported_computation(target, case, numel, tmp_path):
     _run_subprocess(tmp_path, target, case, numel)
 
 
-def _run_case(target, case, numel, output_dir):
+def _run_case(target, case, numel, output_dir, *, dump_options=False):
     import torch
     from torch._inductor.utils import run_and_get_code
 
@@ -124,10 +151,13 @@ def _run_case(target, case, numel, output_dir):
     def fn(a, b):
         return a.sin() + b if case == "sin" else a + b
 
+    options = {"npu_backend": "tilelang", "tilelang_options": {"target": target}}
+    if dump_options:
+        options["tilelang_dump_dir"] = str(output_dir / "dump")
     compiled = torch.compile(
         fn,
         backend="inductor",
-        options={"npu_backend": "tilelang", "tilelang_options": {"target": target}},
+        options=options,
         dynamic=False,
         fullgraph=True,
     )
@@ -166,6 +196,7 @@ def _run_case(target, case, numel, output_dir):
                 submitted.append(tensors)
                 return kernel(*tensors)
 
+            call.get_kernel_source = kernel.get_kernel_source
             return call
 
         with mock.patch.object(
@@ -292,5 +323,9 @@ if __name__ == "__main__":
         _check_native_lowering_restore(Path(sys.argv[4]))
     elif sys.argv[2] == "switch":
         _check_backend_switch(int(sys.argv[3]))
+    elif sys.argv[2] == "dump":
+        _run_case(
+            sys.argv[1], "add", int(sys.argv[3]), Path(sys.argv[4]), dump_options=True
+        )
     else:
         _run_case(sys.argv[1], sys.argv[2], int(sys.argv[3]), Path(sys.argv[4]))
