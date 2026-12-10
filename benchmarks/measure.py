@@ -17,7 +17,7 @@ from time import perf_counter_ns
 import torch
 import torch_npu
 from torch._inductor import config
-from torch.utils._pytree import tree_map
+from torch.utils._pytree import tree_map, tree_map_only
 
 KERNEL_CORES = {"AI_CORE", "AI_VECTOR_CORE", "AI_CPU", "MIX_AIC", "MIX_AIV"}
 MIN_WARMUP_CALLS = 20
@@ -244,9 +244,11 @@ def measure_case(case, args, artifacts):
 
     return {
         "status": "ok",
-        "inputs": [
-            {"shape": list(value.shape), "dtype": str(value.dtype)} for value in inputs
-        ],
+        "inputs": tree_map_only(
+            torch.Tensor,
+            lambda tensor: {"shape": list(tensor.shape), "dtype": str(tensor.dtype)},
+            list(inputs),
+        ),
         "warmup_calls": warmup_calls,
         "end_to_end_us": {"median": median(samples), "samples": samples},
         "kernel": kernel,

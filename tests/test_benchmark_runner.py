@@ -1,8 +1,10 @@
 import json
+from types import SimpleNamespace
 
 import pytest
 import torch
 
+from benchmarks import measure
 from benchmarks.cases import (
     Case,
     Suite,
@@ -52,6 +54,40 @@ def test_trace_detects_missing_kernel_tasks_even_if_count_is_divisible(tmp_path)
     assert validate_trace(path, calls=2, tasks=6) == 6
     with pytest.raises(IncompleteProfileError, match="4 device kernel tasks for 6"):
         validate_trace(path, calls=2, tasks=4)
+
+
+@pytest.mark.parametrize("nested", [False, True], ids=("flat", "nested"))
+def test_measurement_reports_tensor_metadata_in_input_structure(
+    nested, monkeypatch, tmp_path
+):
+    dense = torch.ones((2, 3))
+    indices = torch.arange(2)
+    inputs = (dense, ([indices], {"axis": 1}), None) if nested else (dense, indices)
+    case = Case(lambda values, *_: values, lambda **_: inputs)
+    args = SimpleNamespace(
+        seed=0,
+        device=0,
+        worker="eager",
+        warmup_ms=0,
+        samples=1,
+        profile_calls=1,
+        trace=False,
+    )
+    monkeypatch.setattr(measure, "MIN_WARMUP_CALLS", 1)
+    monkeypatch.setattr(measure, "compile_model", lambda model, _backend: model)
+    monkeypatch.setattr(measure, "synchronized_call", lambda fn, args: fn(*args))
+    monkeypatch.setattr(measure, "profile_kernels", lambda *_: {})
+
+    result = measure.measure_case(case, args, tmp_path)
+
+    dense_metadata = {"shape": [2, 3], "dtype": "torch.float32"}
+    index_metadata = {"shape": [2], "dtype": "torch.int64"}
+    expected = (
+        [dense_metadata, [[index_metadata], {"axis": 1}], None]
+        if nested
+        else [dense_metadata, index_metadata]
+    )
+    assert json.loads(json.dumps(result["inputs"])) == expected
 
 
 def test_example_model_has_independent_benchmark_inputs_and_reproducible_seeds():

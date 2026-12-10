@@ -42,7 +42,7 @@ python -m benchmarks.run --suite pointwise --suite residual --device 0
 ## 报告和 trace
 
 - `report.md` 列出每个测例的四后端耗时和相对 eager 的倍数。运行终端也打印此表。任一测例失败时，脚本仍会生成报告并返回非零退出码。
-- `report.json` 保存原始端到端样本、按 kernel 名和核类型汇总的设备时间、输入规格和环境版本。各后端日志在 `workers/`。
+- `report.json` 保存原始端到端样本、按 kernel 名和核类型汇总的设备时间、输入规格和环境版本。输入规格保留嵌套列表或字典结构，并记录每个张量的形状和 dtype。各后端日志在 `workers/`。
 - `artifacts/<suite>/<case>/<backend>/kernel_details.csv` 保存原始设备任务记录。开启 `--trace` 后，同目录会保留 `trace_view.json`，可用 MindStudio Insight 或 Perfetto 打开。
 
 **Host→Device 连线**是查看器里从 Host 的 Runtime 提交事件指向设备 kernel 的箭头，用来标明两条事件的关联。通过 TileLang 直接派发时，CANN 有时只导出两条轨道上的事件，缺少箭头。可以先搜索 `benchmark.forward` 定位模型调用，再对照 Runtime 提交和 NPU kernel 轨道上的时间。kernel 耗时取自 CSV 的设备记录，统计时不依赖这类箭头。
