@@ -12,7 +12,7 @@ from torch.utils._ordered_set import OrderedSet
 
 from ..codegen.indexing import FLOAT_DTYPES
 from ..codegen.matmul import plan_matmul
-from ..codegen.matmul_prologue import PROLOGUE_TILE
+from ..codegen.matmul_prologue import CUBE_BLOCK, PROLOGUE_TILE
 
 _FLOAT32_EPS = torch.finfo(torch.float32).eps
 
@@ -115,8 +115,7 @@ def matmul_template(a, b, *, bias=None, alpha=1, beta=1):
     addmm_scales = None
     if addmm:
         if (
-            dtype == torch.float32
-            or bias.get_device() != device
+            bias.get_device() != device
             or bias.get_dtype() != dtype
             or type(alpha) not in (int, float)
             or type(beta) not in (int, float)
@@ -158,6 +157,8 @@ def matmul_template(a, b, *, bias=None, alpha=1, beta=1):
     )
     if plan is None:
         return None
+    if addmm and dtype == torch.float32 and not plan.has_full_output_tiles:
+        return None
 
     # Both admitted RHS layouts occupy the same dense physical range the
     # template reads. Build the physical view without introducing an IR copy.
@@ -180,11 +181,22 @@ def matmul_template(a, b, *, bias=None, alpha=1, beta=1):
             inputs.append(bias_view)
     prologue_inputs = OrderedSet()
     if (
-        dtype != torch.float32
+        (
+            dtype != torch.float32
+            or (
+                plan.has_full_output_tiles
+                and plan.rhs_transposed
+                and plan.tile_m >= 2 * CUBE_BLOCK
+            )
+        )
         and plan.k % PROLOGUE_TILE == 0
         and a_storage.get_name() != b_storage.get_name()
     ):
-        for storage in (a_storage, b_storage):
+        for storage, tile_rows in zip(
+            (a_storage, b_storage), (plan.tile_m, plan.tile_n), strict=True
+        ):
+            if dtype == torch.float32 and tile_rows < 2 * CUBE_BLOCK:
+                continue
             buffer = storage.data
             if (
                 (bias_view is None or bias_view.get_name() != storage.get_name())

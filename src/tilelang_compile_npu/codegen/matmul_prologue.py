@@ -1,6 +1,7 @@
 """Replay one Cube operand's pointwise producer on its L1 tile."""
 
 import sympy
+import torch
 from torch._inductor.utils import IndentedBuffer
 from torch._inductor.virtualized import V
 
@@ -13,7 +14,7 @@ CUBE_BLOCK = 16
 
 
 class MatmulPrologue:
-    """Stage one private dense FP16 or BF16 operand, with a Vector tile per AIV."""
+    """Stage one private dense operand, with a Vector tile per AIV."""
 
     def __init__(self, template, producer):
         self.producer = producer
@@ -122,6 +123,12 @@ class MatmulPrologue:
                 plan.tile_n,
             )
         self.half_rows = tile_rows // 2
+        # The eight-column FP32 C0 makes the 16-column short-row copy a
+        # multi-column NZ scatter, which requires at least 16 rows per AIV.
+        if self.dtype == torch.float32 and self.half_rows < CUBE_BLOCK:
+            raise NotImplementedError(
+                "TileLang FP32 matmul prologues require 16 rows per AIV"
+            )
         # Multi-column NZ scatter needs 16 rows per AIV. An eight-row
         # partition uses the direct copy of a single 16-column C0 instead.
         self.pieces = 1

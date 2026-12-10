@@ -27,6 +27,16 @@ def scaled_lhs_mm(x, weight, scale):
     return torch.mm(x * scale, weight.T)
 
 
+@pytest.mark.parametrize("m,n", [(16, 32), (32, 16)])
+def test_fp32_short_prologue_tiles_keep_producer_separate(m, n, offline_codegen):
+    args = (torch.empty(m, 64), torch.empty(n, 64), torch.empty(64))
+    wrapper = offline_codegen(scaled_mm, args, "ascend")
+    sources = wrapper_kernels(wrapper).values()
+    assert len(sources) == 2
+    assert any("T.set_hf32_mode(None)" in source for source in sources)
+    assert all("T.MixedKernel(" not in source for source in sources)
+
+
 def escaped_rhs(x, weight, scale):
     rhs = weight * scale
     return torch.mm(x, rhs.T), rhs

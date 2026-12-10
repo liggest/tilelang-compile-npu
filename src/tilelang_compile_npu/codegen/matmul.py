@@ -33,6 +33,10 @@ class MatmulPlan:
         """Shape of the contiguous RHS tensor passed to the generated kernel."""
         return (self.n, self.k) if self.rhs_transposed else (self.k, self.n)
 
+    @property
+    def has_full_output_tiles(self) -> bool:
+        return self.m % self.tile_m == 0 and self.n % self.tile_n == 0
+
 
 def plan_matmul(
     lhs_shape: Sequence[int],
@@ -173,9 +177,14 @@ class MatmulKernel:
     ):
         plan = template.plan
         addmm_scales = template.addmm_scales
-        if plan.dtype == torch.float32 and (prologue_nodes or epilogue_nodes):
+        # Mixed FP32 copies use complete Cube-to-Vector output tiles.
+        if (
+            plan.dtype == torch.float32
+            and (prologue_nodes or epilogue_nodes or addmm_scales)
+            and not plan.has_full_output_tiles
+        ):
             raise NotImplementedError(
-                "TileLang FP32 mm requires a standalone Cube tile"
+                "TileLang FP32 matmul fusion requires full output tiles"
             )
         self.args = MatmulArguments()
         self.removed_buffers = set()

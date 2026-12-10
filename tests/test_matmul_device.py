@@ -189,6 +189,45 @@ def test_fp32_mm_rounds_only_the_accumulation(transpose_rhs, tmp_path):
     assert sources[0] == sources[1]
 
 
+def linear_sigmoid(x, weight, bias):
+    return torch.nn.functional.linear(x, weight, bias).sigmoid()
+
+
+def scaled_rhs_relu(x, weight, scale):
+    return torch.mm(x, (weight * scale).t()).relu()
+
+
+def scaled_addmm(x, weight, bias):
+    return torch.addmm(bias, x, weight.t(), alpha=0.3, beta=-0.7)
+
+
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+@pytest.mark.parametrize(
+    "fn,m,n,k,prologue",
+    [
+        (linear_sigmoid, 256, 64, 128, False),
+        (scaled_rhs_relu, 64, 32, 64, True),
+        (scaled_addmm, 48, 64, 64, False),
+    ],
+)
+def test_fp32_fused_matmul(fn, m, n, k, prologue, target, monkeypatch):
+    from test_matmul_epilogue import wrapper_kernels
+
+    monkeypatch.setattr(torch.npu.matmul, "allow_hf32", False)
+    rng = torch.Generator().manual_seed(59)
+    x = (torch.randn((m, k), generator=rng) / 8).npu()
+    weight = (torch.randn((n, k), generator=rng) / 8).npu()
+    operand = (torch.randn((k if prologue else n,), generator=rng) / 8).npu()
+    expected = fn(x, weight, operand)
+    actual, (wrapper,) = run_and_get_code(compile_mm(fn, target), x, weight, operand)
+    (source,) = wrapper_kernels(wrapper).values()
+    assert "T.MixedKernel(" in source
+    assert "T.set_hf32_mode(None)" in source
+    assert "T.dual_copy(acc" in source
+    assert ("pre1_staged" in source) == prologue
+    torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-7)
+
+
 @pytest.mark.parametrize("case", ["unaligned-fp32", "unaligned", "offset"])
 def test_compiled_mm_uses_native_fallback(case, tmp_path):
     m, k, n = (32, 63, 64) if case.startswith("unaligned") else (32, 64, 64)
