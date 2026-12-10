@@ -71,3 +71,32 @@ def test_tensor_index_with_broadcast_indices_and_pointwise_consumer(target):
     (wrapper,) = wrappers
     assert "torch.ops.aten.index.Tensor(" in wrapper
     assert "_tlcn_compile_kernel" in wrapper
+
+
+@pytest.mark.npu
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+def test_tensor_index_followed_by_concat_keeps_native_boundary(target):
+    def model(left, x, first, last):
+        return torch.cat((left, x[:, first, last]), dim=-1)
+
+    tlcn.install()
+    inputs = (
+        torch.randn(23, 19, device="npu"),
+        torch.arange(23 * 5 * 6, dtype=torch.float32, device="npu").view(23, 5, 6),
+        torch.tensor([-5, -2, 4, 1, 2, -1, 4], device="npu"),
+        torch.tensor([5, 2, -6, -1, 4, 0, 1], device="npu"),
+    )
+    compiled = torch.compile(
+        model,
+        fullgraph=True,
+        dynamic=False,
+        options={"npu_backend": "tilelang", "tilelang_options": {"target": target}},
+    )
+    with torch.inference_mode(), config.patch(force_disable_caches=True):
+        actual, (wrapper,) = run_and_get_code(compiled, *inputs)
+        torch.testing.assert_close(actual, model(*inputs), rtol=0, atol=0)
+        # These remain runtime tensor arguments after the first compilation.
+        inputs[-1].copy_(inputs[-1].roll(1))
+        torch.testing.assert_close(compiled(*inputs), model(*inputs), rtol=0, atol=0)
+    assert "torch.ops.aten.index.Tensor(" in wrapper
+    assert "torch.ops.aten.cat.default(" in wrapper

@@ -16,6 +16,7 @@ from .indexing import (
     SCALE_GROUP_SIZE,
     loop_indices,
     plan_access,
+    resolve_non_owning_access,
     static_shape,
     static_sizes,
 )
@@ -105,6 +106,7 @@ class TileLangKernel:
                 self.initializations.writeline(f"T.fill({name}, 0.0)")
 
     def load(self, name, index):
+        name, index = resolve_non_owning_access(V.graph, name, index)
         if self.mutation_target is not None:
             scheduler = V.graph.scheduler
             storage = (
@@ -205,10 +207,12 @@ class TileLangKernel:
     def store(self, name, index, value, mode=None):
         if mode is not None:
             raise NotImplementedError(f"TileLang does not implement store mode {mode}")
-        name = self.mutation_target or name
+        base, index = resolve_non_owning_access(V.graph, name, index)
+        slice_write = self.mutation_target is not None or base != name
+        name = self.mutation_target or base
         access = plan_access(V.graph, name, index, self.index, self.output_shape)
         start = "base"
-        if self.mutation_target is not None and access.row_slice is not None:
+        if slice_write and access.row_slice is not None:
             width = self.output_shape[-1]
             row_slice = access.row_slice
             if self.numel != width:
@@ -260,6 +264,12 @@ class TileLangKernel:
             # Iterate over the view. Inductor owns the base allocation and
             # keeps readers ordered around the write.
             self.mutation_target = layout.get_buffer().get_name()
+            self.output_shape = static_sizes(output.get_size())
+        elif isinstance(layout, ir.NonOwningLayout):
+            if len(nodes) != 1:
+                raise NotImplementedError(
+                    "TileLang slice writes require a standalone node"
+                )
             self.output_shape = static_sizes(output.get_size())
         else:
             self.output_shape = static_shape(output)

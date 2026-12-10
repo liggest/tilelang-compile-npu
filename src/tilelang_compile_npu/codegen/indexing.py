@@ -7,6 +7,7 @@ from math import prod
 
 import sympy
 import torch
+from torch._inductor import ir
 from torch._prims_common import check_contiguous_sizes_strides
 from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 from torch.utils._sympy.printers import PythonPrinter
@@ -128,6 +129,23 @@ def static_shape(buffer) -> tuple[int, ...]:
     if buffer.get_layout().offset != 0:
         raise NotImplementedError(f"TileLang requires zero offset: {name}")
     return shape
+
+
+def resolve_non_owning_access(graph, name, index):
+    """Rebase an Inductor concat slice's relative address onto its allocation."""
+    layout = graph.get_buffer(name).get_layout()
+    if not isinstance(layout, ir.NonOwningLayout):
+        return name, index
+    view = layout.view
+    if not isinstance(view, ir.ReinterpretView):
+        raise NotImplementedError("TileLang requires a reinterpret view for aliases")
+    # NonOwningLayout has the view's strides but does not include its offset
+    # when building the producer or consumer's LoopBody address.
+    base = view.get_name()
+    offset = view.get_layout().offset
+    if base == name or view.get_dtype() != graph.get_buffer(base).get_dtype():
+        raise NotImplementedError("TileLang requires a same-dtype base for aliases")
+    return base, index + offset
 
 
 def loop_indices(sizes, linear_index) -> list[sympy.Expr]:

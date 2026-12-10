@@ -1,7 +1,7 @@
 """Translate an Inductor node and connect its kernel to the Python wrapper."""
 
 import torch
-from torch._inductor import config
+from torch._inductor import config, ir
 from torch._inductor.codegen.common import BackendFeature
 from torch._inductor.scheduler import BaseScheduling, FusedSchedulerNode, WhyNoFuse
 from torch._inductor.utils import sympy_product
@@ -92,6 +92,13 @@ class TileLangScheduling(BaseScheduling):
         )
 
     def can_fuse_vertical(self, node1, node2):
+        if any(
+            isinstance(node.node, ir.Buffer)
+            and isinstance(node.node.get_layout(), ir.NonOwningLayout)
+            for node in (*node1.get_nodes(), *node2.get_nodes())
+        ):
+            WhyNoFuse(node1, node2)("TileLang concat slice writers are standalone")
+            return False
         if any(
             isinstance(node.get_template_node(), TileLangMatmulBuffer)
             for node in (node1, node2)
