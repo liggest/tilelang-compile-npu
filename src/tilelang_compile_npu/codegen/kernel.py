@@ -37,6 +37,7 @@ class TileLangKernel:
     # SIMD registers stay 256 bytes; one DMA tile may hold several registers.
     block_size = 64
     max_tile_size = 1024
+    dma_alignment = 32
 
     def __init__(self, node, *, max_blocks, eliminated_buffers=()):
         self.node = node
@@ -64,6 +65,7 @@ class TileLangKernel:
         self.has_row_scalar = False
         self.has_group_scale = False
         self.has_row_slice = False
+        self.pack_bias_rows = False
         self.ops = TileLangOpsHandler(
             emit=self.emit_compute, load=self.load, store=self.store
         )
@@ -88,9 +90,9 @@ class TileLangKernel:
         return f"{parameter}_flat"
 
     def _allocate_tile(
-        self, name, dtype, *, initialize=False, scalar=False, invariant=False
+        self, name, dtype, *, initialize=False, one_register=False, invariant=False
     ):
-        size = self.block_size if scalar else self.tile_size
+        size = self.block_size if one_register else self.tile_size
         self.allocations.writeline(
             f'{name} = T.alloc_shared(({size},), "{FLOAT_DTYPES[dtype]}")'
         )
@@ -128,7 +130,9 @@ class TileLangKernel:
         if another_access:
             tile = f"{flat}_{len(self.loaded)}_ub"
         broadcast = _scalar_load(access)
-        offset = "0" if broadcast else "offset"
+        offset = "bias_offset" if access.kind == "bias" else "offset"
+        if broadcast:
+            offset = "0"
         register = self.ops.load_vector(f"{tile}[{offset}]", access.dtype)
         if broadcast:
             value = self.ops.as_fp32(register)
@@ -136,8 +140,32 @@ class TileLangKernel:
         self.loaded[key] = (tile, register)
         return register
 
+    def _load_packed_bias(self, flat, access, tile):
+        width = access.numel
+        self._allocate_tile(tile, access.dtype, one_register=True, invariant=True)
+        self.prologue.writeline(f"T.copy({flat}[:{width}], {tile}[:{width}])")
+        if width == self.block_size:
+            return
+        # Duplicate the first row in UB so a full SIMD register contains the
+        # correct periodic bias. Only the initialized lanes are stored.
+        load_dist, store_dist = (
+            ("", "") if access.dtype.itemsize == 4 else (', "UNPK_B16"', ', "PK_B32"')
+        )
+        self.prologue.writeline("with T.SimdVF():")
+        with self.prologue.indent():
+            self.prologue.writeline(f"bias_mask = T.simd.update_mask({width}, 32)")
+            self.prologue.writeline(f"bias_row = T.simd.vld({tile}[0]{load_dist})")
+            for offset in range(width, self.block_size, width):
+                self.prologue.writeline(
+                    f"T.simd.vsts({tile}[{offset}], bias_row, bias_mask"
+                    f"{store_dist}, extent={width})"
+                )
+
     def _load_tile(self, name, access, tile, tile_step):
         flat = f"{self.args.input(name)}_flat"
+        if access.kind == "bias" and self.pack_bias_rows:
+            self._load_packed_bias(flat, access, tile)
+            return
         scalar = _scalar_load(access)
         # A bias that fits in one tile has the same column range on every row.
         # Load it once per core, outside the pipeline's rotating DMA buffers.
@@ -148,7 +176,7 @@ class TileLangKernel:
             tile,
             access.dtype,
             initialize=not invariant or scalar or access.numel < self.tile_size,
-            scalar=scalar,
+            one_register=scalar,
             invariant=invariant,
         )
         starts = {
@@ -260,6 +288,31 @@ class TileLangKernel:
         return self._render_source()
 
     def _render_source(self):
+        row_tiling = (
+            self.has_bias
+            or self.has_row_scalar
+            or self.has_group_scale
+            or self.has_row_slice
+        )
+        width = self.output_shape[-1] if row_tiling else self.numel
+        self.pack_bias_rows = (
+            self.has_bias
+            and not (self.has_row_scalar or self.has_group_scale or self.has_row_slice)
+            and self.mutation_target is None
+            and self.block_size % width == 0
+            and all(
+                width * access.dtype.itemsize % self.dma_alignment == 0
+                for access in self.buffers.values()
+                if access.kind != "scalar"
+            )
+        )
+        if self.pack_bias_rows:
+            # Every vector starts at the same bias phase. Use one contiguous
+            # DMA tile per core when it fits, including a masked final vector.
+            width = self.numel
+            grid_elements = self.max_blocks * self.block_size
+            registers = (width + grid_elements - 1) // grid_elements
+            self.tile_size = min(self.max_tile_size, registers * self.block_size)
         # A group tile processes 32 useful lanes in one full-sized register.
         tile_step = SCALE_GROUP_SIZE if self.has_group_scale else self.tile_size
         self.tile_size = max(tile_step, self.block_size)
@@ -275,14 +328,6 @@ class TileLangKernel:
             f"{arg.name}: T.Tensor({self.buffers[name].shape!r}, "
             f'"{FLOAT_DTYPES[self.buffers[name].dtype]}")'
             for arg, name in zip(argdefs, self.call_args, strict=True)
-        )
-        width = (
-            self.output_shape[-1]
-            if self.has_bias
-            or self.has_row_scalar
-            or self.has_group_scale
-            or self.has_row_slice
-            else self.numel
         )
         tiles_per_row = (width + tile_step - 1) // tile_step
         tile_count = self.numel // width * tiles_per_row
@@ -335,6 +380,9 @@ class TileLangKernel:
                             )
                             with source.indent():
                                 source.writeline(f"offset = vector * {self.block_size}")
+                                if self.has_bias:
+                                    value = "0" if self.pack_bias_rows else "offset"
+                                    source.writeline(f"bias_offset = {value}")
                                 source.writeline(
                                     f"mask = T.simd.update_mask(T.min({self.block_size}, valid - offset), 32)"
                                 )

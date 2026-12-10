@@ -115,12 +115,12 @@ class CpuTileLang:
         return even_lanes
 
     @staticmethod
-    def store(pointer, value, mask, dist=None):
+    def store(pointer, value, mask, dist=None, extent=64):
         if dist is not None:
             assert dist == "PK_B32" and value.shape == (128,)
             value = value[::2]
         assert pointer.dtype == value.dtype
-        pointer[:64][mask] = value[mask]
+        pointer[:extent][mask[:extent]] = value[:extent][mask[:extent]]
 
     @staticmethod
     def Tensor(shape, dtype):
@@ -206,6 +206,26 @@ def test_bias_scalar_and_combined_expression_preserve_rank_and_rows(shape):
     torch.testing.assert_close(result, torch.relu((x - bias) * 0.25 + scale))
     assert result.shape == shape
     assert kernel.has_bias
+
+
+@pytest.mark.parametrize(
+    ("width", "packed"), [(8, True), (16, True), (32, True), (64, True), (24, False)]
+)
+def test_aligned_narrow_bias_repeats_in_flat_tiles(width, packed):
+    def expression(loads, index):
+        return virtualized.ops.add(loads["x"](index), loads["bias"](index[-1:]))
+
+    shape = (1, 13, width)
+    kernel, graph = make_kernel(
+        shape, inputs={"x": shape, "bias": (width,)}, expression=expression
+    )
+    x = torch.arange(math.prod(shape), dtype=torch.float32).view(shape)
+    bias = -2 * torch.arange(width, dtype=torch.float32)
+    result = torch.full_like(x, float("nan"))
+    execute(kernel, graph, {"x": x, "bias": bias, "result": result})
+
+    torch.testing.assert_close(result, x + bias, rtol=0, atol=0)
+    assert kernel.pack_bias_rows == packed
 
 
 @pytest.mark.parametrize("width", [24, 129])

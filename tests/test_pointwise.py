@@ -210,6 +210,22 @@ def test_last_dimension_bias(target, shape, tmp_path):
 
 
 @pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    ("dtype", "width"), [(torch.float32, 16), (torch.bfloat16, 32)]
+)
+def test_packed_narrow_bias_with_tail_rows(target, dtype, width, tmp_path):
+    def fn(x, bias):
+        return (x + bias).relu()
+
+    x, bias = _tensor((257, width), dtype), _tensor((width,), dtype)
+    _check(fn, (x, bias), target, tmp_path, exact=True)
+    source = (tmp_path / "kernel_0.py").read_text()
+    assert "bias_offset = 0" in source
+    assert source.count(f"extent={width}") == BLOCK_SIZE // width - 1
+    assert "T.Pipelined(" not in source
+
+
+@pytest.mark.parametrize("target", TARGETS)
 @pytest.mark.parametrize("width", (24, 129))
 def test_per_row_scalar_broadcast(target, width, tmp_path):
     x = _tensor((1, 13, width))
