@@ -1,6 +1,7 @@
 """Native TemplateBuffer fusion, generated source and NPU matmul epilogues."""
 
 import ast
+import re
 from collections import Counter
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -76,6 +77,7 @@ FUSED_CASES = [
     for m in (32, 13, 1)
 ] + [
     (add_bias, 13, 64, torch.bfloat16),
+    (relu_bias, 2, 64, torch.bfloat16),
     (relu_bias, 13, 48, torch.bfloat16),
 ]
 
@@ -187,6 +189,11 @@ def check_fused_wrapper(wrapper, fn, case):
     if m < 16:
         assert f"T.fill(a_l1[{m}:16, :], 0)" in source
         assert f"T.dual_copy(acc[:{2 * ((m + 1) // 2)}, :]" in source
+    if m % 2 == 0:
+        assert "if sid ==" not in source
+        assert re.search(r"out_row = row \+ \d+ \* sid", source)
+    else:
+        assert "if sid == 0:" in source
         assert ("if sid == 1:" in source) == (m > 1)
     return source
 

@@ -224,6 +224,11 @@ class MatmulEpilogue:
         """)
         with source.indent(2):
             source.splice(self.compute)
+        if self.valid_rows == self.cube_rows:
+            source.writeline(f"out_row = row + {self.half_rows} * sid")
+            source.writeline(f"valid_rows = {self.half_rows}")
+            source.splice(self.stores)
+            return
         for subcore, rows in enumerate(
             (self.half_rows, self.valid_rows - self.half_rows)
         ):
