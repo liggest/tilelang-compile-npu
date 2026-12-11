@@ -22,6 +22,7 @@ class MatmulEpilogue:
         self.index = sympy.Symbol("tilelang_index", integer=True, nonnegative=True)
         self.shape = (plan.m, plan.n)
         self.tile_n = plan.tile_n
+        self.valid_n = min(plan.n, plan.tile_n)
         self.valid_rows = min(plan.m, plan.tile_m)
         self.half_rows = (self.valid_rows + 1) // 2
         self.cube_rows = 2 * self.half_rows
@@ -47,7 +48,11 @@ class MatmulEpilogue:
     def load(self, name, index):
         access = plan_access(V.graph, name, index, self.index, self.shape)
         same_row = access.kind == "dense" and access.shape == self.shape
-        bias = access.shape == (self.shape[1],) and access.kind in ("bias", "dense")
+        bias = access.shape == (self.shape[1],) and access.kind in (
+            "bias",
+            "dense",
+            "scalar",
+        )
         row_scale = access.shape == (self.shape[0], 1) and access.kind in (
             "row_scalar",
             "scalar",  # M=1 is a singleton.
@@ -77,13 +82,13 @@ class MatmulEpilogue:
 
     def _load_row_bias(self, param, dtype):
         tile = f"{param}_ub"
-        tn = self.tile_n
+        n = self.valid_n
         self.allocations.writeline(
             f'{tile} = T.alloc_shared(({self.lanes},), "{FLOAT_DTYPES[dtype]}")'
         )
-        if tn < self.lanes:
-            self.loads.writeline(f"T.fill({tile}[{tn}:], 0)")
-        self.loads.writeline(f"T.copy({param}[col:col + {tn}], {tile}[:{tn}])")
+        if n < self.lanes:
+            self.loads.writeline(f"T.fill({tile}[{n}:], 0)")
+        self.loads.writeline(f"T.copy({param}[col:col + {n}], {tile}[:{n}])")
         return self.ops.load_vector(f"{tile}[0]", dtype)
 
     def _load_residual(self, param, dtype):
@@ -113,13 +118,14 @@ class MatmulEpilogue:
         return self.ops.as_fp32(PackedVector(value, dtype))
 
     def _emit_residual_loads(self, source, row, rows):
-        tn = self.tile_n
+        n = self.valid_n
+        columns = ":" if n == self.tile_n else f":{n}"
         for param in self.residuals:
             tile = f"{param}_ub"
             if rows:
                 source.writeline(
-                    f"T.copy({param}[{row}:{row} + {rows}, col:col + {tn}], "
-                    f"{tile}[:{rows}, :])"
+                    f"T.copy({param}[{row}:{row} + {rows}, col:col + {n}], "
+                    f"{tile}[:{rows}, {columns}])"
                 )
             if rows < self.ub_rows:
                 source.writeline(f"T.fill({tile}[{rows}:, :], 0)")
@@ -180,9 +186,10 @@ class MatmulEpilogue:
         self.compute.writeline(
             self.ops.render_vector_store(f"{tile}[vector, 0]", value)
         )
+        columns = ":" if self.valid_n == tn else f":{self.valid_n}"
         self.stores.writeline(
-            f"T.copy({tile}[:valid_rows, :], "
-            f"{param}[out_row:out_row + valid_rows, col:col + {tn}])"
+            f"T.copy({tile}[:valid_rows, {columns}], "
+            f"{param}[out_row:out_row + valid_rows, col:col + {self.valid_n}])"
         )
 
     def replay(self, nodes):
@@ -220,7 +227,7 @@ class MatmulEpilogue:
                 acc_flat = T.reshape(acc_ub, ({self.ub_rows * tn},))
                 for vector in T.serial({self.half_rows}):
                     offset = vector * {tn}
-                    mask = T.simd.update_mask({tn}, 32)
+                    mask = T.simd.update_mask({self.valid_n}, 32)
         """)
         with source.indent(2):
             source.splice(self.compute)

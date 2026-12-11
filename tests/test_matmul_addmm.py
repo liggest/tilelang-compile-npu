@@ -134,7 +134,7 @@ def test_addmm_shared_frontend(addmm_case, offline_codegen):
         "stride",
         "offset",
         "float32-short-m",
-        "float32-narrow-n",
+        "float32-wide-n-tail",
         "alpha-zero",
         "alpha-near-one",
         "beta-near-zero",
@@ -143,7 +143,7 @@ def test_addmm_shared_frontend(addmm_case, offline_codegen):
 )
 def test_addmm_native_fallback(case, offline_codegen):
     dtype = torch.float32 if case.startswith("float32-") else torch.bfloat16
-    m, n = (32, 1) if case == "float32-narrow-n" else (13, 64)
+    m, n = (16, 24) if case == "float32-wide-n-tail" else (13, 64)
     x, weight, bias = inputs(m, n, dtype)
     fn = partial(aten_addmm)
     if case == "scalar":

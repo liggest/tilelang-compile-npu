@@ -37,6 +37,14 @@ class MatmulPlan:
     def has_full_output_tiles(self) -> bool:
         return self.m % self.tile_m == 0 and self.n % self.tile_n == 0
 
+    @property
+    def supports_fp32_epilogue(self) -> bool:
+        # One padded N tile can keep its Cube width through the handoff
+        # when the L0C-to-UB copy pitch also fits the M tile.
+        return self.has_full_output_tiles or (
+            self.m % self.tile_m == 0 and self.n < self.tile_n <= self.tile_m
+        )
+
 
 def plan_matmul(
     lhs_shape: Sequence[int],
@@ -132,7 +140,7 @@ def _plan_epilogue(plan, max_blocks, *, row_bias_addmm):
 
     # PTO derives the L0C-to-UB copy pitch from the M extent rounded up to 16.
     tile_n = min(plan.tile_n, plan.tile_m)
-    tiles = max(1, plan.m // plan.tile_m) * (plan.n // tile_n)
+    tiles = max(1, plan.m // plan.tile_m) * max(1, plan.n // tile_n)
     return replace(plan, tile_n=tile_n, blocks=min(tiles, max_blocks))
 
 
@@ -177,15 +185,13 @@ class MatmulKernel:
     ):
         plan = template.plan
         addmm_scales = template.addmm_scales
-        # Mixed FP32 copies use complete Cube-to-Vector output tiles.
-        if (
-            plan.dtype == torch.float32
-            and (prologue_nodes or epilogue_nodes or addmm_scales)
-            and not plan.has_full_output_tiles
-        ):
-            raise NotImplementedError(
-                "TileLang FP32 matmul fusion requires full output tiles"
-            )
+        if plan.dtype == torch.float32:
+            if prologue_nodes and not plan.has_full_output_tiles:
+                raise NotImplementedError(
+                    "TileLang FP32 matmul prologue requires full output tiles"
+                )
+            if (epilogue_nodes or addmm_scales) and not plan.supports_fp32_epilogue:
+                raise NotImplementedError("TileLang unsupported FP32 epilogue tile")
         self.args = MatmulArguments()
         self.removed_buffers = set()
         self.prologues = {}

@@ -157,7 +157,7 @@ def matmul_template(a, b, *, bias=None, alpha=1, beta=1):
     )
     if plan is None:
         return None
-    if addmm and dtype == torch.float32 and not plan.has_full_output_tiles:
+    if addmm and dtype == torch.float32 and not plan.supports_fp32_epilogue:
         return None
 
     # Both admitted RHS layouts occupy the same dense physical range the

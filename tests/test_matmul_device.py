@@ -201,11 +201,18 @@ def scaled_addmm(x, weight, bias):
     return torch.addmm(bias, x, weight.t(), alpha=0.3, beta=-0.7)
 
 
+def residual_sigmoid(x, weight, residual):
+    return (torch.mm(x, weight.t()) + residual).sigmoid()
+
+
 @pytest.mark.parametrize("target", ["ascend", "pto"])
 @pytest.mark.parametrize(
     "fn,m,n,k,prologue",
     [
         (linear_sigmoid, 256, 64, 128, False),
+        (linear_sigmoid, 256, 1, 32, False),
+        (residual_sigmoid, 48, 7, 32, False),
+        (scaled_addmm, 64, 19, 64, False),
         (scaled_rhs_relu, 64, 32, 64, True),
         (scaled_addmm, 48, 64, 64, False),
     ],
@@ -217,7 +224,8 @@ def test_fp32_fused_matmul(fn, m, n, k, prologue, target, monkeypatch):
     rng = torch.Generator().manual_seed(59)
     x = (torch.randn((m, k), generator=rng) / 8).npu()
     weight = (torch.randn((n, k), generator=rng) / 8).npu()
-    operand = (torch.randn((k if prologue else n,), generator=rng) / 8).npu()
+    operand_shape = (m, n) if fn is residual_sigmoid else (k if prologue else n,)
+    operand = (torch.randn(operand_shape, generator=rng) / 8).npu()
     expected = fn(x, weight, operand)
     actual, (wrapper,) = run_and_get_code(compile_mm(fn, target), x, weight, operand)
     (source,) = wrapper_kernels(wrapper).values()
@@ -225,6 +233,9 @@ def test_fp32_fused_matmul(fn, m, n, k, prologue, target, monkeypatch):
     assert "T.set_hf32_mode(None)" in source
     assert "T.dual_copy(acc" in source
     assert ("pre1_staged" in source) == prologue
+    if n % 16:
+        assert f"T.simd.update_mask({n}, 32)" in source
+        assert f"[:valid_rows, :{n}]" in source
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-7)
 
 
