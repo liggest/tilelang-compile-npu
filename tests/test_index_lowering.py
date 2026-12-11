@@ -75,9 +75,12 @@ def test_tensor_index_with_broadcast_indices_and_pointwise_consumer(target):
 
 @pytest.mark.npu
 @pytest.mark.parametrize("target", ["ascend", "pto"])
-def test_tensor_index_followed_by_concat_keeps_native_boundary(target):
+@pytest.mark.parametrize("reuse", [False, True])
+def test_tensor_index_followed_by_concat(target, reuse):
     def model(left, x, first, last):
-        return torch.cat((left, x[:, first, last]), dim=-1)
+        gathered = x[:, first, last]
+        joined = torch.cat((left, gathered), dim=-1)
+        return (joined, gathered) if reuse else joined
 
     tlcn.install()
     inputs = (
@@ -96,7 +99,11 @@ def test_tensor_index_followed_by_concat_keeps_native_boundary(target):
         actual, (wrapper,) = run_and_get_code(compiled, *inputs)
         torch.testing.assert_close(actual, model(*inputs), rtol=0, atol=0)
         # These remain runtime tensor arguments after the first compilation.
-        inputs[-1].copy_(inputs[-1].roll(1))
-        torch.testing.assert_close(compiled(*inputs), model(*inputs), rtol=0, atol=0)
-    assert "torch.ops.aten.index.Tensor(" in wrapper
-    assert "torch.ops.aten.cat.default(" in wrapper
+        with torch.compiler.set_stance("fail_on_recompile"):
+            inputs[-1].copy_(inputs[-1].roll(1))
+            torch.testing.assert_close(
+                compiled(*inputs), model(*inputs), rtol=0, atol=0
+            )
+    assert ("torch.ops.aten.index.Tensor(" in wrapper) == reuse
+    assert ("torch.ops.aten.cat.default(" in wrapper) == reuse
+    assert ("T.device_assert(" in wrapper) != reuse

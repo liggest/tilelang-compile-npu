@@ -5,6 +5,7 @@ from torch._inductor import config, ir
 from torch._inductor.virtualized import V
 
 from ..codegen.indexing import FLOAT_DTYPES, static_sizes
+from .indexing import try_gather_concat
 
 
 def _can_write_concat_slices(inputs, dim):
@@ -78,6 +79,9 @@ def register_concat_lowering():
     native = lowering.fallback_handler(cat, add_to_fallback_set=False)
 
     def lower_cat(inputs, dim=0):
+        gather_concat = try_gather_concat(inputs, dim)
+        if gather_concat is not None:
+            return gather_concat
         if _can_write_concat_slices(inputs, dim):
             return ir.TensorBox(ir.ConcatKernel.create(inputs, 1))
         return native(inputs, dim)
