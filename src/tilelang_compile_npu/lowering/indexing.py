@@ -34,9 +34,14 @@ class GatherConcatBuffer(ir.ExternKernelOut):
             FLOAT_DTYPES[self.get_dtype()],
             cores,
         )
-        kernel = wrapper.define_tilelang_kernel(source, backend.compile_options)
         args = [tensor.codegen_reference() for tensor in self.inputs]
-        wrapper.writeline(f"{kernel}({', '.join([*args, self.get_name()])})")
+        wrapper.generate_tilelang_call(
+            source,
+            backend.compile_options,
+            self,
+            ("gather", "concat"),
+            [*args, self.get_name()],
+        )
 
 
 def _storage_buffer(value):

@@ -107,3 +107,4 @@ def test_tensor_index_followed_by_concat(target, reuse):
     assert ("torch.ops.aten.index.Tensor(" in wrapper) == reuse
     assert ("torch.ops.aten.cat.default(" in wrapper) == reuse
     assert ("T.device_assert(" in wrapper) != reuse
+    assert ("tl_gather_concat_" in wrapper) != reuse

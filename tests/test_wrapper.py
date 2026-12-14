@@ -1,13 +1,20 @@
 """Compiler options in generated Python must be valid and keep their meaning."""
 
 import ast
-from itertools import count
+import re
 from types import SimpleNamespace
 
 import pytest
+import torch
 from torch._inductor.utils import IndentedBuffer
 
-from tilelang_compile_npu.wrapper import TileLangWrapperCodeGen
+from tilelang_compile_npu.debug import dump_sources
+from tilelang_compile_npu.wrapper import (
+    TileLangWrapperCodeGen,
+    _format_fx_origin,
+)
+
+SOURCE = "def main(): pass\n"
 
 
 @pytest.fixture
@@ -17,7 +24,6 @@ def wrapper():
         definitions=definitions,
         src_to_kernel={},
         imports=IndentedBuffer(),
-        next_kernel_suffix=count().__next__,
         define_kernel=lambda name, body: definitions.append((name, body)),
     )
 
@@ -27,18 +33,24 @@ def test_pass_config_enum_is_serializable_and_matches_string_key(wrapper):
 
     definitions = wrapper.definitions
     requested = {"target": "ascend", "pass_configs": {PassConfigKey.TL_SIMPLIFY: {}}}
-    first = TileLangWrapperCodeGen.define_tilelang_kernel(wrapper, "source", requested)
+    first = TileLangWrapperCodeGen.define_tilelang_kernel(
+        wrapper, SOURCE, requested, "add"
+    )
     repeated = TileLangWrapperCodeGen.define_tilelang_kernel(
-        wrapper, "source", {"target": "ascend", "pass_configs": {"tl.Simplify": {}}}
+        wrapper,
+        SOURCE,
+        {"target": "ascend", "pass_configs": {"tl.Simplify": {}}},
+        "add",
     )
     assert first == repeated
     assert len(definitions) == 1
     expression = ast.parse(definitions[0][1], mode="eval")
     submitted = {}
 
-    def compile_kernel(source, fast_path, **options):
+    def compile_kernel(source, fast_path, *, kernel_symbol, **options):
         assert fast_path is True
-        assert source == "source"
+        assert source == SOURCE
+        assert kernel_symbol == first.removesuffix("_kernel")
         submitted.update(options)
 
     eval(
@@ -51,6 +63,47 @@ def test_pass_config_enum_is_serializable_and_matches_string_key(wrapper):
     assert all(type(key) is str for key in submitted["pass_configs"])
     # Generation serializes a copy; the caller still owns its original dictionary.
     assert next(iter(requested["pass_configs"])) is PassConfigKey.TL_SIMPLIFY
+
+
+def test_kernel_name_tracks_source_and_compile_options(wrapper):
+    define = TileLangWrapperCodeGen.define_tilelang_kernel
+    options = {"target": "ascend", "execution_backend": "tvm_ffi"}
+    name = define(wrapper, SOURCE, options, "add")
+    assert re.fullmatch(r"tl_add_[0-9a-f]{8}_kernel", name)
+    assert name == define(wrapper, SOURCE, dict(reversed(options.items())), "add")
+    different_source = define(wrapper, "def main(): return 1\n", options, "add")
+    different_target = define(wrapper, SOURCE, {**options, "target": "pto"}, "add")
+    assert len({name, different_source, different_target}) == 3
+
+
+def test_dump_records_the_kernel_symbol(wrapper, tmp_path):
+    name = TileLangWrapperCodeGen.define_tilelang_kernel(
+        wrapper, SOURCE, {"target": "ascend"}, "add"
+    )
+    wrapper_file = tmp_path / "wrapper.py"
+    wrapper_file.write_text(f"{name} = {wrapper.definitions[0][1]}\n")
+    device_source = f"void {name}() {{}}"
+    namespace = {name: SimpleNamespace(get_kernel_source=lambda: device_source)}
+    dump = tmp_path / "dump"
+
+    dump_sources(dump, wrapper_file, namespace)
+
+    (graph,) = dump.iterdir()
+    frontend = (graph / f"{name}.py").read_text()
+    assert frontend.startswith(SOURCE)
+    assert f"with_attr('global_symbol', {name.removesuffix('_kernel')!r})" in frontend
+    assert (graph / f"{name}_device.asc").read_text() == device_source
+
+
+def test_fx_origin_adds_operator_for_an_alias():
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    relu = graph.call_function(torch.ops.aten.relu.default, (x,), name="relu_3")
+    view = graph.call_function(
+        torch.ops.aten.reshape.default, (relu, [-1]), name="view"
+    )
+    assert _format_fx_origin(relu) == "relu_3"
+    assert _format_fx_origin(view) == "view=aten.reshape"
 
 
 @pytest.mark.parametrize(
@@ -69,10 +122,14 @@ def test_wrapper_leaves_pass_config_defaults_and_values_to_compiler(
 ):
     monkeypatch.setenv("TILELANG_EMIT_LINE_DIRECTIVES", "2")
     requested = {"target": "ascend", **options}
-    TileLangWrapperCodeGen.define_tilelang_kernel(wrapper, "source", requested)
+    TileLangWrapperCodeGen.define_tilelang_kernel(wrapper, SOURCE, requested, "add")
+
+    def compile_kernel(source, fast_path, *, kernel_symbol, **options):
+        return options
+
     submitted = eval(
         wrapper.definitions[0][1],
-        {"_tlcn_compile_kernel": lambda source, fast_path, **options: options},
+        {"_tlcn_compile_kernel": compile_kernel},
     )
     assert submitted == requested
     if requested.get("pass_configs"):

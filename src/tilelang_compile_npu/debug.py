@@ -19,7 +19,8 @@ def dump_sources(directory, wrapper_file, namespace):
                     func=ast.Name(id="_tlcn_compile_kernel"),
                     args=[source, *_],
                     keywords=[
-                        ast.keyword(arg=None, value=ast.Dict(keys=keys, values=values))
+                        *keywords,
+                        ast.keyword(arg=None, value=ast.Dict(keys=keys, values=values)),
                     ],
                 ),
             ):
@@ -34,7 +35,21 @@ def dump_sources(directory, wrapper_file, namespace):
                     None,
                 )
                 suffix = _DEVICE_SOURCE_SUFFIXES.get(target, ".txt")
-                sources[f"{name}.py"] = ast.literal_eval(source)
+                frontend = ast.literal_eval(source)
+                symbol = next(
+                    (
+                        ast.literal_eval(keyword.value)
+                        for keyword in keywords
+                        if keyword.arg == "kernel_symbol"
+                    ),
+                    None,
+                )
+                if symbol is not None:
+                    frontend = (
+                        f"{frontend.rstrip()}\n\n"
+                        f"main = main.with_attr('global_symbol', {symbol!r})\n"
+                    )
+                sources[f"{name}.py"] = frontend
                 sources[f"{name}_device{suffix}"] = namespace[name].get_kernel_source()
 
     root = Path(directory).expanduser()

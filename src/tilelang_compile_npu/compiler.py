@@ -8,6 +8,7 @@ def compile_kernel(
     caller_allocated_fast_path=False,
     /,
     *,
+    kernel_symbol=None,
     target="ascend",
     execution_backend="tvm_ffi",
     **options,
@@ -16,6 +17,8 @@ def compile_kernel(
     import tilelang
 
     prim_func = PyCodeCache.load(source).main
+    if kernel_symbol is not None:
+        prim_func = prim_func.with_attr("global_symbol", kernel_symbol)
     kernel = tilelang.compile(
         prim_func,
         target=target,
@@ -36,6 +39,7 @@ class _CallerAllocatedKernel:
 
     def __init__(self, kernel):
         self._adapter = kernel.adapter
+        self._entry_name = str(kernel.prim_func.attrs["global_symbol"])
         self._entry = None
         self.get_kernel_source = kernel.get_kernel_source
 
@@ -52,6 +56,6 @@ class _CallerAllocatedKernel:
                 if isinstance(executable, tvm.runtime.Executable)
                 else executable
             )
-            entry = self._entry = module.main
+            entry = self._entry = getattr(module, self._entry_name)
         # Torch tensors still drive current-stream acquisition through DLPack.
         return entry(*args)

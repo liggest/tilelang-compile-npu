@@ -263,6 +263,18 @@ def test_matmul_epilogue_source(case, offline_codegen, monkeypatch, tmp_path):
     (tmp_path / "frontend.py").write_text(sources[0])
 
 
+@pytest.mark.parametrize("activation", [torch.relu, torch.sigmoid])
+def test_matmul_name_includes_bias_and_activation(activation, offline_codegen):
+    def fn(x, weight, bias):
+        return activation(torch.mm(x, weight.t()) + bias)
+
+    args = tuple(torch.empty(shape) for shape in ((256, 64), (16, 64), (16,)))
+    wrapper = offline_codegen(fn, args, "ascend", pattern_matcher=False)
+    (name,) = wrapper_kernels(wrapper)
+    assert name.startswith(f"tl_mm_add_{activation.__name__}_")
+    assert f"# TileLang compute: mm, add, {activation.__name__}\n" in wrapper
+
+
 @pytest.mark.parametrize(("m", "n", "k"), [(512, 512, 512), (32, 928, 32)])
 def test_matmul_epilogue_partial_round_source(m, n, k, offline_codegen):
     dtype = torch.bfloat16

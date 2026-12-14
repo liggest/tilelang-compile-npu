@@ -14,6 +14,32 @@ from .codegen.matmul import MatmulKernel
 from .codegen.row import TileLangRowKernel
 from .lowering.matmul import TileLangMatmulBuffer
 
+_LOOP_BOOKKEEPING_OPS = {
+    "constant",
+    "index_expr",
+    "load",
+    "output",
+    "store",
+    "store_reduction",
+}
+_OP_LABELS = {"to_dtype": "cast", "truediv": "div"}
+
+
+def _kernel_operations(nodes):
+    for node in nodes:
+        if isinstance(node.node, TileLangMatmulBuffer):
+            yield "mm" if node.node.addmm_scales is None else "addmm"
+            continue
+
+        # The LoopBody is replayed by TileLang. Its FX origins can also include
+        # work that produced buffers read by this kernel.
+        for operation in node._body.root_block.graph.find_nodes(op="call_method"):
+            op = operation.target
+            if op == "reduction":
+                yield operation.args[-2]
+            elif op not in _LOOP_BOOKKEEPING_OPS:
+                yield _OP_LABELS.get(op, op)
+
 
 class TileLangScheduling(BaseScheduling):
     def __init__(self, scheduler):
@@ -123,22 +149,27 @@ class TileLangScheduling(BaseScheduling):
         device = V.graph.get_current_device_or_throw()
         cores = torch.npu.get_device_properties(device.index).vector_core_num
         eliminated = private_buffers(node)
+        nodes = node.get_nodes()
         if node.is_reduction():
+            kind = "reduction"
             kernel = TileLangRowKernel(
-                node.get_nodes(), max_blocks=cores, eliminated_buffers=eliminated
+                nodes, max_blocks=cores, eliminated_buffers=eliminated
             )
         else:
+            kind = "pointwise"
             kernel = TileLangKernel(
                 node, max_blocks=cores, eliminated_buffers=eliminated
             )
         source = kernel.codegen()
         wrapper = V.graph.wrapper_code
         V.graph.removed_buffers.update(kernel.removed_buffers)
-        for subnode in node.get_nodes():
+        for subnode in nodes:
             subnode.mark_run()
         if source is not None:
-            name = wrapper.define_tilelang_kernel(source, self.compile_options)
-            wrapper.writeline(f"{name}({', '.join(kernel.call_args)})")
+            operations = tuple(_kernel_operations(nodes)) or (kind,)
+            wrapper.generate_tilelang_call(
+                source, self.compile_options, nodes, operations, kernel.call_args
+            )
         self.free_buffers_in_scheduler()
 
     def codegen_template(self, template_node, epilogue_nodes, prologue_nodes):
@@ -148,11 +179,17 @@ class TileLangScheduling(BaseScheduling):
         source = kernel.codegen()
         call_args = kernel.args.call_args()
         V.graph.removed_buffers.update(kernel.removed_buffers)
-        for node in (*prologue_nodes, template_node, *epilogue_nodes):
+        nodes = [*prologue_nodes, template_node, *epilogue_nodes]
+        for node in nodes:
             node.mark_run()
         wrapper = V.graph.wrapper_code
-        name = wrapper.define_tilelang_kernel(source, self.compile_options)
-        wrapper.writeline(f"{name}({', '.join(call_args)})")
+        wrapper.generate_tilelang_call(
+            source,
+            self.compile_options,
+            nodes,
+            tuple(_kernel_operations(nodes)),
+            call_args,
+        )
         self.free_buffers_in_scheduler()
 
     def codegen_sync(self):

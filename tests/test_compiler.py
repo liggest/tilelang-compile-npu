@@ -57,9 +57,11 @@ def test_frontend_is_inspectable_and_output_is_explicit(
 
 
 @pytest.mark.parametrize("profile", [False, True])
-def test_generated_wrapper_reuses_the_tvm_ffi_entry(monkeypatch, profile):
+@pytest.mark.parametrize("entry_name", ["main", "tl_add_abcd1234"])
+def test_generated_wrapper_reuses_the_tvm_ffi_entry(monkeypatch, profile, entry_name):
     from unittest.mock import Mock
 
+    import tilelang
     from tilelang import tvm
     from tilelang.ascend import torch_exchange
     from tilelang.ascend.host_profile import maybe_wrap_host_profile
@@ -70,23 +72,28 @@ def test_generated_wrapper_reuses_the_tvm_ffi_entry(monkeypatch, profile):
     install = Mock()
     monkeypatch.setattr(torch_exchange, "install_torch_npu_stream_exchange", install)
     entry = Mock()
-    module = SimpleNamespace(main=entry)
+    module = SimpleNamespace(**{entry_name: entry})
     executable = tvm.runtime.Executable(None)
     executable.jit = Mock(return_value=module)
     get_executable = Mock(return_value=executable)
     kernel = SimpleNamespace(
         adapter=SimpleNamespace(get_exportable_executable=get_executable),
         execution_backend_spec=SimpleNamespace(wrap_callable=maybe_wrap_host_profile),
-        prim_func=SimpleNamespace(attrs={"global_symbol": "main"}),
         get_kernel_source=lambda: "generated device source",
     )
-    monkeypatch.setitem(
-        sys.modules,
-        "tilelang",
-        SimpleNamespace(compile=lambda *args, **kwargs: kernel, tvm=tvm),
-    )
 
-    launch = compile_kernel("def main(inp, out): pass\n", True)
+    def compile_frontend(prim_func, **options):
+        assert str(prim_func.attrs["global_symbol"]) == entry_name
+        kernel.prim_func = prim_func
+        return kernel
+
+    monkeypatch.setattr(tilelang, "compile", compile_frontend)
+    frontend = (
+        "import tilelang.ascend.language as T\n\n"
+        "@T.prim_func\ndef main():\n    T.evaluate(0)\n"
+    )
+    symbol = None if entry_name == "main" else entry_name
+    launch = compile_kernel(frontend, True, kernel_symbol=symbol)
     source, first, second = object(), object(), object()
     launch(source, first)
     launch(source, second)
@@ -100,5 +107,5 @@ def test_generated_wrapper_reuses_the_tvm_ffi_entry(monkeypatch, profile):
     ]
     assert launch.get_kernel_source() == "generated device source"
     assert [call.args for call in record.call_args_list] == (
-        [("tilelang::main",)] * 2 if profile else []
+        [(f"tilelang::{entry_name}",)] * 2 if profile else []
     )

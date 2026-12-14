@@ -56,7 +56,8 @@ def test_compiled_add(target, numel, tmp_path):
         assert any(
             isinstance(node, ast.Call)
             and isinstance(node.func, ast.Name)
-            and node.func.id.startswith("tilelang_")
+            and node.func.id.startswith("tl_add_")
+            and node.func.id.endswith("_kernel")
             for node in ast.walk(ast.parse(code))
         ), code
         for forbidden in (
@@ -122,13 +123,21 @@ def test_source_dump_with_environment_and_options(tmp_path, monkeypatch):
     env_graphs = sorted(env_dump.glob("graph-*"))
     assert len(env_graphs) == 2
     (option_graph,) = (tmp_path / "options" / "dump").glob("graph-*")
+    names = []
     for graph, extension in [
         *((graph, ".ptodsl.py") for graph in env_graphs),
         (option_graph, ".asc"),
     ]:
-        assert "def call(" in (graph / "wrapper.py").read_text()
-        assert "@T.prim_func" in (graph / "tilelang_0.py").read_text()
-        assert "main_kernel" in (graph / f"tilelang_0_device{extension}").read_text()
+        wrapper = (graph / "wrapper.py").read_text()
+        (frontend,) = graph.glob("tl_add_*_kernel.py")
+        name = frontend.stem
+        names.append(name)
+        assert "def call(" in wrapper
+        assert f"    {name}(" in wrapper
+        assert "# TileLang FX origins: add\n" in wrapper
+        assert "@T.prim_func" in frontend.read_text()
+        assert f"{name}(" in (graph / f"{name}_device{extension}").read_text()
+    assert names[0] == names[1] != names[2]
 
 
 @pytest.mark.parametrize("target", ["ascend", "pto"])
