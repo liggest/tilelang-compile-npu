@@ -5,7 +5,8 @@ The final test compiles/runs an actual fused CPU kernel; no NPU is used.
 """
 
 import ast
-from contextlib import contextmanager
+import sys
+from contextlib import contextmanager, nullcontext
 from math import prod
 from pathlib import Path
 from unittest.mock import patch
@@ -13,7 +14,7 @@ from unittest.mock import patch
 import pytest
 import sympy
 import torch
-from torch._inductor import config
+from torch._inductor import config, lowering
 from torch._inductor.codegen.cpp import CppScheduling
 from torch._inductor.codegen.wrapper import AllocateLine, NullLine
 from torch._inductor.debug import DebugContext
@@ -33,7 +34,23 @@ from tilelang_compile_npu.codegen.fusion import can_fuse_vertical, private_buffe
 
 
 @contextmanager
-def native_graph(fn, inputs, *, fuse=False, realize=True):
+def upstream_cpu_lowering():
+    """Use PyTorch's CPU lowerings even if another test loaded TorchNPU."""
+    npu_patch = sys.modules.get("torch_npu._inductor.lowering_patch")
+    if npu_patch is None:
+        yield
+        return
+    baseline = npu_patch.capture_lowering_baseline()
+    # GraphLowering holds a reference to the existing registry.
+    with (
+        patch.dict(lowering.lowerings, baseline.lowerings_copy, clear=True),
+        patch.object(lowering, "make_reduction", baseline.make_reduction),
+    ):
+        yield
+
+
+@contextmanager
+def native_graph(fn, inputs, *, fuse=False, realize=True, lowering_overrides=None):
     """Lower real ATen FX, realizing intermediates before their consumers.
 
     The native realize-to-strides metadata prevents GraphLowering from
@@ -47,7 +64,14 @@ def native_graph(fn, inputs, *, fuse=False, realize=True):
             if node.op == "call_function":
                 node.meta["inductor_realize_to_strides"] = True
     graph = GraphLowering(gm, inputs, is_inference=True)
+    overrides = (
+        patch.dict(lowering.lowerings, lowering_overrides)
+        if lowering_overrides
+        else nullcontext()
+    )
     with (
+        upstream_cpu_lowering(),
+        overrides,
         V.set_graph_handler(graph),
         DebugContext(),
         config.patch(max_fusion_size=64 if fuse else 1, inplace_buffers=False),
@@ -263,7 +287,7 @@ def test_graph_output_intermediate_remains_a_kernel_output():
 
 
 def test_outside_extern_user_keeps_intermediate_visible():
-    from torch._inductor import ir, lowering
+    from torch._inductor import ir
     from torch._subclasses.fake_tensor import FakeTensorMode
 
     def extern_consumer(left, bias, scale):
@@ -272,13 +296,13 @@ def test_outside_extern_user_keeps_intermediate_visible():
 
     # Keep a real CPU extern user without invoking unrelated MM autotuning.
     mm = torch.ops.aten.mm.default
+    fallback = lowering.fallback_handler(mm, add_to_fallback_set=False)
     with (
         V.set_fake_mode(FakeTensorMode()),
-        patch.dict(
-            lowering.lowerings,
-            {mm: lowering.fallback_handler(mm, add_to_fallback_set=False)},
+        native_graph(extern_consumer, inputs(), lowering_overrides={mm: fallback}) as (
+            _,
+            scheduler,
         ),
-        native_graph(extern_consumer, inputs()) as (_, scheduler),
     ):
         first, second, external = scheduler.nodes
         assert external.is_extern()
@@ -474,13 +498,6 @@ def test_torch_compile_can_force_distinct_nodes_before_native_fusion():
 
     arguments = inputs((4, 64))
     with (
-        config.patch(
-            post_grad_custom_post_pass=realize_pointwise,
-            _pre_fusion_custom_pass=capture_before,
-            _post_fusion_custom_pass=capture_after,
-            inplace_buffers=False,
-            fx_graph_cache=False,
-        ),
         patch.object(
             CppScheduling,
             "can_fuse_vertical",
@@ -489,8 +506,19 @@ def test_torch_compile_can_force_distinct_nodes_before_native_fusion():
         patch.object(CppScheduling, "can_fuse_horizontal", return_value=False),
         torch.inference_mode(),
     ):
+        # Per-compile options are applied after TorchNPU selects its backend.
         compiled = torch.compile(
-            chain, backend="inductor", dynamic=False, fullgraph=True
+            chain,
+            backend="inductor",
+            dynamic=False,
+            fullgraph=True,
+            options={
+                "post_grad_custom_post_pass": realize_pointwise,
+                "_pre_fusion_custom_pass": capture_before,
+                "_post_fusion_custom_pass": capture_after,
+                "inplace_buffers": False,
+                "fx_graph_cache": False,
+            },
         )
         torch.testing.assert_close(compiled(*arguments), chain(*arguments))
     assert len(before) == len(after) == 1

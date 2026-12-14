@@ -1,11 +1,11 @@
 """Check row reduction dataflow and dispatch through Inductor."""
 
 import ast
-import os
 
 import pytest
 import torch
 from test_codegen import CpuTileLang, SharedTile
+from test_fusion import upstream_cpu_lowering
 from torch._inductor import config
 from torch._inductor.debug import DebugContext
 from torch._inductor.decomposition import select_decomp_table
@@ -23,6 +23,7 @@ def emit(fn, x, *, max_blocks=8):
     gm = make_fx(fn, tracing_mode="fake", decomposition_table=select_decomp_table())(x)
     graph = GraphLowering(gm, [x], is_inference=True)
     with (
+        upstream_cpu_lowering(),
         DebugContext(),
         V.set_graph_handler(graph),
         config.patch(split_reductions=False),
@@ -143,10 +144,6 @@ def test_unsupported_reduction_layout_or_kind_is_rejected(fn, x, message):
         emit(fn, x)
 
 
-@pytest.mark.skipif(
-    os.getenv("TLCN_RUN_SOURCE_LOWER") != "1",
-    reason="requires opt-in to TileLang source lowering with CANN available",
-)
 @pytest.mark.parametrize("target", ["ascend", "pto"])
 @pytest.mark.parametrize("fn", [sum_rows, square_sum_keepdim])
 def test_real_row_sum_lowers_without_device_compilation(

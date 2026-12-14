@@ -16,6 +16,7 @@ from torch._inductor.utils import run_and_get_code
 import tilelang_compile_npu as tlcn
 from tilelang_compile_npu import compiler
 from tilelang_compile_npu.lowering.matmul import TileLangMatmulBuffer
+from tilelang_compile_npu.scheduling import TileLangScheduling
 
 
 def rhs_composition(x, weight, scale, bias):
@@ -137,7 +138,8 @@ def test_matmul_composition_both_fusion_orders(
     first, offline_codegen, monkeypatch, tmp_path
 ):
     possible_fusions = Scheduler.get_possible_fusions
-    fuse_two_nodes = Scheduler.fuse_two_nodes
+    # TorchNPU's fusion loop calls the backend directly.
+    fuse = TileLangScheduling.fuse
     accepted = []
 
     def preferred_order(self, nodes, is_reorder_round):
@@ -145,8 +147,8 @@ def test_matmul_composition_both_fusion_orders(
         slot = 1 if first == "prologue" else 0
         return sorted(pairs, key=lambda pair: not pair[slot].is_template())
 
-    def record(self, node1, node2, fused_nodes):
-        result = fuse_two_nodes(self, node1, node2, fused_nodes)
+    def record(self, node1, node2):
+        result = fuse(self, node1, node2)
         if isinstance(result.get_template_node(), TileLangMatmulBuffer):
             pre, _, post = result.get_prologue_template_epilogue(
                 list(result.get_nodes())
@@ -155,7 +157,7 @@ def test_matmul_composition_both_fusion_orders(
         return result
 
     monkeypatch.setattr(Scheduler, "get_possible_fusions", preferred_order)
-    monkeypatch.setattr(Scheduler, "fuse_two_nodes", record)
+    monkeypatch.setattr(TileLangScheduling, "fuse", record)
     dtype = torch.bfloat16
     args = composition_inputs(dtype)
     check_rounding(args)
@@ -164,6 +166,7 @@ def test_matmul_composition_both_fusion_orders(
     for target in ("ascend", "pto"):
         accepted.clear()
         wrapper = offline_codegen(rhs_composition, args, target)
+        assert accepted, "expected at least one TileLang matmul fusion"
         assert accepted[0] == (first == "prologue", first == "epilogue")
         assert accepted[-1] == (True, True)
         (tmp_path / f"{target}-wrapper.py").write_text(wrapper)
