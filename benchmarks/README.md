@@ -41,11 +41,13 @@ python -m benchmarks.run --suite pointwise --suite residual --device 0
 
 ## 报告和 trace
 
-- `report.md` 列出每个测例的四后端耗时和相对 eager 的倍数。运行终端也打印此表。任一测例失败时，脚本仍会生成报告并返回非零退出码。
-- `report.json` 保存原始端到端样本、按 kernel 名和核类型汇总的设备时间、输入规格和环境版本。输入规格保留嵌套列表或字典结构，并记录每个张量的形状和 dtype。各后端日志在 `workers/`。
+- `report.md` 列出各后端耗时和相对 eager 的倍数。测例失败时仍会生成报告，命令返回非零退出码。
+- `report.json` 保存原始端到端样本、按 kernel 名和核类型汇总的设备时间、输入规格和环境版本。各后端日志在 `workers/`。
 - `artifacts/<suite>/<case>/<backend>/kernel_details.csv` 保存原始设备任务记录。开启 `--trace` 后，同目录会保留 `trace_view.json`，可用 MindStudio Insight 或 Perfetto 打开。
 
-**Host→Device 连线**是查看器里从 Host 的 Runtime 提交事件指向设备 kernel 的箭头，用来标明两条事件的关联。通过 TileLang 直接派发时，CANN 有时只导出两条轨道上的事件，缺少箭头。可以先搜索 `benchmark.forward` 定位模型调用，再对照 Runtime 提交和 NPU kernel 轨道上的时间。kernel 耗时取自 CSV 的设备记录，统计时不依赖这类箭头。
+查找 TileLang 源码时，从 CSV 的 `Name` 列复制 `tl_..._kernel`，在对应测例和后端的 dump 中搜索同名 wrapper 调用和源码文件。 [导出和查看编译产物](../examples/DEBUG.md#从-wrapper-找到对应的-kernel)
+
+在 trace 里搜索 `benchmark.forward` 可以定位一次模型调用，这是 benchmark 加在 CPU 时间线上的标记。Host→Device 箭头从 CPU 提交 kernel 的事件指向 NPU 执行该 kernel 的事件。TileLang 直接派发时，CANN 有时缺少画箭头所需的配对信息。设备执行记录仍可在 NPU 轨道和 `kernel_details.csv` 查看。
 
 [Stage 1 历史结果和专项诊断工具](archive/stage1/README.md)
 

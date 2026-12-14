@@ -20,10 +20,10 @@
     │   └── ir_post_fusion.txt
     └── codegen/
         ├── wrapper.py
-        ├── tilelang_0.py
-        ├── tilelang_0_device.asc
-        ├── tilelang_1.py
-        └── tilelang_1_device.asc
+        ├── tl_cast_mul_sum_4c24234c_kernel.py
+        ├── tl_cast_mul_sum_4c24234c_kernel_device.asc
+        ├── tl_div_add_rsqrt_mul_4585a04c_kernel.py
+        └── tl_div_add_rsqrt_mul_4585a04c_kernel_device.asc
 ```
 
 从 `index.md` 打开 `operators.md`，可以对照 Dynamo 捕获的算子和 Inductor lowering 前的算子。脚本按捕获到的编译记录依次编号为 `graph-01`、`graph-02` 等。一个脚本可以执行多个 `torch.compile`，同一个编译入口也可能因 graph break 或重编译产生多条记录。
@@ -56,14 +56,16 @@ compiled = torch.compile(
 
 ### 从 wrapper 找到对应的 kernel
 
-单独导出源码时，每次加载启用了导出的 wrapper 模块，都会写一个新的 `graph-*` 目录。随机后缀让多个进程可以共用一个导出根目录。这时只有 wrapper 源码，同一个已加载模块的后续调用会复用该模块。
+单独导出源码时，每次加载启用了导出的 wrapper 模块，都会写一个新的 `graph-*` 目录。随机后缀让多个进程可以共用一个导出根目录。后续调用会复用已加载的模块。
 
-每个目录里的 `wrapper.py` 是 Inductor 生成的调用代码。要确认某个 kernel 在哪里运行，打开 `wrapper.py`，按实际调用顺序查看 `tilelang_N(...)`，并跟踪参数里的输入和输出缓冲区。比如 `tilelang_1(...)` 对应同目录中的 `tilelang_1.py`（TileLang 前端源码），以及 `tilelang_1_device.ptodsl.py`（PTO）或 `tilelang_1_device.asc`（Ascend）。设备源码的后缀沿用 TileLang TVM-FFI 缓存的约定。`tilelang_N` 的编号只在当前 wrapper 内有意义。
+打开 `wrapper.py`，按顺序查看 `tl_..._kernel(...)` 调用及其输入、输出缓冲区。比如 `tl_cast_mul_sum_4c24234c_kernel(...)` 对应同目录下的 `tl_cast_mul_sum_4c24234c_kernel.py` 和 `tl_cast_mul_sum_4c24234c_kernel_device.asc`。PTO 设备源码的后缀是 `_device.ptodsl.py`。名字由简短算子描述和根据源码及编译选项生成的哈希组成。
+
+调用上方的 `TileLang compute` 列出当前 kernel 的计算运算。名字较长时会截短，可以读这条注释查看其余运算。`TileLang FX origins` 列出可在 `inductor_post_grad.py` 中查找的来源节点，其中也可能包括上游 kernel 或布局变换的节点。遇到 `view=aten.reshape` 这样的写法，左边是 FX 节点名，右边是对应的算子。
 
 可以用以下命令列出所有已导出的 TileLang 调用位置。
 
 ```bash
-rg -n -g wrapper.py '^\s*tilelang_[0-9]+\(' tmp/codegen
+rg -n -g wrapper.py '^\s*tl_\w+_kernel\(' tmp/codegen
 ```
 
 如果同一次调试涉及多个模型或用例，可以分别指定导出根目录，例如 `tmp/codegen/add` 和 `tmp/codegen/rms-linear`，再在各自目录内对照 wrapper 和 kernel。
