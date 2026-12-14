@@ -22,6 +22,7 @@ from torch._inductor.runtime.hints import DeviceProperties
 from torch._inductor.virtualized import V
 from torch._subclasses.fake_tensor import FakeTensor, FakeTensorMode
 from torch.fx.experimental.proxy_tensor import make_fx
+from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.utils import _pytree as pytree
 
 import tilelang_compile_npu as tlcn
@@ -282,7 +283,9 @@ def classify(wrapper):
 
 
 def probe(op, args, kwargs):
-    mode = FakeTensorMode()
+    # Static inputs can still produce data-dependent scalars and output sizes.
+    shape_env = ShapeEnv(allow_scalar_outputs=True, allow_dynamic_output_shape_ops=True)
+    mode = FakeTensorMode(shape_env=shape_env, static_shapes=True)
     leaves, spec = pytree.tree_flatten((args, kwargs))
     tensors = [
         FakeTensor(mode, torch.empty_like(item), torch.device("npu:0"))
@@ -299,13 +302,17 @@ def probe(op, args, kwargs):
         return op(*positional, **options)
 
     with DebugContext(), mode, V.set_fake_mode(mode):
+        # Inductor expects functional forms for out= overloads. Preserve direct
+        # lowering for in-place ops that can change input metadata.
+        has_out = any(arg.is_out for arg in op._schema.arguments)
+        fn = torch.func.functionalize(invoke) if has_out else invoke
         gm = make_fx(
-            invoke, decomposition_table=select_decomp_table(), tracing_mode="fake"
+            fn, decomposition_table=select_decomp_table(), tracing_mode="fake"
         )(*tensors)
         if not config.fallback_random:
             replace_random_passes(gm)
         post_grad_passes(gm, is_inference=True)
-        graph = GraphLowering(gm, tensors, is_inference=True)
+        graph = GraphLowering(gm, tensors, shape_env=shape_env, is_inference=True)
         with V.set_graph_handler(graph):
             graph.run(*tensors)
             wrapper, _ = graph.codegen()

@@ -46,11 +46,11 @@ PyTorch 2.14.0+cpu · target `ascend` · `comprehensive_padding=True`
 | 状态 | 数量 | 占比 | 含义 |
 | --- | ---: | ---: | --- |
 | `tilelang` | 36 | 18.7% | 仅调用 TileLang kernel |
-| `external` | 19 | 9.8% | 调用外部算子 |
+| `external` | 20 | 10.4% | 调用外部算子 |
 | `mixed` | 0 | 0.0% | 同时调用 TileLang 和外部算子 |
-| `wrapper_only` | 19 | 9.8% | 仅生成 wrapper，如视图或形状查询 |
-| `not_implemented` | 116 | 60.1% | 样例触发 NotImplementedError |
-| `error` | 3 | 1.6% | 跟踪、lowering 或代码生成异常 |
+| `wrapper_only` | 20 | 10.4% | 仅生成 wrapper，如视图或形状查询 |
+| `not_implemented` | 117 | 60.6% | 样例触发 NotImplementedError |
+| `error` | 0 | 0.0% | 跟踪、lowering 或代码生成异常 |
 | `unprobed` | 0 | 0.0% | 缺少样例参数 |
 
 ### 仅调用 TileLang kernel（36）
@@ -92,7 +92,7 @@ PyTorch 2.14.0+cpu · target `ascend` · `comprehensive_padding=True`
 - `aten.sub.Tensor`
 - `aten.sum.dim_IntList`
 
-### 调用外部算子（19）
+### 调用外部算子（20）
 
 | 外部调用 | 数量 | ATen 重载 |
 | --- | ---: | --- |
@@ -110,13 +110,15 @@ PyTorch 2.14.0+cpu · target `ascend` · `comprehensive_padding=True`
 | `torch.ops.aten.cumsum.default` | 1 | `aten.cumsum.default` |
 | `torch.ops.aten.log2.default` | 1 | `aten.log2.default` |
 | `torch.ops.aten.masked_scatter.default` | 1 | `aten.masked_scatter.default` |
+| `torch.ops.aten.nonzero.default` | 1 | `aten.nonzero.default` |
 | `torch.ops.aten.randperm.default` | 1 | `aten.randperm.default` |
 | `torch.ops.aten.resize_.default` | 1 | `aten.resize_.default` |
 | `torch.ops.aten.sort.stable` | 1 | `aten.sort.default` |
 | `torch.ops.aten.topk.default` | 1 | `aten.topk.default` |
 
-### 仅生成 wrapper，如视图或形状查询（19）
+### 仅生成 wrapper，如视图或形状查询（20）
 
+- `aten._local_scalar_dense.default`
 - `aten.alias.default`
 - `aten.as_strided.default`
 - `aten.diagonal.default`
@@ -137,7 +139,7 @@ PyTorch 2.14.0+cpu · target `ascend` · `comprehensive_padding=True`
 - `aten.unsqueeze.default`
 - `aten.view.default`
 
-### 样例触发 NotImplementedError（116）
+### 样例触发 NotImplementedError（117）
 
 | 原因 | 数量 | ATen 重载 |
 | --- | ---: | --- |
@@ -148,6 +150,7 @@ PyTorch 2.14.0+cpu · target `ascend` · `comprehensive_padding=True`
 | `TileLang unsupported dtype: buf0 torch.int64` | 9 | `aten.arange.start_step`、`aten.bitwise_and.Scalar`、`aten.bitwise_and.Tensor`、`aten.bitwise_not.default`、`aten.bitwise_or.Scalar`、`aten.bitwise_or.Tensor`、`aten.bitwise_xor.Scalar`、`aten.bitwise_xor.Tensor`、`aten.grid_sampler_2d.default` |
 | `TileLang SIMD does not implement ops.load_seed` | 3 | `aten.native_dropout.default`、`aten.rand.default`、`aten.randn.default` |
 | `TileLang sum requires static rows and width 2..256` | 3 | `aten.any.default`、`aten.mean.default`、`aten.prod.default` |
+| `TileLang SIMD does not implement ops.atan2` | 2 | `aten.atan2.default`、`aten.atan2.out` |
 | `TileLang SIMD does not implement ops.div_rn` | 2 | `aten.div.Scalar_mode`、`aten.div.Tensor_mode` |
 | `TileLang SIMD does not implement ops.erf` | 2 | `aten.erf.default`、`aten.gelu.default` |
 | `TileLang SIMD does not implement ops.fmod` | 2 | `aten.fmod.Scalar`、`aten.fmod.Tensor` |
@@ -160,7 +163,6 @@ PyTorch 2.14.0+cpu · target `ascend` · `comprehensive_padding=True`
 | `TileLang SIMD does not implement ops.asin` | 1 | `aten.asin.default` |
 | `TileLang SIMD does not implement ops.asinh` | 1 | `aten.asinh.default` |
 | `TileLang SIMD does not implement ops.atan` | 1 | `aten.atan.default` |
-| `TileLang SIMD does not implement ops.atan2` | 1 | `aten.atan2.default` |
 | `TileLang SIMD does not implement ops.atanh` | 1 | `aten.atanh.default` |
 | `TileLang SIMD does not implement ops.check_bounds` | 1 | `aten.col2im.default` |
 | `TileLang SIMD does not implement ops.cos` | 1 | `aten.cos.default` |
@@ -185,11 +187,3 @@ PyTorch 2.14.0+cpu · target `ascend` · `comprehensive_padding=True`
 | `TileLang requires one common pointwise domain` | 1 | `aten.max_pool2d_with_indices_backward.default` |
 | `TileLang row kernel requires same-row dense accesses` | 1 | `aten.native_layer_norm_backward.default` |
 | `TileLang unsupported dtype: arg0_1 torch.bool` | 1 | `aten.where.self` |
-
-### 跟踪、lowering 或代码生成异常（3）
-
-| 原因 | 数量 | ATen 重载 |
-| --- | ---: | --- |
-| `DataDependentOutputException: aten._local_scalar_dense.default` | 1 | `aten._local_scalar_dense.default` |
-| `DynamicOutputShapeException: aten.nonzero.default` | 1 | `aten.nonzero.default` |
-| `LoweringException: AssertionError: out= ops aren't yet supported` | 1 | `aten.atan2.out` |

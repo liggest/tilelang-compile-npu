@@ -94,29 +94,10 @@ python scripts/dump_graphs.py --from-dir tmp/inductor-raw/torch_compile_debug \
 
 ## 项目级算子覆盖率
 
-[当前覆盖率报告](op_coverage.md) 由 [op_coverage.py](op_coverage.py) 生成。每次使用单独的输出目录，已有目录中的同名报告会被覆盖。
+用 `op_coverage.py` 离线统计 Loop IR 接口和 Core ATen 代码生成覆盖率。可直接查看[当前报告](op_coverage.md)，或在本地重新生成。
 
 ```bash
-python scripts/op_coverage.py --target ascend --output-dir tmp/coverage/baseline
-# 更新后端后，用相同的环境、target 和样例复测
-python scripts/op_coverage.py --target ascend --output-dir tmp/coverage/current
-diff -u tmp/coverage/{baseline,current}/summary.json
-diff -u tmp/coverage/{baseline,current}/core.tsv
-diff -u tmp/coverage/{baseline,current}/loop.tsv
+python scripts/op_coverage.py --output-dir tmp/coverage/current
 ```
 
-也可用 `--target pto`。脚本用 FakeTensor 和模拟的 NPU 属性，经过 make_fx 分解、随机算子改写、post-grad、GraphLowering 和 wrapper 源码生成。设备编译和数值正确性由实机测试验证。
-
-- `report.md` 汇总覆盖率、接口实现、各状态下的重载和失败原因。更新仓库快照时，检查结果后执行 `cp tmp/coverage/current/report.md scripts/op_coverage.md`。
-- `summary.json` 记录 PyTorch 版本、target、padding 配置、归约类型和计数。比较时先核对这些设置和两个分母。
-- `loop.tsv` 按当前 PyTorch 的 `OP_NAMES` 枚举接口。分子是 TileLangOpsHandler 或 RowPhase 显式定义的方法数，同名只计一次。归约种类共用 reduction 接口。
-- `core.tsv` 按 `torch.Tag.core` 枚举 ATen 重载，每项使用一组固定参数。sample 中的 meta 张量在跟踪时作为独立的 NPU FakeTensor 输入。分子只计 `tilelang`，分母包含所有枚举到的重载。该比例衡量固定样例上的源码生成能力，取决于形状、类型和参数，例如 pow 的标量指数为 2。
-
-| core.tsv 状态 | 含义 |
-| --- | --- |
-| tilelang | wrapper 调用 TileLang kernel，未检测到外部算子调用 |
-| external / mixed | 调用 torch.ops、aten 或 extern_kernels，mixed 还调用了 TileLang |
-| wrapper_only | 未检测到上述两类调用，常见于视图、分配和静态形状查询 |
-| not_implemented | 本样例触发 NotImplementedError |
-| error | 跟踪、lowering 或代码生成发生其他异常，原因见 detail |
-| unprobed | 缺少样例参数 |
+默认使用 `ascend`，也可指定 `--target pto`。运行后打开 `tmp/coverage/current/report.md` 查看结果。复测时换一个输出目录，即可用 `diff` 对比两次的 `summary.json`、`loop.tsv` 和 `core.tsv`。
