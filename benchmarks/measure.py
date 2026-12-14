@@ -9,6 +9,7 @@ import shutil
 import tempfile
 import traceback
 from collections import Counter, defaultdict
+from functools import partial
 from inspect import signature
 from pathlib import Path
 from statistics import median
@@ -17,7 +18,7 @@ from time import perf_counter_ns
 import torch
 import torch_npu
 from torch._inductor import config
-from torch.utils._pytree import tree_map, tree_map_only
+from torch.utils._pytree import tree_flatten
 
 KERNEL_CORES = {"AI_CORE", "AI_VECTOR_CORE", "AI_CPU", "MIX_AIC", "MIX_AIV"}
 MIN_WARMUP_CALLS = 20
@@ -203,7 +204,55 @@ def profile_kernels(compiled, inputs, calls, artifacts, keep_trace):
     raise IncompleteProfileError(f"After {len(errors)} captures: {errors[-1]}")
 
 
-def measure_case(case, args, artifacts):
+def assert_outputs_close(actual, expected, **tolerance):
+    expected_leaves, structure = tree_flatten(expected)
+    try:
+        actual_leaves = structure.flatten_up_to(actual)
+    except ValueError as error:
+        raise AssertionError(f"Output structures differ: {error}") from error
+
+    for index, (value, reference) in enumerate(
+        zip(actual_leaves, expected_leaves, strict=True)
+    ):
+        if isinstance(value, torch.Tensor) and isinstance(reference, torch.Tensor):
+            torch.testing.assert_close(
+                value.cpu(),
+                reference.cpu(),
+                msg=lambda message, index=index: f"Output leaf {index}: {message}",
+                **tolerance,
+            )
+        elif type(value) is not type(reference) or value != reference:
+            raise AssertionError(
+                f"Output leaf {index} differs: got {value!r}, expected {reference!r}"
+            )
+
+
+def input_metadata(value):
+    if isinstance(value, torch.Tensor):
+        return {"shape": list(value.shape), "dtype": str(value.dtype)}
+    if value is None or isinstance(value, (bool, int, float, str)):
+        return value
+    if isinstance(
+        value, (torch.dtype, torch.device, torch.layout, torch.memory_format)
+    ):
+        return str(value)
+    if isinstance(value, (list, tuple)):
+        return [input_metadata(item) for item in value]
+    if isinstance(value, dict):
+        if all(
+            key is None or isinstance(key, (bool, int, float, str)) for key in value
+        ):
+            return {key: input_metadata(item) for key, item in value.items()}
+        return {
+            "entries": [
+                [input_metadata(key), input_metadata(item)]
+                for key, item in value.items()
+            ]
+        }
+    return {"type": f"{type(value).__module__}.{type(value).__qualname__}"}
+
+
+def measure_case(case, args, artifacts, checkpoint):
     generator = torch.Generator(device="cpu").manual_seed(args.seed)
     model, inputs = case.build(generator=generator, device=f"npu:{args.device}")
     torch._dynamo.reset()
@@ -215,11 +264,8 @@ def measure_case(case, args, artifacts):
         if case.tolerance
         else {}
     )
-    torch.testing.assert_close(
-        tree_map(torch.Tensor.cpu, output),
-        tree_map(torch.Tensor.cpu, reference),
-        **tolerance,
-    )
+    assert_outputs_close(output, reference, **tolerance)
+    metadata = input_metadata(inputs)
     del reference, output
 
     with torch.compiler.set_stance("fail_on_recompile"):
@@ -238,24 +284,21 @@ def measure_case(case, args, artifacts):
             output = synchronized_call(compiled, inputs)
             samples.append((perf_counter_ns() - started) / 1_000)
         del output
+        result = {
+            "status": "partial",
+            "inputs": metadata,
+            "warmup_calls": warmup_calls,
+            "end_to_end_us": {"median": median(samples), "samples": samples},
+            "kernel": None,
+        }
+        checkpoint(result)
         kernel = profile_kernels(
             compiled, inputs, args.profile_calls, artifacts, args.trace
         )
-
-    return {
-        "status": "ok",
-        "inputs": tree_map_only(
-            torch.Tensor,
-            lambda tensor: {"shape": list(tensor.shape), "dtype": str(tensor.dtype)},
-            list(inputs),
-        ),
-        "warmup_calls": warmup_calls,
-        "end_to_end_us": {"median": median(samples), "samples": samples},
-        "kernel": kernel,
-    }
+    return {**result, "status": "ok", "kernel": kernel}
 
 
-def measure_backend(args, cases):
+def measure_backend(args, cases, save_report):
     torch.set_num_threads(1)
     torch.set_num_interop_threads(1)
     torch.npu.set_device(args.device)
@@ -273,24 +316,31 @@ def measure_backend(args, cases):
     }
     if args.worker == "triton":
         report["triton_strict_sum_compatibility"] = prepare_triton()
+
+    def save_case(name, result):
+        report["cases"][name] = result
+        save_report(report)
+
     with torch.inference_mode(), config.patch({"triton.cudagraphs": False}):
         for name, case in cases.items():
             print(f"{args.worker} / {name}", flush=True)
             artifacts = args.output_dir / "artifacts" / name / args.worker
             try:
-                result = measure_case(case, args, artifacts)
-                result["kernel_csv"] = str(
-                    (artifacts / "kernel_details.csv").relative_to(args.output_dir)
-                )
-                if args.trace:
-                    result["trace"] = str(
-                        (artifacts / "trace_view.json").relative_to(args.output_dir)
+                result = measure_case(case, args, artifacts, partial(save_case, name))
+                if result["status"] == "ok":
+                    result["kernel_csv"] = str(
+                        (artifacts / "kernel_details.csv").relative_to(args.output_dir)
                     )
+                    if args.trace:
+                        result["trace"] = str(
+                            (artifacts / "trace_view.json").relative_to(args.output_dir)
+                        )
             except Exception as error:
                 traceback.print_exc()
-                result = {
-                    "status": "error",
-                    "error": f"{type(error).__name__}: {error}",
-                }
-            report["cases"][name] = result
-    return report
+                message = f"{type(error).__name__}: {error}"
+                checkpoint = report["cases"].get(name)
+                if checkpoint is None:
+                    result = {"status": "error", "error": message}
+                else:
+                    result = {**checkpoint, "profile_error": message}
+            save_case(name, result)

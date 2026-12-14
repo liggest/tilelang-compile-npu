@@ -62,8 +62,18 @@ def test_measurement_reports_tensor_metadata_in_input_structure(
 ):
     dense = torch.ones((2, 3))
     indices = torch.arange(2)
-    inputs = (dense, ([indices], {"axis": 1}), None) if nested else (dense, indices)
-    case = Case(lambda values, *_: values, lambda **_: inputs)
+
+    def model(values, dtype, *extra):
+        if extra:
+            return {"values": values.to(dtype), "metadata": (None, dtype, "output")}
+        return values
+
+    inputs = (
+        (dense, torch.float32, ([indices], {"axis": 1}), torch.device("cpu"), None)
+        if nested
+        else (dense, torch.float32, indices)
+    )
+    case = Case(model, lambda **_: inputs)
     args = SimpleNamespace(
         seed=0,
         device=0,
@@ -78,16 +88,134 @@ def test_measurement_reports_tensor_metadata_in_input_structure(
     monkeypatch.setattr(measure, "synchronized_call", lambda fn, args: fn(*args))
     monkeypatch.setattr(measure, "profile_kernels", lambda *_: {})
 
-    result = measure.measure_case(case, args, tmp_path)
+    result = measure.measure_case(case, args, tmp_path, lambda _: None)
 
     dense_metadata = {"shape": [2, 3], "dtype": "torch.float32"}
     index_metadata = {"shape": [2], "dtype": "torch.int64"}
     expected = (
-        [dense_metadata, [[index_metadata], {"axis": 1}], None]
+        [dense_metadata, "torch.float32", [[index_metadata], {"axis": 1}], "cpu", None]
         if nested
-        else [dense_metadata, index_metadata]
+        else [dense_metadata, "torch.float32", index_metadata]
     )
     assert json.loads(json.dumps(result["inputs"])) == expected
+
+
+def test_output_validation_rejects_structure_value_and_tensor_mismatches():
+    expected = {"output": (torch.ones(2), None, torch.float32)}
+    with pytest.raises(AssertionError, match="Output structures differ"):
+        measure.assert_outputs_close({"output": list(expected["output"])}, expected)
+    with pytest.raises(AssertionError, match="Output leaf 1 differs"):
+        measure.assert_outputs_close(
+            {"output": (torch.ones(2), False, torch.float32)}, expected
+        )
+    with pytest.raises(AssertionError, match="Output leaf 0"):
+        measure.assert_outputs_close(
+            {"output": (torch.zeros(2), None, torch.float32)}, expected
+        )
+
+
+def test_output_validation_pairs_dict_values_by_key():
+    measure.assert_outputs_close(
+        {"metadata": None, "values": torch.ones(2)},
+        {"values": torch.ones(2), "metadata": None},
+    )
+
+
+@pytest.mark.parametrize("interrupted", [False, True], ids=("retry", "worker-crash"))
+def test_report_preserves_measurements_when_profiler_fails(
+    interrupted, monkeypatch, tmp_path
+):
+    class WorkerCrash(BaseException):
+        pass
+
+    script = tmp_path / "custom.py"
+    script.write_text(
+        "import torch\n"
+        "from benchmarks.cases import Case, Suite\n"
+        "def model(x, dtype):\n"
+        "    return x.to(dtype) + 1, None\n"
+        "def inputs(**kwargs):\n"
+        "    return torch.ones(4), torch.float32\n"
+        'SUITE = Suite("custom", {"first": Case(model, inputs), '
+        '"next": Case(model, inputs)})\n'
+    )
+    output_dir = tmp_path / "results"
+    monkeypatch.setattr("benchmarks.run.BACKENDS", {"eager": "Eager", "pto": "PTO"})
+    monkeypatch.setattr("benchmarks.run.shutil.which", lambda _: "/bin/msprof")
+    monkeypatch.setattr(torch, "set_num_threads", lambda _: None)
+    monkeypatch.setattr(torch, "set_num_interop_threads", lambda _: None)
+    monkeypatch.setattr(torch.npu, "set_device", lambda _: None)
+    monkeypatch.setattr(torch.npu, "get_device_name", lambda: "Test")
+    monkeypatch.setattr(measure, "MIN_WARMUP_CALLS", 1)
+    monkeypatch.setattr(measure, "compile_model", lambda model, _backend: model)
+    monkeypatch.setattr(measure, "synchronized_call", lambda fn, args: fn(*args))
+    failures = []
+
+    def profile_once(_model, _inputs, _calls, artifacts, _keep_trace):
+        case = artifacts.parent.name
+        backend = artifacts.name
+        worker = output_dir / "workers" / f"{backend}.json"
+        checkpoint = json.loads(worker.read_text())["cases"][f"custom/{case}"]
+        assert checkpoint["status"] == "partial"
+        assert checkpoint["kernel"] is None
+        assert len(checkpoint["end_to_end_us"]["samples"]) == 2
+        assert checkpoint["inputs"][1] == "torch.float32"
+        if case == "first" and backend == "eager":
+            failures.append(case)
+            if interrupted:
+                raise WorkerCrash
+            raise IncompleteProfileError("injected profiler failure")
+        return {"sum_per_call_us": 3.0}
+
+    def run_worker(command, **kwargs):
+        try:
+            return SimpleNamespace(
+                returncode=main(command[command.index("--worker") :])
+            )
+        except WorkerCrash:
+            return SimpleNamespace(returncode=-9)
+
+    monkeypatch.setattr(measure, "profile_once", profile_once)
+    monkeypatch.setattr("benchmarks.run.subprocess.run", run_worker)
+
+    assert (
+        main(
+            [
+                "--suite",
+                str(script),
+                "--output-dir",
+                str(output_dir),
+                "--warmup-ms",
+                "1",
+                "--samples",
+                "2",
+            ]
+        )
+        == 1
+    )
+
+    report = json.loads((output_dir / "report.json").read_text())
+    eager = report["runs"]["eager"]
+    failed = eager["cases"]["custom/first"]
+    assert failed["status"] == "partial"
+    assert failed["kernel"] is None
+    assert len(failed["end_to_end_us"]["samples"]) == 2
+    if interrupted:
+        assert len(failures) == 1
+        assert eager["worker_error"] == "Worker exited with code -9"
+        assert eager["cases"]["custom/next"]["status"] == "error"
+    else:
+        assert len(failures) == measure.MAX_PROFILE_ATTEMPTS
+        assert "injected profiler failure" in failed["profile_error"]
+        assert eager["cases"]["custom/next"]["status"] == "ok"
+    assert report["runs"]["pto"]["cases"]["custom/first"]["status"] == "ok"
+
+    markdown = (output_dir / "report.md").read_text()
+    assert (
+        f"| custom/first | Eager | {failed['end_to_end_us']['median']:.3f} | 1.00× | — | — |"
+        in markdown
+    )
+    assert "| 3.000 | — |" in markdown
 
 
 def test_example_model_has_independent_benchmark_inputs_and_reproducible_seeds():

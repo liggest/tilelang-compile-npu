@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+from functools import partial
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -34,7 +35,14 @@ def seed_int(value):
 
 
 def write_json(path, value):
-    path.write_text(json.dumps(value, indent=2, ensure_ascii=False) + "\n")
+    with tempfile.TemporaryDirectory(
+        dir=path.parent, prefix=f".{path.name}."
+    ) as staging:
+        temporary = Path(staging) / path.name
+        temporary.write_text(
+            json.dumps(value, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        temporary.replace(path)
 
 
 def render_report(report, *, include_artifacts=True):
@@ -77,7 +85,7 @@ def render_report(report, *, include_artifacts=True):
         baseline = report["runs"]["eager"]["cases"][case]
         for backend, label in BACKENDS.items():
             result = report["runs"][backend]["cases"][case]
-            if result["status"] != "ok":
+            if result["status"] == "error":
                 lines.append(
                     f"| {case} | {label} | error | — | — | — |"
                     + (" — |" if include_artifacts else "")
@@ -88,20 +96,35 @@ def render_report(report, *, include_artifacts=True):
                 )
                 continue
             e2e = result["end_to_end_us"]["median"]
-            kernel = result["kernel"]["sum_per_call_us"]
+            kernel = result["kernel"]
+            baseline_kernel = baseline.get("kernel")
+            kernel_time = "—" if kernel is None else f"{kernel['sum_per_call_us']:.3f}"
             e2e_speedup = kernel_speedup = "—"
-            if baseline["status"] == "ok":
-                if e2e > 0:
-                    e2e_speedup = f"{baseline['end_to_end_us']['median'] / e2e:.2f}×"
-                if kernel > 0:
+            if e2e > 0 and "end_to_end_us" in baseline:
+                e2e_speedup = f"{baseline['end_to_end_us']['median'] / e2e:.2f}×"
+            if kernel is not None and baseline_kernel is not None:
+                kernel_us = kernel["sum_per_call_us"]
+                if kernel_us > 0:
                     kernel_speedup = (
-                        f"{baseline['kernel']['sum_per_call_us'] / kernel:.2f}×"
+                        f"{baseline_kernel['sum_per_call_us'] / kernel_us:.2f}×"
                     )
+            if result["status"] == "partial":
+                message = result.get("profile_error", "Profiling did not complete")
+                errors.append(
+                    f"- {case} / {backend} — {message.splitlines()[0]}"
+                    + (f" ([log](workers/{backend}.log))" if include_artifacts else "")
+                )
             trace = f"[JSON]({result['trace']})" if "trace" in result else "—"
             lines.append(
                 f"| {case} | {label} | {e2e:.3f} | {e2e_speedup} | "
-                f"{kernel:.3f} | {kernel_speedup} |"
+                f"{kernel_time} | {kernel_speedup} |"
                 + (f" {trace} |" if include_artifacts else "")
+            )
+    for backend, run in report["runs"].items():
+        if "worker_error" in run:
+            errors.append(
+                f"- {backend} — {run['worker_error']}"
+                + (f" ([log](workers/{backend}.log))" if include_artifacts else "")
             )
     if errors:
         lines.extend(["", "## Errors", "", *errors])
@@ -168,24 +191,27 @@ def run_benchmarks(args, case_names):
                 command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, check=False
             )
         result_path = workers / f"{backend}.json"
-        if completed.returncode == 0 and result_path.is_file():
+        if result_path.is_file():
             run = json.loads(result_path.read_text())
         else:
-            message = f"Worker exited with code {completed.returncode}"
-            if completed.returncode == 0:
-                message = "Worker did not write results"
-            run = {
-                "cases": {
-                    case: {"status": "error", "error": message} for case in case_names
-                }
-            }
+            run = {"cases": {}, "worker_error": "Worker did not write results"}
+        if completed.returncode:
+            run["worker_error"] = f"Worker exited with code {completed.returncode}"
+        for case in case_names:
+            run["cases"].setdefault(
+                case,
+                {
+                    "status": "error",
+                    "error": run.get("worker_error", "Worker did not report this case"),
+                },
+            )
         report["runs"][backend] = run
     write_report(directory, report)
     return int(
         any(
-            result["status"] != "ok"
+            "worker_error" in run
+            or any(result["status"] != "ok" for result in run["cases"].values())
             for run in report["runs"].values()
-            for result in run["cases"].values()
         )
     )
 
@@ -259,8 +285,8 @@ def main(argv=None):
     if args.worker:
         from benchmarks.measure import measure_backend
 
-        result = measure_backend(args, selected)
-        write_json(args.output_dir / "workers" / f"{args.worker}.json", result)
+        result_path = args.output_dir / "workers" / f"{args.worker}.json"
+        measure_backend(args, selected, partial(write_json, result_path))
         return 0
     if args.device < 0:
         parser.error("--device must be nonnegative")
