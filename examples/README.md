@@ -13,37 +13,50 @@ python examples/minimal_add.py --target pto --numel 1025
 
 `--target` 默认为 `ascend`，也可选 `pto`。`--numel` 是输入长度，也支持不足一个 tile 的尾块。
 
-## 组合计算与广播
+## 逐元素计算、广播和掩码
 
-[pointwise.py](pointwise.py) 计算 `relu((a - b) * scale + bias + 0.125)`。输入形状为 `[2, 3, width]`，bias 为 `[width]`，scale 是零维 Tensor。
+[pointwise.py](pointwise.py) 默认计算 `relu((a - b) * scale + bias + 0.125)`。输入形状为 `[2, 3, width]`，bias 为 `[width]`，scale 是零维 Tensor。`silu` 演示激活函数，`masked-sqrt` 用布尔输入、比较和 `isinf` 筛选有效元素，返回平方根和掩码。
 
 ```bash
 python examples/pointwise.py --target ascend --width 65
-python examples/pointwise.py --target pto --width 1024
+python examples/pointwise.py --op silu --target pto --width 1024
+python examples/pointwise.py --op masked-sqrt --target ascend
 ```
 
 `--width` 为正整数。
 
-## 末轴求和、RMSNorm 和稳定 softmax
+## 末轴归约和归一化
 
-[rowwise.py](rowwise.py) 对连续二维 Tensor 按行计算。RMSNorm 把输入按行归一化，再逐列乘一维权重，整段由一个 Vector kernel 完成。求和返回 FP32，RMSNorm 和 softmax 用 FP32 做中间计算并转回输入 dtype。
+[rowwise.py](rowwise.py) 对连续二维 Tensor 按行计算。求和和最小值返回 FP32，RMSNorm、softmax 和 log_softmax 用 FP32 做中间计算并转回输入 dtype。
 
 ```bash
 python examples/rowwise.py --op sum --target ascend --width 129
+python examples/rowwise.py --op amin --target ascend --width 3
 python examples/rowwise.py --op rmsnorm --target pto --dtype bfloat16
 python examples/rowwise.py --op softmax --target ascend --dtype float16 --rows 1
+python examples/rowwise.py --op log-softmax --target pto
 ```
 
-三个用例都可切换 target，输入 dtype 可选 `float32`、`float16` 和 `bfloat16`。`--width` 支持 2 至 256。
+输入 dtype 可选 `float32`、`float16` 和 `bfloat16`。`--width` 支持 2 至 256。
+
+## EmbeddingBag
+
+[embedding_bag.py](embedding_bag.py) 使用 FP32 表做无加权 `sum`，覆盖重复索引和空袋。第二次调用改变 `offsets` 的值并禁止重新编译，两次都与 NPU eager 结果对照。
+
+```bash
+python examples/embedding_bag.py --target ascend
+python examples/embedding_bag.py --target pto --width 65
+```
 
 ## Cube 矩阵乘
 
-[matmul.py](matmul.py) 编译 `torch.mm(x, weight.t())`。输入与权重的形状分别为 `[8, 64]` 和 `[32, 64]`。
+[matmul.py](matmul.py) 默认编译 `torch.mm(x, weight.t())`，输入与权重分别为 `[8, K]` 和 `[32, K]`。`--op bmm` 增加大小为 3 的批次维，相乘前转置权重的末两维。两者均可用 `--k` 指定非对齐的 K，默认值分别为 64 和 63。
 
 ```bash
 python examples/matmul.py --target ascend
-python examples/matmul.py --target pto --dtype bfloat16
-python examples/matmul.py --target pto --dtype float32
+python examples/matmul.py --target pto --dtype bfloat16 --k 257
+python examples/matmul.py --op bmm --target ascend
+python examples/matmul.py --op bmm --target pto --dtype float32
 ```
 
 使用 TileLang 0.1.16 时，`matmul.py` 的 FP16 用例请选择 `ascend`。该版本的 `pto` 在编译 FP32 累加器到 FP16 输出的 L0C→GM 直接写回时失败。见 [TileLang #4132](https://github.com/tile-ai/tilelang/issues/4132)。

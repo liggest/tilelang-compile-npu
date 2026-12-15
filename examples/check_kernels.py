@@ -6,6 +6,8 @@ import argparse
 import json
 from pathlib import Path
 
+import tilelang
+import tilelang.ascend.language as T
 import torch
 import torch_npu
 
@@ -16,10 +18,35 @@ except ImportError:
     triton = None
     tl = None
 
+
+# Deliberately handwritten: this G0 check isolates the toolchain from
+# Inductor. examples/minimal_add.py exercises the real code generator.
+@T.prim_func
+def tilelang_add(
+    a: T.Tensor((1024,), "float32"),
+    b: T.Tensor((1024,), "float32"),
+    c: T.Tensor((1024,), "float32"),
+):
+    with T.Kernel(16) as bx:
+        a_ub = T.alloc_shared((64,), "float32")
+        b_ub = T.alloc_shared((64,), "float32")
+        c_ub = T.alloc_shared((64,), "float32")
+        base = bx * 64
+        T.copy(a[base : base + 64], a_ub)
+        T.copy(b[base : base + 64], b_ub)
+        with T.SimdVF():
+            mask = T.simd.pset(32)
+            left = T.simd.vld(a_ub[0])
+            right = T.simd.vld(b_ub[0])
+            result = T.simd.vadd(left, right, mask)
+            T.simd.vsts(c_ub[0], result, mask)
+        T.copy(c_ub, c[base : base + 64])
+
+
 if triton is not None:
 
     @triton.jit
-    def _triton_add(a, b, out, n: tl.constexpr, block: tl.constexpr):
+    def triton_add(a, b, out, n: tl.constexpr, block: tl.constexpr):
         offsets = tl.program_id(0) * block + tl.arange(0, block)
         mask = offsets < n
         x = tl.load(a + offsets, mask, other=0.0)
@@ -41,36 +68,10 @@ def main():
     if args.backend == "triton":
         if triton is None:
             raise RuntimeError("The triton optional dependency is not installed")
-        _triton_add[(4,)](x, y, out, n=1024, block=256)
+        triton_add[(4,)](x, y, out, n=1024, block=256)
     else:
-        import tilelang
-        import tilelang.ascend.language as T
-
-        # Deliberately handwritten: this G0 check isolates the toolchain from
-        # Inductor. examples/minimal_add.py exercises the real code generator.
-        @T.prim_func
-        def add(
-            a: T.Tensor((1024,), "float32"),
-            b: T.Tensor((1024,), "float32"),
-            c: T.Tensor((1024,), "float32"),
-        ):
-            with T.Kernel(16) as bx:
-                a_ub = T.alloc_shared((64,), "float32")
-                b_ub = T.alloc_shared((64,), "float32")
-                c_ub = T.alloc_shared((64,), "float32")
-                base = bx * 64
-                T.copy(a[base : base + 64], a_ub)
-                T.copy(b[base : base + 64], b_ub)
-                with T.SimdVF():
-                    mask = T.simd.pset(32)
-                    left = T.simd.vld(a_ub[0])
-                    right = T.simd.vld(b_ub[0])
-                    result = T.simd.vadd(left, right, mask)
-                    T.simd.vsts(c_ub[0], result, mask)
-                T.copy(c_ub, c[base : base + 64])
-
         kernel = tilelang.compile(
-            add, target=args.target, out_idx=None, execution_backend="tvm_ffi"
+            tilelang_add, target=args.target, out_idx=None, execution_backend="tvm_ffi"
         )
         kernel(x, y, out)
         (folder / "frontend.py").write_text(Path(__file__).read_text())

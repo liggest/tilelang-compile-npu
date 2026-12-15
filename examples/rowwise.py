@@ -1,4 +1,4 @@
-"""Compile a last-axis sum, RMSNorm, or stable softmax on NPU."""
+"""Compile a last-axis reduction, RMSNorm, softmax or log-softmax on NPU."""
 
 import argparse
 
@@ -9,6 +9,14 @@ import tilelang_compile_npu as tlcn
 
 def row_sum(x):
     return x.float().sum(dim=-1)
+
+
+def row_min(x):
+    return x.float().amin(dim=-1)
+
+
+def log_softmax(x):
+    return torch.log_softmax(x.float(), dim=-1).to(x.dtype)
 
 
 def rmsnorm(x, weight):
@@ -24,7 +32,13 @@ def stable_softmax(x):
 
 
 def main():
-    models = {"sum": row_sum, "rmsnorm": rmsnorm, "softmax": stable_softmax}
+    models = {
+        "sum": row_sum,
+        "amin": row_min,
+        "rmsnorm": rmsnorm,
+        "softmax": stable_softmax,
+        "log-softmax": log_softmax,
+    }
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--op", choices=models, required=True)
     parser.add_argument("--target", choices=("ascend", "pto"), default="ascend")

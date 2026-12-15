@@ -34,7 +34,7 @@ def main():
             fullgraph=True,
         )
         output = compiled_add(a, b)
-        torch.testing.assert_close(output.cpu(), (a + b).cpu(), rtol=1e-5, atol=1e-6)
+        torch.testing.assert_close(output.cpu(), add(a, b).cpu(), rtol=1e-5, atol=1e-6)
 
     print(f"PASS: target={args.target}, numel={args.numel}")
 
