@@ -75,8 +75,10 @@ def test_tensor_index_with_broadcast_indices_and_pointwise_consumer(target):
 
 @pytest.mark.npu
 @pytest.mark.parametrize("target", ["ascend", "pto"])
-@pytest.mark.parametrize("reuse", [False, True])
-def test_tensor_index_followed_by_concat(target, reuse):
+@pytest.mark.parametrize(
+    "reuse,padding", [(False, False), (True, False), (False, True)]
+)
+def test_tensor_index_followed_by_concat(target, reuse, padding):
     def model(left, x, first, last):
         gathered = x[:, first, last]
         joined = torch.cat((left, gathered), dim=-1)
@@ -95,7 +97,10 @@ def test_tensor_index_followed_by_concat(target, reuse):
         dynamic=False,
         options={"npu_backend": "tilelang", "tilelang_options": {"target": target}},
     )
-    with torch.inference_mode(), config.patch(force_disable_caches=True):
+    with (
+        torch.inference_mode(),
+        config.patch(force_disable_caches=True, comprehensive_padding=padding),
+    ):
         actual, (wrapper,) = run_and_get_code(compiled, *inputs)
         torch.testing.assert_close(actual, model(*inputs), rtol=0, atol=0)
         # These remain runtime tensor arguments after the first compilation.
@@ -104,7 +109,8 @@ def test_tensor_index_followed_by_concat(target, reuse):
             torch.testing.assert_close(
                 compiled(*inputs), model(*inputs), rtol=0, atol=0
             )
-    assert ("torch.ops.aten.index.Tensor(" in wrapper) == reuse
-    assert ("torch.ops.aten.cat.default(" in wrapper) == reuse
-    assert ("T.device_assert(" in wrapper) != reuse
-    assert ("tl_gather_concat_" in wrapper) != reuse
+    native = reuse or padding
+    assert ("torch.ops.aten.index.Tensor(" in wrapper) == native
+    assert ("torch.ops.aten.cat.default(" in wrapper) == native
+    assert ("T.device_assert(" in wrapper) != native
+    assert ("tl_gather_concat_" in wrapper) != native

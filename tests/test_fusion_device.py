@@ -64,7 +64,10 @@ def run_observed(fn, inputs, target, tmp_path):
         kernels.append(
             {
                 "arguments": kernel.call_args,
-                "loaded_inputs": dict(kernel.loaded),
+                "loaded_inputs": [
+                    {"name": name, "access": access, "tile": tile, "value": value}
+                    for (name, access), (tile, value) in kernel.loaded.items()
+                ],
                 "local_values": dict(kernel.values),
                 "removed": sorted(kernel.removed_buffers),
             }
@@ -111,7 +114,9 @@ def run_observed(fn, inputs, target, tmp_path):
     for index, source in enumerate(wrappers):
         (tmp_path / f"wrapper_{index}.py").write_text(source)
     (tmp_path / "nodes.json").write_text(json.dumps(records, indent=2))
-    (tmp_path / "local_values.json").write_text(json.dumps(kernels, indent=2))
+    (tmp_path / "local_values.json").write_text(
+        json.dumps(kernels, indent=2, default=str)
+    )
     return before[0], records, wrappers
 
 

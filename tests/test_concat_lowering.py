@@ -81,7 +81,10 @@ def test_concat_producers_write_into_shared_storage(
     tlcn.install()
     a = torch.randn(rows, left_width, device="npu")
     b = torch.randn(rows, right_width, device="npu")
-    with config.patch(force_disable_caches=True), torch.inference_mode():
+    with (
+        config.patch(force_disable_caches=True, comprehensive_padding=False),
+        torch.inference_mode(),
+    ):
         expected = model(a, b)
         compiled = torch.compile(
             model,
@@ -106,7 +109,10 @@ def test_concat_narrow_bias_producer_with_consumer(target):
     left = torch.randn(257, 16, device="npu")
     bias = torch.randn(16, device="npu")
     right = torch.randn(257, 17, device="npu")
-    with config.patch(force_disable_caches=True), torch.inference_mode():
+    with (
+        config.patch(force_disable_caches=True, comprehensive_padding=False),
+        torch.inference_mode(),
+    ):
         expected = model(left, bias, right)
         compiled = torch.compile(
             model,

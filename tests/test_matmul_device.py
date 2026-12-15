@@ -148,7 +148,12 @@ def test_scaled_rhs_transpose_reuses_vector_output_in_cube(target, tmp_path):
 
         return launch
 
-    with patch.object(compiler, "compile_kernel", side_effect=observe):
+    # Check storage reuse across two launches. With prologue fusion the
+    # scaled weight can stay on chip and there is no intermediate to inspect.
+    with (
+        config.patch(prologue_fusion=False),
+        patch.object(compiler, "compile_kernel", side_effect=observe),
+    ):
         output, (wrapper,) = run_and_get_code(
             compile_mm(scale_then_transpose_mm, target),
             x.npu(),
