@@ -97,20 +97,23 @@ python -m pytest -q -m npu
 | 目录 | 用途 |
 | --- | --- |
 | [src/tilelang_compile_npu/](src/tilelang_compile_npu/) | 后端注册、Inductor 调度、TileLang 代码生成和调用代码生成 |
-| [examples/](examples/README.md) | 逐元素计算、按行归约、矩阵乘和独立 kernel 检查 |
+| [examples/](examples/README.md) | 逐元素计算、按行归约、EmbeddingBag、矩阵乘和独立 kernel 检查 |
 | [tests/](tests/) | 代码生成、后端集成和 NPU 测试 |
 | [benchmarks/](benchmarks/README.md) | 样例模型、逐元素和融合套件的四后端性能对照，可导出 NPU trace |
 | [scripts/](scripts/README.md) | 环境准备、依赖检查和编译器适配 |
 
 ## 实现状态与限制
 
-- 支持固定输入形状的 FP32、FP16、BF16 逐元素推理，包括 add、sub、mul、ReLU 及组合表达式。输入须连续存储，且 `storage_offset() == 0`。
+- 支持固定输入形状的 FP32、FP16、BF16 逐元素推理，包括算术、neg、sqrt、log、ReLU 和 SiLU 等组合表达式。输入须连续存储，且 `storage_offset() == 0`。
+- 支持比较、where、isnan、isinf、布尔张量读写和逻辑运算。`&`、`|`、`^`、`~` 仅支持布尔操作数。
 - 支持 Python 数值常量、零维 Tensor 和末维一维 bias 广播；支持空输出和不足一个 tile 的尾块。
 - 支持同形状逐元素计算链的融合、多输出，并可消除不再需要的中间 buffer。
-- 支持连续二维输入上宽度 2 至 256 的末轴 FP32 求和、RMSNorm 和稳定 softmax，可在一个 kernel 中完成同行计算。
-- 支持部分静态 FP16、BF16、FP32 `mm`，左矩阵连续，右矩阵连续或由连续权重转置。模板范围外的矩阵乘由 PyTorch/torch_npu 执行。
+- 支持连续二维输入上宽度 2 至 256 的末轴 FP32 求和、最大值和最小值归约，可融合 RMSNorm、softmax 和 log_softmax 的同行计算。
+- EmbeddingBag 支持只读取主输出的 FP32 无加权 `sum`。要求一维索引和 offsets 同为 int32 或同为 int64，支持变长和空袋。其他模式、指定 padding 行、逐样本加权和读取辅助输出等情形保留原生调用。
+- 支持部分静态 FP16、BF16、FP32 `mm`，左矩阵连续，右矩阵连续或由连续权重转置。`mm` 和 `addmm` 均支持非对齐 K。输入缩放等序幕融合仍要求 K 为 32 的倍数，其他 K 可分开计算。模板范围外的矩阵乘由 PyTorch/torch_npu 执行。
+- `bmm` 支持非对齐 K 和右矩阵末两维转置。常规矩阵使用 Cube，大批量的极小 FP32 矩阵可走 SIMT。要求批次连续、零偏移，M 和 N 满足模板分块条件。
 - FP16 和 BF16 矩阵乘可以融合输入缩放、输出 bias、逐行缩放、残差和 ReLU。符合模板条件的 `addmm` 也支持非默认的 `alpha` 和 `beta`。[矩阵乘融合示例](examples/README.md#cube-与-vector-融合)
-- `ascend` 和 `pto` 的 Cube `mm` 共用 L0C→GM 直接写回。TileLang 0.1.16 的 PTO 代码生成会拒绝从 FP32 累加器直接写回 FP16 输出（`quant_pre=1`），直接写回 BF16 输出可正常生成代码。见 [TileLang #4132](https://github.com/tile-ai/tilelang/issues/4132)。
+- `ascend` 和 `pto` 的独立 Cube `mm` 和 `bmm` 共用 L0C→GM 直接写回。TileLang 0.1.16 的 PTO 代码生成会拒绝从 FP32 累加器直接写回 FP16 输出（`quant_pre=1`），直接写回 BF16 输出可正常生成代码。见 [TileLang #4132](https://github.com/tile-ai/tilelang/issues/4132)。
 - 当前范围限于静态推理。任意广播、通用非连续布局、其它 dtype 和更通用的归约在编译时可能报告不支持。
 - NPU 图捕获（NPUGraph）、跨设备输入和其它 TileLang 调用方式尚未验证。接入使用了 PyTorch/torch_npu 的内部接口，升级这些依赖后需要重新验证。
 
