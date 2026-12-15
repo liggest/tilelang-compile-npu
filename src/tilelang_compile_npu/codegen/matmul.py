@@ -1,4 +1,4 @@
-"""Plan a static dense matrix multiply and emit its TileLang Cube source."""
+"""Plan a static dense matrix multiply and emit its TileLang source."""
 
 from __future__ import annotations
 
@@ -28,6 +28,7 @@ class MatmulPlan:
     tile_k: int
     blocks: int
     batch: int | None = None
+    simt_threads: int | None = None
 
     def matrix_shape(self, rows: int, cols: int) -> tuple[int, ...]:
         return (rows, cols) if self.batch is None else (self.batch, rows, cols)
@@ -64,6 +65,7 @@ def plan_matmul(
     rhs_stride: Sequence[int],
     dtype: torch.dtype,
     max_blocks: int,
+    max_vector_blocks: int = 0,
     lhs_offset: int = 0,
     rhs_offset: int = 0,
 ) -> MatmulPlan | None:
@@ -87,6 +89,7 @@ def plan_matmul(
         lhs_offset,
         rhs_offset,
         max_blocks,
+        max_vector_blocks,
     )
     if not all(isinstance(value, (int, sympy.Integer)) for value in metadata):
         return None
@@ -134,6 +137,21 @@ def plan_matmul(
         # and MAD can use an effective K smaller than the physical tile.
         tile_k = min(256, ceildiv(k, 16) * 16)
     tiles = max(1, m // tile_m) * max(1, n // tile_n)
+    blocks = min((batch or 1) * tiles, int(max_blocks))
+    simt_threads = None
+    # For many tiny products the cost of staging a padded Cube tile dominates.
+    # Use independent short dot products at <= 1/8 output tile utilization,
+    # once each Cube core would otherwise process at least 16 matrices.
+    if (
+        batch is not None
+        and max_vector_blocks > 0
+        and dtype == torch.float32
+        and batch >= 16 * max_blocks
+        and m * n <= 32
+        and k <= 16
+    ):
+        simt_threads = 512
+        blocks = min(ceildiv(batch * m * n, simt_threads), int(max_vector_blocks))
     return MatmulPlan(
         m,
         n,
@@ -143,8 +161,9 @@ def plan_matmul(
         tile_m,
         tile_n,
         tile_k,
-        min((batch or 1) * tiles, int(max_blocks)),
+        blocks,
         batch,
+        simt_threads,
     )
 
 
@@ -304,10 +323,34 @@ def _parameter(name, shape, dtype):
     return f'{name}: T.Tensor({shape}, "{FLOAT_DTYPES[dtype]}")'
 
 
+def _emit_simt_bmm(source, plan):
+    """Assign one FP32 output to each lane, including the last partial tile."""
+    threads, blocks = plan.simt_threads, plan.blocks
+    size = plan.batch * plan.m * plan.n
+    tiles = ceildiv(size, threads)
+    rhs = "col, k" if plan.rhs_transposed else "k, col"
+    with source.indent():
+        source.splice(f"""
+            with T.Kernel({blocks}) as block:
+                for tile in T.serial(({tiles + blocks - 1} - block) // {blocks}):
+                    with T.SimtVF(threads={threads}):
+                        for lane in T.Parallel({threads}):
+                            index = (tile * {blocks} + block) * {threads} + lane
+                            if index < {size}:
+                                batch = index // {plan.m * plan.n}
+                                row = index // {plan.n} % {plan.m}
+                                col = index % {plan.n}
+                                acc = T.alloc_var("float32", init=0.0)
+                                for k in T.unroll({plan.k}):
+                                    acc += A[batch, row, k] * B[batch, {rhs}]
+                                C[batch, row, col] = acc
+        """)
+
+
 def matmul_source(
     plan: MatmulPlan, *, params=None, prologues=None, epilogue=None
 ) -> str:
-    """Emit one Cube kernel with optional Vector stages before and after MAD."""
+    """Emit a tiny batched dot product or a Cube kernel with optional Vector stages."""
     tm, tn, tk = plan.tile_m, plan.tile_n, plan.tile_k
     valid_m = min(plan.m, tm)
     valid_n = min(plan.n, tn)
@@ -322,7 +365,6 @@ def matmul_source(
     tiles_m = max(1, plan.m // tm)
     tile_count = (plan.batch or 1) * tiles_m * tiles_n
     batch_index = "batch, " if plan.batch is not None else ""
-    rounds, tail = divmod(tile_count, blocks)
     if params is None:
         params = [
             _parameter("A", plan.matrix_shape(plan.m, plan.k), plan.dtype),
@@ -338,6 +380,10 @@ def matmul_source(
         @T.prim_func
         def main({", ".join(params)}):
     """)
+    if plan.simt_threads is not None:
+        _emit_simt_bmm(source, plan)
+        return source.getvalue()
+    rounds, tail = divmod(tile_count, blocks)
     launch = (
         f"T.MixedKernel({blocks}) as (bx, sid)"
         if mixed
@@ -350,6 +396,14 @@ def matmul_source(
     if epilogue and short_rows:
         gemm_rows = f"[:{epilogue.cube_rows}, :]"
     steps = ceildiv(plan.k, tk)
+    # With one K tile, overlap independent BMM outputs across iterations.
+    # Reserve two copies of each operand in the 64 KiB L0A and L0B buffers.
+    pipeline_tiles = (
+        plan.batch is not None
+        and steps == 1
+        and tile_count >= 2 * blocks
+        and 2 * max(tm, tn) * tk * plan.dtype.itemsize <= 64 * 1024
+    )
     k_width = tk
     lhs_l1, rhs_l1 = short_rows, short_rhs
     lhs_mad, rhs_mad = gemm_rows, ""
@@ -380,33 +434,44 @@ def matmul_source(
                 source.splice(prologue.allocations)
             if epilogue:
                 source.splice(epilogue.allocations)
-            # All three mixed subcores need identical trip counts. A partial
-            # round branch obscures disjoint Vector stores from AutoSchedule.
+            # Mixed subcores need identical trip counts. Keep the pipelined
+            # tile loop free of branches and inner loops for AutoSchedule.
+            guard_tile = not (mixed or pipeline_tiles)
             round_bound = (
                 f"({tile_count + blocks - 1} - bx) // {blocks}"
-                if mixed and tail
+                if not guard_tile and tail
                 else rounds + bool(tail)
             )
-            source.writeline(f"for iteration in T.serial({round_bound}):")
+            tile_loop = f"T.serial({round_bound})"
+            if pipeline_tiles:
+                source.writeline(
+                    "T.annotate_buffer_versions({a_l1: 2, b_l1: 2, a_l0: 2, b_l0: 2, acc: 2})"
+                )
+                tile_loop = f"T.Pipelined({round_bound}, num_stages=2)"
+            source.writeline(f"for iteration in {tile_loop}:")
             with source.indent():
                 source.writeline(f"tile = iteration * {blocks} + bx")
-                if not mixed:
+                if guard_tile:
                     source.writeline(f"if tile < {tile_count}:")
-                with source.indent(0 if mixed else 1):
+                with source.indent(int(guard_tile)):
                     if plan.batch is not None:
                         source.writeline(f"batch = tile // {tiles_m * tiles_n}")
                         source.writeline(f"row = tile // {tiles_n} % {tiles_m} * {tm}")
                     else:
                         source.writeline(f"row = tile // {tiles_n} * {tm}")
                     source.writeline(f"col = tile % {tiles_n} * {tn}")
-                    k_loop = (
-                        f"T.Pipelined({steps}, num_stages=1)"
-                        if prologues
-                        else f"T.serial({steps})"
-                    )
-                    source.writeline(f"for step in {k_loop}:")
-                    with source.indent():
-                        source.writeline(f"kk = step * {tk}")
+                    if not pipeline_tiles:
+                        k_loop = (
+                            f"T.Pipelined({steps}, num_stages=1)"
+                            if prologues
+                            else f"T.serial({steps})"
+                        )
+                        source.writeline(f"for step in {k_loop}:")
+                    with source.indent(0 if pipeline_tiles else 1):
+                        source.writeline(
+                            "kk = 0" if pipeline_tiles else f"kk = step * {tk}"
+                        )
+                        clear = "True" if pipeline_tiles else "step == 0"
                         if steps > 1 and plan.k % tk:
                             source.writeline(f"valid_k = T.min({plan.k} - kk, {tk})")
                         for prologue in prologues.values():
@@ -431,7 +496,7 @@ def matmul_source(
                         source.splice(f"""
                             T.copy(a_l1{copy_rows}, a_l0{copy_rows})
                             T.copy(b_l1, b_l0)
-                            T.gemm(a_l0{lhs_mad}, b_l0{rhs_mad}, acc{gemm_rows}, transpose_B={b_transposed}, clear_accum=step == 0)
+                            T.gemm(a_l0{lhs_mad}, b_l0{rhs_mad}, acc{gemm_rows}, transpose_B={b_transposed}, clear_accum={clear})
                         """)
                     if epilogue:
                         epilogue.emit_tile(source)

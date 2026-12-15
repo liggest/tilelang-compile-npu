@@ -1,4 +1,4 @@
-"""Lower supported NPU matrix multiplies to a Cube template."""
+"""Lower supported NPU matrix multiplies to TileLang templates."""
 
 import math
 from ctypes import c_float
@@ -152,13 +152,15 @@ def matmul_template(a, b, *, bias=None, alpha=1, beta=1):
     ):
         return None
 
+    properties = torch.npu.get_device_properties(device.index)
     plan = plan_matmul(
         a_layout.size,
         b_layout.size,
         lhs_stride=a_layout.stride,
         rhs_stride=b_layout.stride,
         dtype=dtype,
-        max_blocks=torch.npu.get_device_properties(device.index).cube_core_num,
+        max_blocks=properties.cube_core_num,
+        max_vector_blocks=properties.vector_core_num if len(a_layout.size) == 3 else 0,
         lhs_offset=a_layout.offset,
         rhs_offset=b_layout.offset,
     )

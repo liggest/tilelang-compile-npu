@@ -1,4 +1,4 @@
-"""Batched Cube scheduling, 3D storage views and native BMM fallbacks."""
+"""Batched Cube and SIMT scheduling, 3D storage views and native fallbacks."""
 
 import re
 from functools import partial
@@ -40,6 +40,20 @@ def test_bmm_keeps_shared_storage_and_batch_dimension(offline_codegen):
     assert "T.copy(acc[:7, :7], C[batch," in source
 
 
+@pytest.mark.parametrize(
+    "k,n,pipelined",
+    [(13, 32, True), (128, 64, True), (129, 64, False), (257, 16, False)],
+)
+def test_bmm_pipeline_requires_one_k_tile_and_room_in_l0(
+    offline_codegen, k, n, pipelined
+):
+    args = (torch.empty(61, 8, k), torch.empty(61, k, n))
+    ((_, source),) = wrapper_kernels(offline_codegen(torch.bmm, args, "ascend")).items()
+    assert ("T.Pipelined((88 - bx) // 28, num_stages=2)" in source) == pipelined
+    assert ("T.annotate_buffer_versions" in source) == pipelined
+    assert ("for step in " in source) != pipelined
+
+
 def test_bmm_keeps_2d_fusion_stages_separate(offline_codegen):
     def fn(x, y):
         return torch.bmm(x * 0.5, y.transpose(1, 2)).relu()
@@ -49,6 +63,24 @@ def test_bmm_keeps_2d_fusion_stages_separate(offline_codegen):
     assert len(kernels) == 3
     assert sum("T.gemm(" in source for source in kernels.values()) == 1
     assert all("T.MixedKernel(" not in source for source in kernels.values())
+
+
+@pytest.mark.parametrize(
+    "batch,m,k,n,simt",
+    [
+        (1024, 4, 13, 7, True),
+        (256, 4, 13, 7, False),
+        (1024, 8, 16, 8, False),
+        (1024, 4, 17, 7, False),
+    ],
+)
+def test_simt_bmm_requires_many_short_underfilled_products(
+    offline_codegen, batch, m, k, n, simt
+):
+    args = (torch.empty(batch, m, k), torch.empty(batch, k, n))
+    ((_, source),) = wrapper_kernels(offline_codegen(torch.bmm, args, "pto")).items()
+    assert ("T.SimtVF(" in source) == simt
+    assert ("T.gemm(" in source) != simt
 
 
 @pytest.mark.parametrize("case", ["batch-stride", "offset"])
@@ -69,21 +101,29 @@ def test_bmm_fallback(offline_codegen, case):
 @pytest.mark.npu
 @pytest.mark.parametrize("target", ["ascend", "pto"])
 @pytest.mark.parametrize(
-    "batch,m,k,n,layout,dtype",
+    "batch,m,k,n,layout,dtype,kernel",
     [
-        (2, 8, 64, 32, "dense", torch.float32),
-        (256, 5, 16, 5, "gram", torch.float32),
-        (37, 9, 48, 7, "dense", torch.float32),
-        (3, 48, 48, 80, "transposed", torch.bfloat16),
-        (5, 7, 1, 5, "dense", torch.float32),
-        (5, 7, 2, 5, "dense", torch.float32),
-        (3, 11, 13, 32, "dense", torch.float16),
-        (7, 8, 95, 32, "transposed", torch.bfloat16),
-        (5, 11, 511, 7, "transposed", torch.float32),
-        (3, 8, 513, 32, "dense", torch.float32),
+        (2, 8, 64, 32, "dense", torch.float32, "cube"),
+        (256, 5, 16, 5, "gram", torch.float32, "cube"),
+        (1024, 5, 16, 5, "gram", torch.float32, "simt"),
+        (1025, 4, 13, 7, "dense", torch.float32, "simt"),
+        (2049, 5, 9, 4, "transposed", torch.float32, "simt"),
+        (61, 8, 13, 32, "dense", torch.float32, "cube"),
+        (64, 16, 128, 64, "transposed", torch.float32, "cube"),
+        (65, 7, 95, 32, "transposed", torch.bfloat16, "cube"),
+        (5, 48, 31, 80, "dense", torch.float16, "cube"),
+        (5, 48, 63, 80, "transposed", torch.float32, "cube"),
+        (37, 9, 48, 7, "dense", torch.float32, "cube"),
+        (3, 48, 48, 80, "transposed", torch.bfloat16, "cube"),
+        (5, 7, 1, 5, "dense", torch.float32, "mul"),
+        (5, 7, 2, 5, "dense", torch.float32, "cube"),
+        (3, 11, 13, 32, "dense", torch.float16, "cube"),
+        (7, 8, 95, 32, "transposed", torch.bfloat16, "cube"),
+        (5, 11, 511, 7, "transposed", torch.float32, "cube"),
+        (3, 8, 513, 32, "dense", torch.float32, "cube"),
     ],
 )
-def test_compiled_bmm(batch, m, k, n, layout, dtype, target):
+def test_compiled_bmm(batch, m, k, n, layout, dtype, kernel, target):
     tlcn.install()
     rng = torch.Generator().manual_seed(87)
 
@@ -116,9 +156,11 @@ def test_compiled_bmm(batch, m, k, n, layout, dtype, target):
                 compiled, *(arg.npu() for arg in args)
             )
     ((name, source),) = wrapper_kernels(wrapper).items()
-    if k == 1:
+    if kernel == "mul":
         # Inductor decomposes the outer product into a broadcast multiply.
         assert name.startswith("tl_mul_")
+    elif kernel == "simt":
+        assert name.startswith("tl_bmm_") and "T.SimtVF(" in source
     else:
         assert name.startswith("tl_bmm_") and "T.gemm(" in source
     assert result.is_contiguous()
