@@ -1,4 +1,4 @@
-"""Lower dense inference embedding bags with an unweighted sum and no padding."""
+"""Lower unweighted sum and mean for dense inference embedding bags."""
 
 import operator
 from functools import partial
@@ -8,6 +8,7 @@ from torch._inductor import ir
 from torch._inductor.virtualized import V
 
 from ..codegen.embedding_bag import embedding_bag_source
+from ..codegen.indexing import FLOAT_DTYPES
 from .indexing import _contiguous_shape, _storage_buffer
 
 _BAG_OPS = (
@@ -18,12 +19,13 @@ _BAG_OPS = (
 
 class EmbeddingBagBuffer(ir.ExternKernelOut):
     def __init__(
-        self, weight, indices, offsets, shape, count, bags, include_last_offset
+        self, weight, indices, offsets, shape, count, bags, include_last_offset, mode
     ):
         self.table_shape = shape
         self.count = count
         self.bags = bags
         self.include_last_offset = include_last_offset
+        self.mode = mode
         super().__init__(
             ir.FixedLayout(weight.get_device(), weight.get_dtype(), [bags, shape[1]]),
             [weight, indices, offsets],
@@ -33,14 +35,16 @@ class EmbeddingBagBuffer(ir.ExternKernelOut):
         device = self.get_device()
         backend = V.graph.scheduler.get_backend(device)
         cores = torch.npu.get_device_properties(device.index).vector_core_num
-        dtype = "int64" if self.inputs[1].get_dtype() == torch.int64 else "int32"
+        index_dtype = "int64" if self.inputs[1].get_dtype() == torch.int64 else "int32"
         source = embedding_bag_source(
             self.table_shape,
             self.count,
             self.bags,
-            dtype,
+            index_dtype,
             self.include_last_offset,
             cores,
+            dtype=FLOAT_DTYPES[self.get_dtype()],
+            mode=self.mode,
         )
         args = [tensor.codegen_reference() for tensor in self.inputs]
         wrapper.generate_tilelang_call(
@@ -64,12 +68,12 @@ def _try_embedding_bag(
     padding_idx=-1,
 ):
     if (
-        mode != 0
+        mode not in (0, 1)
         or scale_grad_by_freq
         or sparse
         or per_sample_weights is not None
         or padding_idx != -1
-        or weight.get_dtype() != torch.float32
+        or weight.get_dtype() not in FLOAT_DTYPES
         or indices.get_dtype() not in (torch.int32, torch.int64)
         or indices.get_dtype() != offsets.get_dtype()
         or not weight.get_device() == indices.get_device() == offsets.get_device()
@@ -77,7 +81,7 @@ def _try_embedding_bag(
     ):
         return None
     # The auxiliary ATen results have backend-specific semantics. Leave the
-    # entire op native unless every consumer reads only the summed embeddings.
+    # entire op native unless every consumer reads only the pooled embeddings.
     node = V.graph.current_node
     if (
         node is None
@@ -114,7 +118,7 @@ def _try_embedding_bag(
         layout = tensor.get_layout()
         if isinstance(layout, ir.FlexibleLayout):
             tensor.freeze_layout_with_exact_strides(layout.stride)
-    output = EmbeddingBagBuffer(*inputs, shape, count, bags, include_last_offset)
+    output = EmbeddingBagBuffer(*inputs, shape, count, bags, include_last_offset, mode)
     return ir.TensorBox.create(output), None, None, None
 
 

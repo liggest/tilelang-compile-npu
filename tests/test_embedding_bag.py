@@ -1,4 +1,4 @@
-"""Check the segmented sum path and its boundary with native EmbeddingBag."""
+"""Check segmented sum and mean and their boundary with native EmbeddingBag."""
 
 from types import SimpleNamespace
 
@@ -37,8 +37,9 @@ def test_embedding_bag_preserves_cpu_and_unsupported_arguments(monkeypatch):
         args = (npu, npu, npu)
         assert active[op](cpu, cpu, cpu) == ("cpu", (cpu, cpu, cpu))
         for kwargs in (
-            {"mode": 1},
             {"mode": 2},
+            {"scale_grad_by_freq": True},
+            {"sparse": True},
             {"per_sample_weights": npu},
             {"padding_idx": 1},
         ):
@@ -89,6 +90,79 @@ def test_embedding_bag_segmented_sum(target, width, dtype, include_last):
             offsets.copy_(torch.tensor([0, 0, 2, 2, 7], dtype=dtype, device="npu"))
             indices.copy_(indices.roll(1))
             torch.testing.assert_close(compiled(*args), model(*args), rtol=0, atol=0)
+
+
+@pytest.mark.npu
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+@pytest.mark.parametrize(
+    "op,mode,dtype,width,index_dtype,include_last",
+    [
+        ("_embedding_bag", 0, torch.float16, 13, torch.int64, False),
+        ("_embedding_bag_forward_only", 0, torch.bfloat16, 65, torch.int32, True),
+        ("_embedding_bag", 1, torch.float16, 65, torch.int32, True),
+        ("_embedding_bag_forward_only", 1, torch.bfloat16, 13, torch.int64, False),
+        ("functional", 1, torch.float32, 1, torch.int64, True),
+    ],
+)
+def test_embedding_bag_pooling(
+    target, op, mode, dtype, width, index_dtype, include_last
+):
+    def model(weight, indices, offsets):
+        if op == "functional":
+            # The high-level API defaults to mean, ATen defaults to sum.
+            return torch.nn.functional.embedding_bag(
+                indices, weight, offsets, include_last_offset=include_last
+            )
+        return getattr(torch.ops.aten, op).default(
+            weight, indices, offsets, mode=mode, include_last_offset=include_last
+        )[0]
+
+    weight = torch.randn(
+        17, width, dtype=dtype, generator=torch.Generator().manual_seed(42)
+    )
+    # The first bag loses the unit term if accumulated in FP16 or BF16.
+    weight[:3, 0] = torch.tensor([2048, 1, -2048], dtype=dtype)
+    indices = torch.tensor([0, 1, 2, 5, 5, 9, 3, 4], dtype=index_dtype, device="npu")
+    offsets = torch.tensor([0, 3, 3, 5, 8], dtype=index_dtype, device="npu")
+    args = (weight.npu(), indices, offsets)
+    compiled = _compile(model, target)
+    with torch.inference_mode(), config.patch(force_disable_caches=True):
+        actual, (wrapper,) = run_and_get_code(compiled, *args)
+        assert "tl_embedding_bag_" in wrapper
+        assert "torch.ops.aten._embedding_bag" not in wrapper
+        torch.testing.assert_close(actual, model(*args))
+        torch.testing.assert_close(actual[1], torch.zeros_like(actual[1]))
+        assert (
+            actual[0, 0].item()
+            == torch.tensor(1 / 3 if mode else 1, dtype=dtype).item()
+        )
+        with torch.compiler.set_stance("fail_on_recompile"):
+            offsets.copy_(
+                torch.tensor([0, 0, 2, 2, 6], dtype=index_dtype, device="npu")
+            )
+            indices.copy_(indices.roll(1))
+            torch.testing.assert_close(compiled(*args), model(*args))
+
+
+@pytest.mark.npu
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+def test_embedding_bag_module_mean_with_multiple_consumers(target):
+    bag = torch.nn.EmbeddingBag(17, 13, device="npu", dtype=torch.float16).eval()
+
+    def model(indices, offsets):
+        pooled = bag(indices, offsets)
+        return pooled, (pooled.float() + 0.25).relu()
+
+    args = (
+        torch.tensor([1, 2, 3, 3, 5, 6], device="npu"),
+        torch.tensor([0, 0, 2, 5], device="npu"),
+    )
+    compiled = _compile(model, target)
+    with torch.inference_mode(), config.patch(force_disable_caches=True):
+        actual, (wrapper,) = run_and_get_code(compiled, *args)
+        torch.testing.assert_close(actual, model(*args))
+        assert "tl_embedding_bag_" in wrapper
+        assert "torch.ops.aten._embedding_bag" not in wrapper
 
 
 @pytest.mark.npu
