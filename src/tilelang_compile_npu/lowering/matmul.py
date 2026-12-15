@@ -22,13 +22,19 @@ def register_matmul_lowerings():
     from torch_npu._inductor.lowering_patch import install_device_lowering_dispatch
 
     mm = torch.ops.aten.mm.default
+    bmm = torch.ops.aten.bmm.default
     addmm = torch.ops.aten.addmm.default
     native_mm = lowering.fallback_handler(mm, add_to_fallback_set=False)
+    native_bmm = lowering.fallback_handler(bmm, add_to_fallback_set=False)
     native_addmm = lowering.fallback_handler(addmm, add_to_fallback_set=False)
 
     def lower_mm(a, b):
         template = matmul_template(a, b)
         return native_mm(a, b) if template is None else template
+
+    def lower_bmm(a, b):
+        template = matmul_template(a, b)
+        return native_bmm(a, b) if template is None else template
 
     def lower_addmm(bias, a, b, *, alpha=1, beta=1):
         template = matmul_template(a, b, bias=bias, alpha=alpha, beta=beta)
@@ -37,15 +43,16 @@ def register_matmul_lowerings():
         return template
 
     lowering.lowerings[mm] = lower_mm
+    lowering.lowerings[bmm] = lower_bmm
     lowering.lowerings[addmm] = lower_addmm
     # torch_npu's dispatch keeps the CPU lowering while TileLang is active.
-    install_device_lowering_dispatch((mm, addmm))
+    install_device_lowering_dispatch((mm, bmm, addmm))
 
 
 class TileLangMatmulBuffer(ir.TemplateBuffer):
     def __init__(self, plan, device, inputs, *, prologue_inputs, addmm_scales):
         super().__init__(
-            layout=ir.FixedLayout(device, plan.dtype, [plan.m, plan.n]),
+            layout=ir.FixedLayout(device, plan.dtype, list(plan.output_shape)),
             inputs=inputs,
             make_kernel_render=None,
             allowed_prologue_inps=prologue_inputs or None,
@@ -189,6 +196,7 @@ def matmul_template(a, b, *, bias=None, alpha=1, beta=1):
                 and plan.tile_m >= 2 * CUBE_BLOCK
             )
         )
+        and plan.batch is None
         and plan.k % PROLOGUE_TILE == 0
         and a_storage.get_name() != b_storage.get_name()
     ):

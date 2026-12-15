@@ -19,6 +19,29 @@ from tilelang_compile_npu.compiler import compile_kernel
 from tilelang_compile_npu.lowering.matmul import TileLangMatmulBuffer, matmul_template
 
 
+def compile_cube(source, *args, dtype, target, **options):
+    """Exercise both targets and only xfail the known FP16 store limitation."""
+    from tilelang import tvm
+
+    try:
+        return compile_kernel(source, *args, target=target, **options)
+    except tvm.error.InternalError as error:
+        known_error = (
+            "PTO L0C-to-GM currently supports quant_pre 0 (no conversion) "
+            "or 16 (float32-to-bfloat16), got 1"
+        )
+        if (
+            target == "pto"
+            and dtype == torch.float16
+            and version("tilelang") == "0.1.16"
+            and str(error).strip().endswith(known_error)
+        ):
+            pytest.xfail(
+                "TileLang 0.1.16 rejects PTO FP32-to-FP16 L0C-to-GM stores (#4132)"
+            )
+        raise
+
+
 def make_plan(m, n, k, dtype, *, transpose_rhs, max_blocks=2):
     return plan_matmul(
         (m, k),
@@ -71,6 +94,7 @@ class CpuCube:
     Tensor = staticmethod(lambda shape, dtype: (shape, dtype))
     prim_func = staticmethod(lambda fn: fn)
     serial = staticmethod(range)
+    min = staticmethod(min)
 
     @staticmethod
     def alloc_l1(shape, dtype):
@@ -117,11 +141,17 @@ class CpuCube:
     ],
 )
 def test_generated_matmul_dataflow(dtype, m, n, k, transpose_rhs, tile_k):
+    check_cube_dataflow(dtype, m, n, k, transpose_rhs, tile_k)
+
+
+def check_cube_dataflow(dtype, m, n, k, transpose_rhs, tile_k, batch_shape=()):
     generator = torch.Generator().manual_seed(77)
-    a = (torch.randint(-83, 97, (m, k), generator=generator) / 256).to(dtype)
-    rhs_shape = (n, k) if transpose_rhs else (k, n)
+    a = (torch.randint(-83, 97, (*batch_shape, m, k), generator=generator) / 256).to(
+        dtype
+    )
+    rhs_shape = batch_shape + ((n, k) if transpose_rhs else (k, n))
     b_storage = (torch.randint(-61, 69, rhs_shape, generator=generator) / 256).to(dtype)
-    b = b_storage.t() if transpose_rhs else b_storage
+    b = b_storage.transpose(-1, -2) if transpose_rhs else b_storage
     plan = plan_matmul(
         a.shape,
         b.shape,
@@ -135,7 +165,7 @@ def test_generated_matmul_dataflow(dtype, m, n, k, transpose_rhs, tile_k):
     assert plan.rhs_storage_shape == rhs_shape
     assert plan.tile_k == tile_k
     assert plan.blocks <= 2
-    out = torch.full((m, n), float("nan"), dtype=dtype)
+    out = torch.full((*batch_shape, m, n), float("nan"), dtype=dtype)
     runtime = CpuCube(out)
     tree = ast.parse(matmul_source(plan))
     tree.body.pop(0)
@@ -178,7 +208,6 @@ def test_matmul_lowers_through_compiler_source_abi(
     monkeypatch, target, dtype, m, n, k, transpose_rhs
 ):
     import tilelang
-    from tilelang import tvm
     from tilelang.engine.lower import lower
 
     plan = make_plan(m, n, k, dtype, transpose_rhs=transpose_rhs)
@@ -206,23 +235,7 @@ def test_matmul_lowers_through_compiler_source_abi(
         ).kernel_source
 
     monkeypatch.setattr(tilelang, "compile", lower_source)
-    try:
-        code = compile_kernel(source, target=target)
-    except tvm.error.InternalError as error:
-        known_error = (
-            "PTO L0C-to-GM currently supports quant_pre 0 (no conversion) "
-            "or 16 (float32-to-bfloat16), got 1"
-        )
-        if (
-            target == "pto"
-            and dtype == torch.float16
-            and version("tilelang") == "0.1.16"
-            and str(error).strip().endswith(known_error)
-        ):
-            pytest.xfail(
-                "TileLang 0.1.16 rejects PTO FP32-to-FP16 L0C-to-GM stores (#4132)"
-            )
-        raise
+    code = compile_cube(source, dtype=dtype, target=target)
 
     if target == "ascend":
         assert "asc_mmad" in code

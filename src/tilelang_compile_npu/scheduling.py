@@ -28,7 +28,10 @@ _OP_LABELS = {"to_dtype": "cast", "truediv": "div"}
 def _kernel_operations(nodes):
     for node in nodes:
         if isinstance(node.node, TileLangMatmulBuffer):
-            yield "mm" if node.node.addmm_scales is None else "addmm"
+            if node.node.plan.batch is not None:
+                yield "bmm"
+            else:
+                yield "mm" if node.node.addmm_scales is None else "addmm"
             continue
 
         # The LoopBody is replayed by TileLang. Its FX origins can also include

@@ -1,10 +1,10 @@
 """End-to-end Cube matrix multiply on the caller's current NPU stream."""
 
-from importlib.metadata import version
 from unittest.mock import patch
 
 import pytest
 import torch
+from test_matmul import compile_cube
 from torch._inductor import config
 from torch._inductor.utils import run_and_get_code
 
@@ -58,8 +58,6 @@ def scale_then_transpose_mm(x, weight, scale):
     ],
 )
 def test_compiled_cube_mm(m, n, layout, dtype, target, tmp_path):
-    from tilelang import tvm
-
     rng = torch.Generator().manual_seed(81)
     a_cpu = (torch.randint(-63, 91, (m, 64), generator=rng) / 256).to(dtype)
     weight_shape = (64, n) if layout == "nn" else (n, 64)
@@ -68,7 +66,6 @@ def test_compiled_cube_mm(m, n, layout, dtype, target, tmp_path):
     expected = (a_cpu.float() @ expected_weight.float()).to(dtype)
     fn = transpose_mm if layout == "graph-transpose" else direct_mm
     compiled = compile_mm(fn, target)
-    actual_compile = compiler.compile_kernel
     launches = []
 
     def observe(source, *compile_args, **options):
@@ -79,23 +76,7 @@ def test_compiled_cube_mm(m, n, layout, dtype, target, tmp_path):
         assert "T.copy(acc" in source
         assert "T.MixedKernel(" not in source
         assert "T.SimdVF(" not in source
-        try:
-            kernel = actual_compile(source, *compile_args, **options)
-        except tvm.error.InternalError as error:
-            known_error = (
-                "PTO L0C-to-GM currently supports quant_pre 0 (no conversion) "
-                "or 16 (float32-to-bfloat16), got 1"
-            )
-            if (
-                target == "pto"
-                and dtype == torch.float16
-                and version("tilelang") == "0.1.16"
-                and str(error).strip().endswith(known_error)
-            ):
-                pytest.xfail(
-                    "TileLang 0.1.16 rejects PTO FP32-to-FP16 L0C-to-GM stores (#4132)"
-                )
-            raise
+        kernel = compile_cube(source, *compile_args, dtype=dtype, **options)
 
         def launch(left, right, output):
             launches.append((left, right, output, torch.npu.current_stream()))

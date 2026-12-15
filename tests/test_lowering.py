@@ -2,16 +2,17 @@
 
 from types import SimpleNamespace
 
+import pytest
 import torch
 from torch._inductor import lowering
 
 from tilelang_compile_npu.lowering import register_lowerings
 
 
-def test_mm_dispatch_preserves_cpu_lowering(monkeypatch):
+@pytest.mark.parametrize("mm", [torch.ops.aten.mm.default, torch.ops.aten.bmm.default])
+def test_mm_dispatch_preserves_cpu_lowering(monkeypatch, mm):
     from torch_npu._inductor.lowering_patch import capture_lowering_baseline
 
-    mm = torch.ops.aten.mm.default
     baseline = capture_lowering_baseline()
 
     def cpu_handler(left, right):

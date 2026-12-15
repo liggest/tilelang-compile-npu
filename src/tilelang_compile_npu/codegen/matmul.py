@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 import sympy
 import torch
 from torch._inductor import ir
-from torch._inductor.utils import IndentedBuffer
+from torch._inductor.utils import IndentedBuffer, ceildiv
 from torch._inductor.virtualized import V
 
 from .indexing import FLOAT_DTYPES
@@ -27,11 +27,21 @@ class MatmulPlan:
     tile_n: int
     tile_k: int
     blocks: int
+    batch: int | None = None
+
+    def matrix_shape(self, rows: int, cols: int) -> tuple[int, ...]:
+        return (rows, cols) if self.batch is None else (self.batch, rows, cols)
 
     @property
-    def rhs_storage_shape(self) -> tuple[int, int]:
+    def output_shape(self) -> tuple[int, ...]:
+        return self.matrix_shape(self.m, self.n)
+
+    @property
+    def rhs_storage_shape(self) -> tuple[int, ...]:
         """Shape of the contiguous RHS tensor passed to the generated kernel."""
-        return (self.n, self.k) if self.rhs_transposed else (self.k, self.n)
+        if self.rhs_transposed:
+            return self.matrix_shape(self.n, self.k)
+        return self.matrix_shape(self.k, self.n)
 
     @property
     def has_full_output_tiles(self) -> bool:
@@ -57,15 +67,16 @@ def plan_matmul(
     lhs_offset: int = 0,
     rhs_offset: int = 0,
 ) -> MatmulPlan | None:
-    """Select a template for logical A[M,K] @ B[K,N] with one common dtype.
+    """Select a template for A[..., M, K] @ B[..., K, N] with up to one batch axis.
 
     The caller checks that both inputs share a dtype and device and supplies
     the finalized layouts. A rejected layout can stay on Inductor's extern path.
     """
     if dtype not in FLOAT_DTYPES:
         return None
-    if any(
-        len(values) != 2 for values in (lhs_shape, rhs_shape, lhs_stride, rhs_stride)
+    rank = len(lhs_shape)
+    if rank not in (2, 3) or any(
+        len(values) != rank for values in (rhs_shape, lhs_stride, rhs_stride)
     ):
         return None
     metadata = (
@@ -82,19 +93,32 @@ def plan_matmul(
     if lhs_offset != 0 or rhs_offset != 0 or max_blocks <= 0:
         return None
 
-    m, k = map(int, lhs_shape)
-    rhs_k, n = map(int, rhs_shape)
-    if min(m, n, k) <= 0 or rhs_k != k or k % 16:
+    m, k = map(int, lhs_shape[-2:])
+    rhs_k, n = map(int, rhs_shape[-2:])
+    batch = None
+    if rank == 3:
+        # Reinterpret each input as consecutive dense matrices and keep
+        # flattened element addresses within the generated int32 indices.
+        batch = int(lhs_shape[0])
+        if (
+            batch <= 0
+            or rhs_shape[0] != batch
+            or lhs_stride[0] != m * k
+            or rhs_stride[0] != k * n
+            or batch * max(m * k, k * n, m * n) > torch.iinfo(torch.int32).max
+        ):
+            return None
+    if min(m, n, k) <= 0 or rhs_k != k or (batch is None and k % 16):
         return None
     # A narrow FP32 N tail can use one complete Cube tile and a cropped store.
     if n % 16 and (dtype != torch.float32 or n > 32):
         return None
     if m >= 16 and m % 16:
         return None
-    if tuple(lhs_stride) != (k, 1):
+    if tuple(lhs_stride[-2:]) != (k, 1):
         return None
-    rhs_transposed = tuple(rhs_stride) == (1, k)
-    if not rhs_transposed and tuple(rhs_stride) != (n, 1):
+    rhs_transposed = tuple(rhs_stride[-2:]) == (1, k)
+    if not rhs_transposed and tuple(rhs_stride[-2:]) != (n, 1):
         return None
 
     tile_m = 32 if m % 32 == 0 else 16
@@ -102,9 +126,13 @@ def plan_matmul(
         tile_n = 16 if n < 16 else 32
     else:
         tile_n = next(tile for tile in (64, 32, 16) if n % tile == 0)
-    # Each copy and MAD uses a full K tile. Take the largest aligned divisor
-    # up to the measured K256 limit so the loop covers K without a tail.
-    tile_k = next(tile for tile in (256, 128, 64, 32, 16) if k % tile == 0)
+    if batch is None:
+        # The 2D template and its optional fusion stages require full tiles.
+        tile_k = next(tile for tile in (256, 128, 64, 32, 16) if k % tile == 0)
+    else:
+        # Keep BMM storage aligned up to the K256 limit. The last transfer
+        # and MAD can use an effective K smaller than the physical tile.
+        tile_k = min(256, ceildiv(k, 16) * 16)
     tiles = max(1, m // tile_m) * max(1, n // tile_n)
     return MatmulPlan(
         m,
@@ -115,7 +143,8 @@ def plan_matmul(
         tile_m,
         tile_n,
         tile_k,
-        min(tiles, int(max_blocks)),
+        min((batch or 1) * tiles, int(max_blocks)),
+        batch,
     )
 
 
@@ -185,6 +214,8 @@ class MatmulKernel:
     ):
         plan = template.plan
         addmm_scales = template.addmm_scales
+        if plan.batch is not None and (prologue_nodes or epilogue_nodes):
+            raise NotImplementedError("TileLang matmul fusion requires 2D operands")
         if plan.dtype == torch.float32:
             if prologue_nodes and not plan.has_full_output_tiles:
                 raise NotImplementedError(
@@ -257,7 +288,7 @@ class MatmulKernel:
             self.removed_buffers.update(self.epilogue.removed_buffers)
         else:
             self.args.bind(
-                template.get_name(), (plan.m, plan.n), plan.dtype, parameter="C"
+                template.get_name(), plan.output_shape, plan.dtype, parameter="C"
             )
 
     def codegen(self):
@@ -288,13 +319,15 @@ def matmul_source(
     b_transposed = plan.rhs_transposed or 1 not in prologues
     b_shape = (tn, tk) if b_transposed else (tk, tn)
     tiles_n = max(1, plan.n // tn)
-    tile_count = max(1, plan.m // tm) * tiles_n
+    tiles_m = max(1, plan.m // tm)
+    tile_count = (plan.batch or 1) * tiles_m * tiles_n
+    batch_index = "batch, " if plan.batch is not None else ""
     rounds, tail = divmod(tile_count, blocks)
     if params is None:
         params = [
-            _parameter("A", (plan.m, plan.k), plan.dtype),
+            _parameter("A", plan.matrix_shape(plan.m, plan.k), plan.dtype),
             _parameter("B", plan.rhs_storage_shape, plan.dtype),
-            _parameter("C", (plan.m, plan.n), plan.dtype),
+            _parameter("C", plan.output_shape, plan.dtype),
         ]
 
     source = IndentedBuffer()
@@ -316,6 +349,18 @@ def matmul_source(
     gemm_rows = copy_rows
     if epilogue and short_rows:
         gemm_rows = f"[:{epilogue.cube_rows}, :]"
+    steps = ceildiv(plan.k, tk)
+    k_width = tk
+    lhs_l1, rhs_l1 = short_rows, short_rhs
+    lhs_mad, rhs_mad = gemm_rows, ""
+    if plan.k % tk:
+        # The L1-to-L0 copy uses the full aligned K. Restrict MAD to the
+        # initialized columns so neither input needs a separate zero fill.
+        k_width = plan.k if steps == 1 else "valid_k"
+        lhs_l1 = f"[:{valid_m}, :{k_width}]"
+        rhs_l1 = f"[:{valid_n}, :{k_width}]"
+        lhs_mad = f"[:{tm if full_precision else valid_m}, :{k_width}]"
+        rhs_mad = f"[:, :{k_width}]"
     output_region = short_rows
     if short_rhs:
         output_region = f"[:{valid_m}, :{valid_n}]"
@@ -348,11 +393,12 @@ def matmul_source(
                 if not mixed:
                     source.writeline(f"if tile < {tile_count}:")
                 with source.indent(0 if mixed else 1):
-                    source.splice(f"""
-                        row = tile // {tiles_n} * {tm}
-                        col = tile % {tiles_n} * {tn}
-                    """)
-                    steps = plan.k // tk
+                    if plan.batch is not None:
+                        source.writeline(f"batch = tile // {tiles_m * tiles_n}")
+                        source.writeline(f"row = tile // {tiles_n} % {tiles_m} * {tm}")
+                    else:
+                        source.writeline(f"row = tile // {tiles_n} * {tm}")
+                    source.writeline(f"col = tile % {tiles_n} * {tn}")
                     k_loop = (
                         f"T.Pipelined({steps}, num_stages=1)"
                         if prologues
@@ -361,34 +407,36 @@ def matmul_source(
                     source.writeline(f"for step in {k_loop}:")
                     with source.indent():
                         source.writeline(f"kk = step * {tk}")
+                        if steps > 1 and plan.k % tk:
+                            source.writeline(f"valid_k = T.min({plan.k} - kk, {tk})")
                         for prologue in prologues.values():
                             prologue.emit_tile(source)
                         if 0 not in prologues:
                             source.writeline(
-                                f"T.copy(A[row:row + {valid_m}, kk:kk + {tk}], a_l1{short_rows})"
+                                f"T.copy(A[{batch_index}row:row + {valid_m}, kk:kk + {k_width}], a_l1{lhs_l1})"
                             )
                             if (epilogue or full_precision) and short_rows:
                                 source.writeline(f"T.fill(a_l1[{valid_m}:{tm}, :], 0)")
                         if 1 not in prologues:
                             if plan.rhs_transposed:
                                 source.writeline(
-                                    f"T.copy(B[col:col + {valid_n}, kk:kk + {tk}], b_l1{short_rhs})"
+                                    f"T.copy(B[{batch_index}col:col + {valid_n}, kk:kk + {k_width}], b_l1{rhs_l1})"
                                 )
                             else:
                                 source.writeline(
-                                    f"T.copy(B[kk:kk + {tk}, col:col + {valid_n}], b_l1{short_rhs}, transpose=True)"
+                                    f"T.copy(B[{batch_index}kk:kk + {k_width}, col:col + {valid_n}], b_l1{rhs_l1}, transpose=True)"
                                 )
                             if short_rhs:
                                 source.writeline(f"T.fill(b_l1[{valid_n}:{tn}, :], 0)")
                         source.splice(f"""
                             T.copy(a_l1{copy_rows}, a_l0{copy_rows})
                             T.copy(b_l1, b_l0)
-                            T.gemm(a_l0{gemm_rows}, b_l0, acc{gemm_rows}, transpose_B={b_transposed}, clear_accum=step == 0)
+                            T.gemm(a_l0{lhs_mad}, b_l0{rhs_mad}, acc{gemm_rows}, transpose_B={b_transposed}, clear_accum=step == 0)
                         """)
                     if epilogue:
                         epilogue.emit_tile(source)
                     else:
                         source.writeline(
-                            f"T.copy(acc{output_region}, C[row:row + {valid_m}, col:col + {valid_n}])"
+                            f"T.copy(acc{output_region}, C[{batch_index}row:row + {valid_m}, col:col + {valid_n}])"
                         )
     return source.getvalue()
