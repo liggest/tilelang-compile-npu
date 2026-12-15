@@ -111,7 +111,7 @@ def plan_matmul(
             or batch * max(m * k, k * n, m * n) > torch.iinfo(torch.int32).max
         ):
             return None
-    if min(m, n, k) <= 0 or rhs_k != k or (batch is None and k % 16):
+    if min(m, n, k) <= 0 or rhs_k != k:
         return None
     # A narrow FP32 N tail can use one complete Cube tile and a cropped store.
     if n % 16 and (dtype != torch.float32 or n > 32):
@@ -129,12 +129,11 @@ def plan_matmul(
         tile_n = 16 if n < 16 else 32
     else:
         tile_n = next(tile for tile in (64, 32, 16) if n % tile == 0)
-    if batch is None:
-        # The 2D template and its optional fusion stages require full tiles.
+    if batch is None and k % 16 == 0:
+        # Preserve the existing exact tiling for aligned MM and addmm.
         tile_k = next(tile for tile in (256, 128, 64, 32, 16) if k % tile == 0)
     else:
-        # Keep BMM storage aligned up to the K256 limit. The last transfer
-        # and MAD can use an effective K smaller than the physical tile.
+        # Keep storage aligned. Only the final transfer and MAD use the tail K.
         tile_k = min(256, ceildiv(k, 16) * 16)
     tiles = max(1, m // tile_m) * max(1, n // tile_n)
     blocks = min((batch or 1) * tiles, int(max_blocks))
@@ -392,9 +391,12 @@ def matmul_source(
     short_rows = f"[:{valid_m}, :]" if valid_m < tm else ""
     short_rhs = f"[:{valid_n}, :]" if valid_n < tn else ""
     copy_rows = "" if epilogue or full_precision else short_rows
+    mad_m = tm if full_precision else valid_m
     gemm_rows = copy_rows
     if epilogue and short_rows:
-        gemm_rows = f"[:{epilogue.cube_rows}, :]"
+        # Both Vector subcores receive the same number of accumulator rows.
+        mad_m = epilogue.cube_rows
+        gemm_rows = f"[:{mad_m}, :]"
     steps = ceildiv(plan.k, tk)
     # With one K tile, overlap independent BMM outputs across iterations.
     # Reserve two copies of each operand in the 64 KiB L0A and L0B buffers.
@@ -413,7 +415,7 @@ def matmul_source(
         k_width = plan.k if steps == 1 else "valid_k"
         lhs_l1 = f"[:{valid_m}, :{k_width}]"
         rhs_l1 = f"[:{valid_n}, :{k_width}]"
-        lhs_mad = f"[:{tm if full_precision else valid_m}, :{k_width}]"
+        lhs_mad = f"[:{mad_m}, :{k_width}]"
         rhs_mad = f"[:, :{k_width}]"
     output_region = short_rows
     if short_rhs:

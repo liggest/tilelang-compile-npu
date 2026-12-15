@@ -47,20 +47,23 @@ def scale_then_transpose_mm(x, weight, scale):
 @pytest.mark.parametrize("target", ["ascend", "pto"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(
-    "m,n,layout",
+    "m,n,k,layout",
     [
-        pytest.param(32, 64, "nn", id="aligned-nn"),
-        pytest.param(32, 64, "input-transpose", id="aligned-input-transpose"),
-        pytest.param(32, 64, "graph-transpose", id="aligned-graph-transpose"),
-        pytest.param(8, 64, "graph-transpose", id="small-m8"),
-        pytest.param(1, 64, "input-transpose", id="small-m1"),
-        pytest.param(3, 16, "graph-transpose", id="small-odd-m"),
+        pytest.param(32, 64, 64, "nn", id="aligned-nn"),
+        pytest.param(32, 64, 64, "input-transpose", id="aligned-input-transpose"),
+        pytest.param(32, 64, 64, "graph-transpose", id="aligned-graph-transpose"),
+        pytest.param(8, 64, 64, "graph-transpose", id="small-m8"),
+        pytest.param(1, 64, 64, "input-transpose", id="small-m1"),
+        pytest.param(3, 16, 64, "graph-transpose", id="small-odd-m"),
+        pytest.param(32, 64, 63, "nn", id="tail-k63"),
+        pytest.param(3, 16, 2, "input-transpose", id="short-k2"),
+        pytest.param(13, 48, 513, "graph-transpose", id="tail-k513"),
     ],
 )
-def test_compiled_cube_mm(m, n, layout, dtype, target, tmp_path):
+def test_compiled_cube_mm(m, n, k, layout, dtype, target, tmp_path):
     rng = torch.Generator().manual_seed(81)
-    a_cpu = (torch.randint(-63, 91, (m, 64), generator=rng) / 256).to(dtype)
-    weight_shape = (64, n) if layout == "nn" else (n, 64)
+    a_cpu = (torch.randint(-63, 91, (m, k), generator=rng) / 256).to(dtype)
+    weight_shape = (k, n) if layout == "nn" else (n, k)
     weight_cpu = (torch.randint(-79, 113, weight_shape, generator=rng) / 256).to(dtype)
     expected_weight = weight_cpu if layout == "nn" else weight_cpu.t()
     expected = (a_cpu.float() @ expected_weight.float()).to(dtype)
@@ -110,12 +113,15 @@ def test_compiled_cube_mm(m, n, layout, dtype, target, tmp_path):
 
 
 @pytest.mark.parametrize("target", ["ascend", "pto"])
-def test_scaled_rhs_transpose_reuses_vector_output_in_cube(target, tmp_path):
+@pytest.mark.parametrize("k,prologue_fusion", [(64, False), (63, True)])
+def test_scaled_rhs_transpose_reuses_vector_output_in_cube(
+    target, k, prologue_fusion, tmp_path
+):
     rng = torch.Generator().manual_seed(43)
     dtype = torch.bfloat16
-    x = (torch.randint(-15, 16, (32, 64), generator=rng) / 32).to(dtype)
-    weight = (torch.randint(-15, 16, (48, 64), generator=rng) / 32).to(dtype)
-    scale = (torch.arange(64) % 7 / 8).to(dtype)
+    x = (torch.randint(-15, 16, (32, k), generator=rng) / 32).to(dtype)
+    weight = (torch.randint(-15, 16, (48, k), generator=rng) / 32).to(dtype)
+    scale = (torch.arange(k) % 7 / 8).to(dtype)
     expected = (x.float() @ (weight * scale).float().t()).to(dtype)
     actual_compile = compiler.compile_kernel
     launches = []
@@ -129,10 +135,10 @@ def test_scaled_rhs_transpose_reuses_vector_output_in_cube(target, tmp_path):
 
         return launch
 
-    # Check storage reuse across two launches. With prologue fusion the
-    # scaled weight can stay on chip and there is no intermediate to inspect.
+    # A partial K tile must keep the scaled weight in a separate kernel
+    # even when prologue fusion is enabled.
     with (
-        config.patch(prologue_fusion=False),
+        config.patch(prologue_fusion=prologue_fusion),
         patch.object(compiler, "compile_kernel", side_effect=observe),
     ):
         output, (wrapper,) = run_and_get_code(
@@ -147,18 +153,19 @@ def test_scaled_rhs_transpose_reuses_vector_output_in_cube(target, tmp_path):
     scaled_weight = launches[0][1][-1]
     cube_weight = launches[1][1][1]
     assert cube_weight.data_ptr() == scaled_weight.data_ptr()
-    assert cube_weight.shape == (48, 64) and cube_weight.is_contiguous()
+    assert cube_weight.shape == (48, k) and cube_weight.is_contiguous()
     assert "torch.ops.aten.mm.default(" not in wrapper
     torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize("transpose_rhs", [False, True])
-def test_fp32_mm_rounds_only_the_accumulation(transpose_rhs, tmp_path):
+@pytest.mark.parametrize("k", [63, 256, 257])
+def test_fp32_mm_rounds_only_the_accumulation(transpose_rhs, k, tmp_path):
     from test_matmul_epilogue import wrapper_kernels
 
     rng = torch.Generator().manual_seed(59)
-    a = (torch.randn((13, 256), generator=rng) / 8).npu()
-    b_shape = (24, 256) if transpose_rhs else (256, 24)
+    a = (torch.randn((13, k), generator=rng) / 8).npu()
+    b_shape = (24, k) if transpose_rhs else (k, 24)
     b = (torch.randn(b_shape, generator=rng) / 8).npu()
     fn = transpose_mm if transpose_rhs else direct_mm
     expected = fn(a, b)
@@ -196,11 +203,13 @@ def residual_sigmoid(x, weight, residual):
     "fn,m,n,k,prologue",
     [
         (linear_sigmoid, 256, 64, 128, False),
+        (linear_sigmoid, 256, 64, 13, False),
         (linear_sigmoid, 256, 1, 32, False),
         (residual_sigmoid, 48, 7, 32, False),
         (scaled_addmm, 64, 19, 64, False),
         (scaled_rhs_relu, 64, 32, 64, True),
         (scaled_addmm, 48, 64, 64, False),
+        (scaled_addmm, 48, 64, 257, False),
     ],
 )
 def test_fp32_fused_matmul(fn, m, n, k, prologue, target, monkeypatch):
@@ -225,10 +234,28 @@ def test_fp32_fused_matmul(fn, m, n, k, prologue, target, monkeypatch):
     torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-7)
 
 
-@pytest.mark.parametrize("case", ["unaligned-fp32", "unaligned", "offset"])
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_addmm_with_short_odd_m_and_k_tail(target, dtype):
+    from test_matmul_epilogue import wrapper_kernels
+
+    rng = torch.Generator().manual_seed(92)
+    args = tuple(
+        (torch.randint(-8, 9, shape, generator=rng) / 8).to(dtype).npu()
+        for shape in [(32,), (13, 257), (257, 32)]
+    )
+    result, (wrapper,) = run_and_get_code(compile_mm(torch.addmm, target), *args)
+    (source,) = wrapper_kernels(wrapper).values()
+    assert "T.MixedKernel(" in source and "T.gemm(" in source
+    torch.testing.assert_close(result, torch.addmm(*args), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("case", ["partial-m", "partial-n", "offset"])
 def test_compiled_mm_uses_native_fallback(case, tmp_path):
-    m, k, n = (32, 63, 64) if case.startswith("unaligned") else (32, 64, 64)
-    dtype = torch.float32 if case == "unaligned-fp32" else torch.float16
+    m = 17 if case == "partial-m" else 32
+    k = 63
+    n = 63 if case == "partial-n" else 64
+    dtype = torch.float32 if case == "partial-m" else torch.float16
     if case == "offset":
         a = torch.randn(m * k + 1, device="npu", dtype=dtype)[1:].view(m, k)
         assert a.is_contiguous() and a.storage_offset() == 1

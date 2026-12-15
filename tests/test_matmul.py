@@ -60,7 +60,7 @@ def make_plan(m, n, k, dtype, *, transpose_rhs, max_blocks=2):
         {"lhs_shape": (sympy.Symbol("m", positive=True), 64)},
         {"lhs_shape": (0, 64)},
         {"lhs_shape": (17, 64)},
-        {"lhs_shape": (32, 63), "rhs_shape": (63, 64)},
+        {"lhs_shape": (32, 0), "rhs_shape": (0, 64), "lhs_stride": (0, 1)},
         {"rhs_shape": (64, 63)},
         {"rhs_shape": (32, 64)},
         {"lhs_stride": (1, 32)},
@@ -138,6 +138,10 @@ class CpuCube:
         (96, 80, 48, True, 16),
         (32, 64, 384, True, 128),
         (64, 128, 512, True, 256),
+        (3, 16, 2, True, 16),
+        (32, 64, 63, False, 64),
+        (13, 48, 257, True, 256),
+        (32, 64, 513, False, 256),
     ],
 )
 def test_generated_matmul_dataflow(dtype, m, n, k, transpose_rhs, tile_k):
@@ -321,7 +325,7 @@ def test_matmul_template_uses_finalized_storage_layout(monkeypatch, case):
             b = ir.TensorBox(data=view)
         result = matmul_template(a, b)
 
-    if case in ("input-offset", "view-offset", "unaligned"):
+    if case in ("input-offset", "view-offset"):
         assert result is None and not graph.operations
         return
 

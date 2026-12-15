@@ -161,25 +161,26 @@ def test_actual_three_node_fusion_and_output_retention(
 def test_native_mm_interoperates_without_counting_it_as_tilelang(
     target, direction, tmp_path
 ):
+    # M=17 requires a partial second M tile and keeps MM on the extern path.
     if direction == "before":
 
         def model(a, weight, bias):
             return torch.relu(torch.mm(a, weight) + bias)
 
-        shapes = ((8, 65), (65, 7), (7,))
+        shapes = ((17, 65), (65, 7), (7,))
     elif direction == "after":
 
         def model(a, weight, bias):
             y = a + bias
             return y * 0.5, torch.mm(y, weight)
 
-        shapes = ((8, 65), (65, 7), (65,))
+        shapes = ((17, 65), (65, 7), (65,))
     else:
 
         def model(a, weight, bias):
             return torch.mm(a, weight)
 
-        shapes = ((8, 65), (65, 7), (7,))
+        shapes = ((17, 65), (65, 7), (7,))
     with torch.inference_mode():
         inputs = tuple(torch.randn(shape, device="npu") for shape in shapes)
     before, records, wrappers = run_observed(model, inputs, target, tmp_path)
