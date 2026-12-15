@@ -6,6 +6,7 @@ import pytest
 import torch
 from torch._inductor import config, lowering
 from torch._inductor.utils import run_and_get_code
+from torch._inductor.virtualized import V
 
 import tilelang_compile_npu as tlcn
 from tilelang_compile_npu.lowering.embedding_bag import register_embedding_bag_lowering
@@ -44,6 +45,32 @@ def test_embedding_bag_preserves_cpu_and_unsupported_arguments(monkeypatch):
             {"padding_idx": 1},
         ):
             assert active[op](*args, **kwargs) == (op, args, kwargs)
+
+
+def test_iota_fallback_is_scoped_to_npu_inference_offsets(monkeypatch):
+    from torch_npu._inductor.lowering_patch import capture_lowering_baseline
+
+    iota = torch.ops.prims.iota.default
+    baseline = capture_lowering_baseline()
+    monkeypatch.setitem(baseline.lowerings_copy, iota, lambda *a, **kw: "upstream")
+    monkeypatch.setattr(lowering, "lowerings", lowering.lowerings.copy())
+    monkeypatch.setattr(
+        lowering, "fallback_handler", lambda op, **kw: lambda *a, **kw: op
+    )
+    register_embedding_bag_lowering()
+
+    graph = torch.fx.Graph()
+    node = graph.call_function(iota, (3,))
+    state = SimpleNamespace(current_node=node, is_inference=True)
+    npu = torch.device("npu")
+    lower = lowering.lowerings[iota]
+    with V.set_graph_handler(state):
+        assert lower(3, device=npu) == "upstream"
+        graph.call_function(torch.ops.aten._embedding_bag.default, (None, None, node))
+        assert lower(3, device=torch.device("cpu")) == "upstream"
+        assert lower(3, device=npu) is iota
+        state.is_inference = False
+        assert lower(3, device=npu) == "upstream"
 
 
 def _compile(model, target):
@@ -166,24 +193,61 @@ def test_embedding_bag_module_mean_with_multiple_consumers(target):
 
 
 @pytest.mark.npu
-@pytest.mark.parametrize("auxiliary", [True, False])
-def test_embedding_bag_native_boundary(auxiliary):
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+@pytest.mark.parametrize(
+    "case",
+    [
+        "auxiliary",
+        "sum_tuple",
+        "offset2bag",
+        "mean_tuple",
+        "view",
+        "max",
+        "weighted",
+        "padding",
+        "2d",
+    ],
+)
+def test_embedding_bag_native_boundary(target, case):
     def model(weight, indices, offsets):
+        if case == "mean_tuple":
+            return torch.ops.aten._embedding_bag_forward_only.default(
+                weight, indices, offsets, mode=1
+            )
+        if case == "2d":
+            return torch.nn.functional.embedding_bag(indices, weight)
+        if case == "weighted":
+            return torch.nn.functional.embedding_bag(
+                indices, weight, offsets, mode="sum", per_sample_weights=weights
+            )
+        if case == "padding":
+            return torch.nn.functional.embedding_bag(
+                indices, weight, offsets, padding_idx=3
+            )
+        if case == "max":
+            return torch.nn.functional.embedding_bag(
+                indices, weight, offsets, mode="max"
+            )
         result = torch.ops.aten._embedding_bag.default(weight, indices, offsets)
-        if auxiliary:
-            return result[0], result[2]
-        return result[0]
+        if case == "sum_tuple":
+            return result
+        if case == "offset2bag":
+            return result[1]
+        return (result[0], result[2]) if case == "auxiliary" else result[0]
 
     weight = torch.randn(23, 11, device="npu")
     indices = torch.tensor([1, 3, 5, 8, 2, 8], device="npu")
     offsets = torch.tensor([0, 2, 4], device="npu")
-    if not auxiliary:
+    weights = torch.tensor([0.25, -0.5, 1, 0, 1, 2], device="npu")
+    if case == "view":
         # Keep the logical index array contiguous but give it a storage offset.
         indices = indices[1:]
+    elif case == "2d":
+        indices = indices.view(2, 3)
     args = (weight, indices, offsets)
-    compiled = _compile(model, "ascend")
+    compiled = _compile(model, target)
     with torch.inference_mode(), config.patch(force_disable_caches=True):
         actual, (wrapper,) = run_and_get_code(compiled, *args)
         torch.testing.assert_close(actual, model(*args))
-    assert "torch.ops.aten._embedding_bag.default(" in wrapper
+    assert "torch.ops.aten._embedding_bag" in wrapper
     assert "tl_embedding_bag_" not in wrapper

@@ -122,6 +122,23 @@ def _try_embedding_bag(
     return ir.TensorBox.create(output), None, None, None
 
 
+def _is_bag_offsets_iota(_args, kwargs, device_type):
+    # The 2-D frontend constructs offsets with arange. Even a native bag
+    # needs that integer producer, which TileLang cannot yet materialize.
+    if getattr(kwargs.get("device"), "type", None) != device_type:
+        return False
+    node = V.graph.current_node
+    return (
+        V.graph.is_inference
+        and node is not None
+        and any(
+            user.target in _BAG_OPS
+            and (user.args[2:3] == (node,) or user.kwargs.get("offsets") is node)
+            for user in node.users
+        )
+    )
+
+
 def register_embedding_bag_lowering():
     from torch._inductor import lowering
     from torch_npu._inductor.lowering_patch import install_device_lowering_dispatch
@@ -133,4 +150,10 @@ def register_embedding_bag_lowering():
     for op in _BAG_OPS:
         native = lowering.fallback_handler(op, add_to_fallback_set=False)
         lowering.lowerings[op] = partial(lower_embedding_bag, native)
-    install_device_lowering_dispatch(_BAG_OPS)
+    iota = torch.ops.prims.iota.default
+    lowering.lowerings[iota] = lowering.fallback_handler(
+        iota, add_to_fallback_set=False
+    )
+    install_device_lowering_dispatch(
+        (*_BAG_OPS, iota), extra_device_predicates={iota: _is_bag_offsets_iota}
+    )
