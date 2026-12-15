@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import torch
 from torch._inductor.ops_handler import DefaultHandler
 
-from .indexing import FLOAT_DTYPES
+from .indexing import FLOAT_DTYPES, SIMD_DTYPES
 
 
 @dataclass
@@ -20,6 +20,13 @@ class PackedVector:
     name: str
     dtype: torch.dtype
     fp32: str | None = None
+
+
+@dataclass(frozen=True)
+class Predicate:
+    """A boolean register with one predicate bit per active 32-bit lane."""
+
+    name: str
 
 
 class TileLangOpsHandler(DefaultHandler):
@@ -39,16 +46,34 @@ class TileLangOpsHandler(DefaultHandler):
     def store(self, name, index, value, mode=None):
         return self._store(name, index, value, mode=mode)
 
-    def load_vector(self, pointer, dtype: torch.dtype, *, fp32_dist=None):
+    def load_vector(
+        self, pointer, dtype: torch.dtype, *, fp32_dist=None, broadcast=False
+    ):
         """Load a SIMD register from a tile address chosen by the caller."""
+        if dtype == torch.bool:
+            # One byte per 32-bit lane. Nonzero bytes are true, including a
+            # scalar broadcast that fills all four bytes of each lane.
+            dist = "BRC_B8" if broadcast else "UNPK4_B8"
+            raw = self._emit(f'T.simd.vld({pointer}, "{dist}")')
+            lanes = self._emit(f'T.reinterpret({raw}, "uint32x64")')
+            return Predicate(self._emit(f'T.simd.vcmps({lanes}, 0, mask, op="ne")'))
         dist = fp32_dist if dtype == torch.float32 else "UNPK_B16"
         option = f', "{dist}"' if dist else ""
         name = self._emit(f"T.simd.vld({pointer}{option})")
-        return name if dtype == torch.float32 else PackedVector(name, dtype)
+        value = name if dtype == torch.float32 else PackedVector(name, dtype)
+        if broadcast and dist != "BRC_B32":
+            return self._emit(f"T.simd.vdupv({self.as_fp32(value)}, mask)")
+        return value
 
-    @staticmethod
-    def render_vector_store(pointer, value: str | PackedVector) -> str:
+    def render_vector_store(
+        self, pointer, value: str | PackedVector | Predicate
+    ) -> str:
         """Render a masked store of a value already rounded to its buffer dtype."""
+        if isinstance(value, Predicate):
+            # The zeroing broadcast materializes 0/1. PK4_B32 writes the
+            # low byte of each lane, guarded by the original tail mask.
+            bits = self._emit(f'T.simd.vdup(1, "uint32", {value.name})')
+            return f'T.simd.vsts({pointer}, {bits}, mask, "PK4_B32")'
         if isinstance(value, PackedVector):
             return f'T.simd.vsts({pointer}, {value.name}, mask, "PK_B32")'
         return f"T.simd.vsts({pointer}, {value}, mask)"
@@ -56,6 +81,8 @@ class TileLangOpsHandler(DefaultHandler):
     def constant(self, value, dtype=torch.float32):
         # OpOverrides.relu uses constant(0, torch.int32). This permits that
         # scalar literal, not integer vector arithmetic or integer buffers.
+        if dtype == torch.bool and type(value) is bool:
+            return Predicate("mask" if value else self._emit("T.simd.pnot(mask, mask)"))
         if dtype == torch.int32 and type(value) is int:
             if -(2**31) <= value < 2**31:
                 return value
@@ -78,7 +105,9 @@ class TileLangOpsHandler(DefaultHandler):
         literal = repr(value) if math.isfinite(value) else f"float({str(value)!r})"
         return self._emit(f'T.simd.vdup({literal}, "float32", mask)')
 
-    def to_storage(self, value, dtype: torch.dtype) -> str | PackedVector:
+    def to_storage(self, value, dtype: torch.dtype) -> str | PackedVector | Predicate:
+        if dtype == torch.bool:
+            return value if isinstance(value, Predicate) else self.ne(value, 0.0)
         if dtype == torch.float32:
             return self.as_fp32(value)
         if isinstance(value, PackedVector) and value.dtype == dtype:
@@ -90,8 +119,8 @@ class TileLangOpsHandler(DefaultHandler):
         return PackedVector(name, dtype)
 
     def to_dtype(self, x, dtype, src_dtype=None, use_compute_types=True):
-        if dtype not in FLOAT_DTYPES or (
-            src_dtype is not None and src_dtype not in FLOAT_DTYPES
+        if dtype not in SIMD_DTYPES or (
+            src_dtype is not None and src_dtype not in SIMD_DTYPES
         ):
             raise NotImplementedError(
                 f"TileLang SIMD does not implement ops.to_dtype from {src_dtype} to {dtype}"
@@ -100,6 +129,10 @@ class TileLangOpsHandler(DefaultHandler):
             # An explicit cast observes its input's declared precision, even if
             # the producer was inlined and still resides in an FP32 register.
             x = self.to_storage(x, src_dtype)
+        if dtype == torch.bool:
+            return self.to_storage(x, dtype)
+        if isinstance(x, Predicate):
+            x = self._emit(f'T.simd.vdup(1.0, "float32", {x.name})')
         if use_compute_types and src_dtype is None and dtype != torch.float32:
             # The widening half of Inductor's precision barrier can stay packed
             # until arithmetic needs it. A following store can use it directly.
@@ -181,3 +214,72 @@ class TileLangOpsHandler(DefaultHandler):
 
     def minimum(self, left, right):
         return self._binary("vmin", left, right)
+
+    def _compare(self, op, left, right):
+        if isinstance(left, Predicate):
+            left = self.to_dtype(left, torch.float32)
+        if isinstance(right, Predicate):
+            right = self.to_dtype(right, torch.float32)
+        a, b = self.as_fp32(left), self.as_fp32(right)
+        return Predicate(self._emit(f'T.simd.vcmp({a}, {b}, mask, op="{op}")'))
+
+    def eq(self, left, right):
+        return self._compare("eq", left, right)
+
+    def ne(self, left, right):
+        return self._compare("ne", left, right)
+
+    def gt(self, left, right):
+        return self._compare("gt", left, right)
+
+    def ge(self, left, right):
+        return self._compare("ge", left, right)
+
+    def lt(self, left, right):
+        return self._compare("lt", left, right)
+
+    def le(self, left, right):
+        return self._compare("le", left, right)
+
+    def isnan(self, value):
+        return self.ne(value, value)
+
+    def isinf(self, value):
+        return self.eq(self.abs(value), math.inf)
+
+    def where(self, condition, left, right):
+        if not isinstance(condition, Predicate):
+            raise NotImplementedError("TileLang ops.where requires a boolean condition")
+        if isinstance(left, Predicate) and isinstance(right, Predicate):
+            return Predicate(
+                self._emit(f"T.simd.psel({left.name}, {right.name}, {condition.name})")
+            )
+        a, b = self.as_fp32(left), self.as_fp32(right)
+        return self._emit(f"T.simd.vsel({a}, {b}, {condition.name})")
+
+    def _logical(self, op, *values):
+        if not all(isinstance(x, Predicate) for x in values):
+            raise NotImplementedError(
+                "TileLang logical operators require boolean operands"
+            )
+        operands = ", ".join(x.name for x in values)
+        return Predicate(self._emit(f"T.simd.{op}({operands}, mask)"))
+
+    def logical_and(self, left, right):
+        return self._logical("pand", left, right)
+
+    def logical_or(self, left, right):
+        return self._logical("por", left, right)
+
+    def logical_xor(self, left, right):
+        return self._logical("pxor", left, right)
+
+    def logical_not(self, value):
+        return self._logical("pnot", value)
+
+    # Python &, |, ^ and ~ on bool tensors lower to bitwise operations.
+    # Only predicate registers pass _logical. No integer data path is implied.
+    bitwise_and = logical_and
+    bitwise_or = logical_or
+    bitwise_xor = logical_xor
+    bitwise_not = logical_not

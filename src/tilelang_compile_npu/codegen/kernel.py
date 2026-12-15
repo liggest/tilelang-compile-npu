@@ -5,15 +5,18 @@ from __future__ import annotations
 import math
 
 import sympy
+import torch
 from torch._inductor import ir
 from torch._inductor.codegen.common import KernelArgs
 from torch._inductor.utils import IndentedBuffer
 from torch._inductor.virtualized import V
 
 from .indexing import (
-    FLOAT_DTYPES,
     ROW,
     SCALE_GROUP_SIZE,
+    SIMD_DTYPES,
+    TILE_DTYPES,
+    flat_view,
     loop_indices,
     plan_access,
     resolve_non_owning_access,
@@ -95,8 +98,11 @@ class TileLangKernel:
     ):
         size = self.block_size if one_register else self.tile_size
         self.allocations.writeline(
-            f'{name} = T.alloc_shared(({size},), "{FLOAT_DTYPES[dtype]}")'
+            f'{name} = T.alloc_shared(({size},), "{TILE_DTYPES[dtype]}")'
         )
+        # A byte load unpacks only its own lane and vcmps masks the tail.
+        # Neither target supports T.fill on uint8 buffers.
+        initialize = initialize and dtype != torch.bool
         if invariant:
             if initialize:
                 self.prologue.writeline(f"T.fill({name}, 0.0)")
@@ -116,7 +122,9 @@ class TileLangKernel:
                 raise NotImplementedError(
                     "TileLang slice write requires a separate source"
                 )
-        access = plan_access(V.graph, name, index, self.index, self.output_shape)
+        access = plan_access(
+            V.graph, name, index, self.index, self.output_shape, dtypes=SIMD_DTYPES
+        )
         if name in self.values:
             if access.kind not in ("dense", "scalar"):
                 raise NotImplementedError(f"TileLang requires same-index reuse: {name}")
@@ -135,10 +143,9 @@ class TileLangKernel:
         offset = "bias_offset" if access.kind == "bias" else "offset"
         if broadcast:
             offset = "0"
-        register = self.ops.load_vector(f"{tile}[{offset}]", access.dtype)
-        if broadcast:
-            value = self.ops.as_fp32(register)
-            register = self.emit_compute(f"T.simd.vdupv({value}, mask)")
+        register = self.ops.load_vector(
+            f"{tile}[{offset}]", access.dtype, broadcast=broadcast
+        )
         self.loaded[key] = (tile, register)
         return register
 
@@ -150,9 +157,11 @@ class TileLangKernel:
             return
         # Duplicate the first row in UB so a full SIMD register contains the
         # correct periodic bias. Only the initialized lanes are stored.
-        load_dist, store_dist = (
-            ("", "") if access.dtype.itemsize == 4 else (', "UNPK_B16"', ', "PK_B32"')
-        )
+        load_dist, store_dist = {
+            4: ("", ""),
+            2: (', "UNPK_B16"', ', "PK_B32"'),
+            1: (', "UNPK4_B8"', ', "PK4_B32"'),
+        }[access.dtype.itemsize]
         self.prologue.writeline("with T.SimdVF():")
         with self.prologue.indent():
             self.prologue.writeline(f"bias_mask = T.simd.update_mask({width}, 32)")
@@ -210,7 +219,9 @@ class TileLangKernel:
         base, index = resolve_non_owning_access(V.graph, name, index)
         slice_write = self.mutation_target is not None or base != name
         name = self.mutation_target or base
-        access = plan_access(V.graph, name, index, self.index, self.output_shape)
+        access = plan_access(
+            V.graph, name, index, self.index, self.output_shape, dtypes=SIMD_DTYPES
+        )
         start = "base"
         if slice_write and access.row_slice is not None:
             width = self.output_shape[-1]
@@ -272,7 +283,7 @@ class TileLangKernel:
                 )
             self.output_shape = static_sizes(output.get_size())
         else:
-            self.output_shape = static_shape(output)
+            self.output_shape = static_shape(output, dtypes=SIMD_DTYPES)
         self.numel = math.prod(self.output_shape)
         if not self.numel:
             return None
@@ -336,7 +347,7 @@ class TileLangKernel:
         argdefs, self.call_args, _, _ = self.args.python_argdefs()
         parameters = ", ".join(
             f"{arg.name}: T.Tensor({self.buffers[name].shape!r}, "
-            f'"{FLOAT_DTYPES[self.buffers[name].dtype]}")'
+            f'"{SIMD_DTYPES[self.buffers[name].dtype]}")'
             for arg, name in zip(argdefs, self.call_args, strict=True)
         )
         tiles_per_row = (width + tile_step - 1) // tile_step
@@ -352,7 +363,7 @@ class TileLangKernel:
         with source.indent():
             for arg, name in zip(argdefs, self.call_args, strict=True):
                 size = self.buffers[name].numel
-                source.writeline(f"{arg.name}_flat = T.view({arg.name}, ({size},))")
+                source.writeline(flat_view(arg.name, size, self.buffers[name].dtype))
             source.writeline(f"with T.Kernel({grid}) as bx:")
             with source.indent():
                 source.splice(self.allocations)

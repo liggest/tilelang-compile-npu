@@ -198,3 +198,11 @@ def test_softmax_nonfinite_rows_match_eager(tmp_path, monkeypatch):
     assert expected[3, -1] == 0
     torch.testing.assert_close(expected[3].sum(), torch.tensor(1.0))
     check_both_targets(stable_softmax, (x,), tmp_path, monkeypatch, equal_nan=True)
+
+
+def test_masked_row_sum(tmp_path, monkeypatch):
+    def fn(x, mask):
+        return torch.where(mask, x, 0.0).sum(dim=-1)
+
+    x = torch.arange(7 * 129, dtype=torch.float32).view(7, 129)
+    check_both_targets(fn, (x, x.remainder(3) == 0), tmp_path, monkeypatch)

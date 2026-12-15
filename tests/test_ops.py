@@ -426,9 +426,30 @@ def test_unsupported_constant_dtypes_are_rejected(dtype):
         ("floordiv", ("input", "other")),
         ("to_dtype", ("input", torch.float64)),
         ("to_dtype", ("input", torch.float32, torch.int32)),
-        ("where", ("condition", "input", "other")),
+        ("pow", ("input", "other")),
     ],
 )
 def test_unimplemented_ops_fail_with_the_actual_op_name(operation, args):
     with pytest.raises(NotImplementedError, match=f"ops.{operation}"):
         getattr(OpsHarness().ops, operation)(*args)
+
+
+def test_predicates_stay_distinct_from_floating_registers():
+    emitter = OpsHarness()
+    ops = emitter.ops
+    cond = ops.gt("x", 0.0)
+    with pytest.raises(NotImplementedError, match="ops.where"):
+        ops.where("x", 1.0, 0.0)
+    with pytest.raises(NotImplementedError, match="broadcast"):
+        ops.as_fp32(cond)
+    converted = ops.to_dtype(cond, torch.float32, src_dtype=torch.bool)
+    assert isinstance(converted, str)
+    assert f'T.simd.vdup(1.0, "float32", {cond.name})' in emitter.compute.getvalue()
+    assert "PK4_B32" not in emitter.compute.getvalue()
+
+
+@pytest.mark.parametrize("op", ["and", "or", "xor", "not"])
+def test_bitwise_rejects_non_predicate_operands(op):
+    method = getattr(OpsHarness().ops, "bitwise_" + op)
+    with pytest.raises(NotImplementedError, match="boolean operands"):
+        method(*((1,) if op == "not" else (1, 2)))

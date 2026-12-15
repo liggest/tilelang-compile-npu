@@ -15,6 +15,7 @@ from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 
 from tilelang_compile_npu.codegen.indexing import (
     ROW,
+    SIMD_DTYPES,
     Access,
     RowSlice,
     loop_indices,
@@ -242,6 +243,17 @@ def test_plan_access_accepts_single_element_tensors(graph, shape):
     assert plan_access(
         graph, "input", sympy.S.Zero, LINEAR_INDEX, (2, 3, 65)
     ) == Access("scalar", shape, 1, torch.float32)
+
+
+def test_bool_access_requires_explicit_simd_support(graph):
+    mask = buffer("mask", (65,), dtype=torch.bool)
+    graph.graph_inputs = {"mask": mask}
+    args = (graph, "mask", LINEAR_INDEX, LINEAR_INDEX, (65,))
+    assert plan_access(*args, dtypes=SIMD_DTYPES).dtype == torch.bool
+    with pytest.raises(NotImplementedError, match="unsupported dtype"):
+        plan_access(*args)
+    with pytest.raises(NotImplementedError, match="unsupported dtype"):
+        static_shape(buffer("fp32", (65,)), dtypes=())
 
 
 def test_plan_access_uses_ranges_for_scalar_index(graph):

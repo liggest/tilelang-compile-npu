@@ -18,6 +18,10 @@ FLOAT_DTYPES = {
     torch.float16: "float16",
     torch.bfloat16: "bfloat16",
 }
+SIMD_DTYPES = {**FLOAT_DTYPES, torch.bool: "bool"}
+# PyTorch stores each boolean in one byte. SIMD operates on a uint8 view
+# of that storage while the function signature keeps the original dtype.
+TILE_DTYPES = {**FLOAT_DTYPES, torch.bool: "uint8"}
 SCALE_GROUP_SIZE = 32
 ROW = sympy.Symbol("row", integer=True, nonnegative=True)
 COLUMN = sympy.Symbol("column", integer=True, nonnegative=True)
@@ -101,14 +105,16 @@ def static_sizes(sizes) -> tuple[int, ...]:
     return tuple(int(s) for s in sizes)
 
 
-def static_shape(buffer) -> tuple[int, ...]:
+def static_shape(buffer, *, dtypes=None) -> tuple[int, ...]:
     """Require a supported dtype, static contiguous strides, and zero offset.
 
     Torch's contiguous-stride check accepts its max(1, size) strides for empty
     dimensions and ignores the stride of singleton dimensions.
     """
     name = buffer.get_name()
-    if buffer.get_dtype() not in FLOAT_DTYPES:
+    if dtypes is None:
+        dtypes = FLOAT_DTYPES
+    if buffer.get_dtype() not in dtypes:
         raise NotImplementedError(
             f"TileLang unsupported dtype: {name} {buffer.get_dtype()}"
         )
@@ -129,6 +135,11 @@ def static_shape(buffer) -> tuple[int, ...]:
     if buffer.get_layout().offset != 0:
         raise NotImplementedError(f"TileLang requires zero offset: {name}")
     return shape
+
+
+def flat_view(name, size, dtype):
+    option = ', dtype="uint8"' if dtype == torch.bool else ""
+    return f"{name}_flat = T.view({name}, ({size},){option})"
 
 
 def resolve_non_owning_access(graph, name, index):
@@ -171,7 +182,9 @@ def loop_indices(sizes, linear_index) -> list[sympy.Expr]:
     return indices
 
 
-def plan_access(graph, name, index, linear_index, output_shape) -> Access:
+def plan_access(
+    graph, name, index, linear_index, output_shape, *, dtypes=None
+) -> Access:
     """Recognize flat dense, broadcasts and contiguous reads within each tile row.
 
     The same dense check applies to stores. Classification uses the actual
@@ -184,7 +197,7 @@ def plan_access(graph, name, index, linear_index, output_shape) -> Access:
             f"TileLang requires zero input storage offset: {name}"
         )
     buffer = graph.get_buffer(name)
-    shape = static_shape(buffer)
+    shape = static_shape(buffer, dtypes=dtypes)
     dtype = buffer.get_dtype()
     numel = prod(shape)
     output_shape = static_sizes(output_shape)

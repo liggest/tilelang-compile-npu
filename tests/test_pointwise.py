@@ -488,3 +488,65 @@ def test_compile_pass_config_enum(target, tmp_path):
     )
     options = json.loads((tmp_path / "effective_options.json").read_text())
     assert options[0]["pass_configs"]["tl.Simplify"] == {}
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    "op", [torch.eq, torch.ne, torch.gt, torch.ge, torch.lt, torch.le]
+)
+def test_comparison_bool_output(target, op, tmp_path):
+    # NaN in either operand and +/-0 must obey eager comparison semantics.
+    values = [float("nan"), -float("inf"), float("inf"), -0.0, 0.0, 1.0, -3.0]
+    x = torch.tensor((values * 19)[:129], device="npu")
+    y = x.flip(0)
+    _check(op, (x, y), target, tmp_path, exact=True)
+    source = (tmp_path / "kernel_0.py").read_text()
+    assert "T.simd.vcmp(" in source and "PK4_B32" in source
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_internal_predicate_chain(target, tmp_path):
+    def fn(x, y):
+        valid = (x > 0) & (y <= 1)
+        special = torch.isnan(x) | torch.isinf(y)
+        return torch.where(valid ^ ~special, x, y)
+
+    values = [float("nan"), 0.0, -0.0, 1.0, -float("inf"), float("inf"), -2.0]
+    x = torch.tensor((values * 19)[:129], device="npu")
+    y = x.flip(0)
+    _check(fn, (x, y), target, tmp_path, signed_zero=True, exact=True)
+    source = (tmp_path / "kernel_0.py").read_text()
+    assert "T.simd.vsel(" in source and "PK4_B32" not in source
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_logical_float_and_bool_operands(target, tmp_path):
+    def fn(x, y, mask):
+        either = torch.logical_or(x, y)
+        both = torch.logical_and(x, y)
+        return torch.logical_xor(
+            either, torch.where(mask, both, torch.logical_not(mask))
+        )
+
+    values = [float("nan"), -float("inf"), float("inf"), -0.0, 0.0, 1.0, -3.0]
+    x = torch.tensor((values * 19)[:129], device="npu")
+    y = x.flip(0)
+    _check(fn, (x, y, x > 0), target, tmp_path, exact=True)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
+    "mask_shape,width",
+    [((), 65), ((257, 1), 65), ((32,), 32), ((65,), 65), ((257, 65), 65)],
+)
+def test_where_bool_broadcast_and_tails(target, mask_shape, width, tmp_path):
+    mask = torch.randint(0, 2, mask_shape, dtype=torch.bool).npu()
+    x, y = _tensor((257, width), torch.float16), _tensor((257, width), torch.float16)
+    _check(torch.where, (mask, x, y), target, tmp_path, exact=True)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_bool_cast_roundtrip(target, tmp_path):
+    values = [float("nan"), -float("inf"), float("inf"), -0.0, 0.0, 1.0, -3.0]
+    x = torch.tensor((values * 19)[:129], device="npu")
+    _check(lambda x: x.bool().float(), (x,), target, tmp_path, exact=True)

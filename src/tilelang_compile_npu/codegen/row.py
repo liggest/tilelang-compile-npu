@@ -14,9 +14,11 @@ from torch._inductor.virtualized import V
 
 from .indexing import (
     COLUMN,
-    FLOAT_DTYPES,
     ROW,
+    SIMD_DTYPES,
+    TILE_DTYPES,
     RowSlice,
+    flat_view,
     loop_indices,
     plan_row_slice,
     static_shape,
@@ -77,10 +79,8 @@ class RowPhase(WrapperHandler):
                 f"{buffer.tile}[{index}]",
                 buffer.dtype,
                 fp32_dist=None if vector else "BRC_B32",
+                broadcast=not vector,
             )
-            if not vector and buffer.dtype != torch.float32:
-                wide = self.ops.as_fp32(register)
-                register = self.emit(f"T.simd.vdupv({wide}, mask)")
             self.loaded[name] = register
         return self.loaded[name]
 
@@ -162,7 +162,7 @@ class TileLangRowKernel:
             )
         buffer = self.buffers.get(name)
         ir_buffer = graph.get_buffer(name)
-        shape = buffer.shape if buffer else static_shape(ir_buffer)
+        shape = buffer.shape if buffer else static_shape(ir_buffer, dtypes=SIMD_DTYPES)
         numel = prod(shape)
         row_slice = plan_row_slice(graph.sizevars, index, self.rows, elements, numel)
         if row_slice is None:
@@ -278,7 +278,7 @@ class TileLangRowKernel:
         self.replay()
         argdefs, self.call_args, _, _ = self.args.python_argdefs()
         parameters = ", ".join(
-            f'{arg.name}: T.Tensor({self.buffers[name].shape}, "{FLOAT_DTYPES[self.buffers[name].dtype]}")'
+            f'{arg.name}: T.Tensor({self.buffers[name].shape}, "{SIMD_DTYPES[self.buffers[name].dtype]}")'
             for arg, name in zip(argdefs, self.call_args, strict=True)
         )
         blocks = min(self.rows, self.max_blocks)
@@ -290,15 +290,14 @@ class TileLangRowKernel:
         source.writeline(f"def main({parameters}):")
         with source.indent():
             for arg, name in zip(argdefs, self.call_args, strict=True):
-                source.writeline(
-                    f"{arg.name}_flat = T.view({arg.name}, ({prod(self.buffers[name].shape)},))"
-                )
+                buffer = self.buffers[name]
+                source.writeline(flat_view(arg.name, prod(buffer.shape), buffer.dtype))
             source.writeline(f"with T.Kernel({blocks}) as bx:")
             with source.indent():
                 for buffer in self.buffers.values():
                     source.writeline(
                         f"{buffer.tile} = T.alloc_shared(({buffer.allocation_size},), "
-                        f'"{FLOAT_DTYPES[buffer.dtype]}")'
+                        f'"{TILE_DTYPES[buffer.dtype]}")'
                     )
                 source.writeline(f"for iteration in T.serial({rounds}):")
                 with source.indent():
