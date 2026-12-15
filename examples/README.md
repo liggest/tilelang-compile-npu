@@ -41,11 +41,12 @@ python examples/rowwise.py --op log-softmax --target pto
 
 ## EmbeddingBag
 
-[embedding_bag.py](embedding_bag.py) 使用 FP32 表做无加权 `sum`，覆盖重复索引和空袋。第二次调用改变 `offsets` 的值并禁止重新编译，两次都与 NPU eager 结果对照。
+[embedding_bag.py](embedding_bag.py) 默认用 FP32 表做无加权 `sum`，也可选择 `mean` 和 FP16、BF16 表。两个模式都用 FP32 累加，空袋返回零。示例覆盖重复索引，第二次调用改变 `indices` 和 `offsets` 的值并禁止重新编译。两次都与 NPU eager 结果对照。
 
 ```bash
 python examples/embedding_bag.py --target ascend
-python examples/embedding_bag.py --target pto --width 65
+python examples/embedding_bag.py --target ascend --mode mean --dtype float16 --width 13
+python examples/embedding_bag.py --target pto --mode sum --dtype bfloat16 --width 65
 ```
 
 ## Cube 矩阵乘
