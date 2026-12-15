@@ -104,6 +104,17 @@ class CpuSimd:
     def vdiv(self, left, right, mask):
         return self.binary(torch.div, left, right, mask)
 
+    def vneg(self, value, mask):
+        self.active(mask)
+        self.vector(value)
+        return torch.where(mask, -value, 0.0)
+
+    def vln(self, value, mask, *, precision):
+        self.active(mask)
+        self.vector(value)
+        assert precision == "ftz_true"
+        return torch.where(mask, torch.log(value), 0.0)
+
     def vexp(self, value, mask, *, precision):
         self.active(mask)
         self.vector(value)
@@ -340,10 +351,17 @@ def test_maximum_with_non_relu_literal(other):
 
 @pytest.mark.parametrize(
     "operation, intrinsics",
-    [("exp", ("vexp",)), ("rsqrt", ("vsqrt", "vdiv")), ("reciprocal", ("vdiv",))],
+    [
+        ("neg", ("vneg",)),
+        ("exp", ("vexp",)),
+        ("log", ("vln",)),
+        ("sqrt", ("vsqrt",)),
+        ("rsqrt", ("vsqrt", "vdiv")),
+        ("reciprocal", ("vdiv",)),
+    ],
 )
 def test_native_unary_math_lowering_with_tail(operation, intrinsics):
-    lower = getattr(lowering, operation)
+    lower = lowering.lowerings[getattr(torch.ops.aten, operation).default]
     emitter = lower_expression(lambda left, right: lower(left))
     inputs = torch.tensor(
         [3.0, 0.125, 2.0, -1.0, -0.0, 0.0, float("inf"), float("nan"), -90.0]

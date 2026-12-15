@@ -41,6 +41,10 @@ def builtin_softmax(x):
     return torch.softmax(x, dim=-1)
 
 
+def builtin_log_softmax(x):
+    return torch.log_softmax(x, dim=-1)
+
+
 def single_kernel_source(wrapper):
     module = ast.parse(wrapper)
     kernels = [
@@ -156,6 +160,7 @@ def test_rmsnorm_fuses_the_row_and_preserves_outputs(
         pytest.param(stable_softmax, (13, 129), torch.float32, id="fp32-tail"),
         pytest.param(softmax_and_exp, (13, 129), torch.bfloat16, id="bf16-exp-output"),
         pytest.param(builtin_softmax, (1, 64), torch.float16, id="fp16-builtin"),
+        pytest.param(builtin_log_softmax, (7, 129), torch.float32, id="log-softmax"),
     ],
 )
 def test_softmax_fuses_the_row_and_preserves_outputs(
@@ -167,6 +172,18 @@ def test_softmax_fuses_the_row_and_preserves_outputs(
     x += offsets[:, None]  # Direct FP32 exp would overflow or underflow.
     x[:, -1] = x[:, :-1].amax(-1) + 2.0  # Put the row maximum in the tail lane.
     check_both_targets(fn, (x.to(dtype),), tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize("width", [2, 129])
+def test_amin_with_positive_values_and_nonfinite_tail(width, tmp_path, monkeypatch):
+    x = torch.linspace(1.0, 2.0, width).repeat(5, 1)
+    x[0, -1] = torch.nan
+    x[1, -1] = -torch.inf
+    x[2].fill_(torch.inf)
+    x[3, -1] = 0.125
+    check_both_targets(
+        lambda t: t.amin(-1), (x,), tmp_path, monkeypatch, equal_nan=True
+    )
 
 
 def test_softmax_nonfinite_rows_match_eager(tmp_path, monkeypatch):

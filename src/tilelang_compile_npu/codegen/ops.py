@@ -143,14 +143,24 @@ class TileLangOpsHandler(DefaultHandler):
     def reciprocal(self, value):
         return self.truediv(1.0, value)
 
+    def neg(self, value):
+        return self._unary("vneg", value)
+
     def exp(self, value):
         return self._unary("vexp", value, precision="ftz_false")
+
+    def log(self, value):
+        # NPU eager log flushes positive FP32 subnormals to zero.
+        return self._unary("vln", value, precision="ftz_true")
 
     def sigmoid(self, value):
         return self.reciprocal(self.add(self.exp(self.sub(0.0, value)), 1.0))
 
+    def sqrt(self, value):
+        return self._unary("vsqrt", value, precision="ftz_false")
+
     def rsqrt(self, value):
-        return self.reciprocal(self._unary("vsqrt", value, precision="ftz_false"))
+        return self.reciprocal(self.sqrt(value))
 
     def abs(self, value):
         return self._unary("vabs", value)

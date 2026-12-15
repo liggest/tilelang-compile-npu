@@ -46,8 +46,10 @@ class CpuReduction(CpuTileLang):
         self.simd.vsel = lambda src, zero, mask: torch.where(mask, src, zero)
         self.simd.vabs = lambda value, mask: torch.where(mask, value.abs(), 0.0)
         self.simd.vmax = lambda a, b, mask: torch.where(mask, torch.maximum(a, b), 0.0)
+        self.simd.vmin = lambda a, b, mask: torch.where(mask, torch.minimum(a, b), 0.0)
         self.simd.vcadd = self.horizontal_sum
         self.simd.vcmax = self.horizontal_max
+        self.simd.vcmin = self.horizontal_min
 
     @staticmethod
     def horizontal_sum(value, mask):
@@ -59,6 +61,12 @@ class CpuReduction(CpuTileLang):
     def horizontal_max(value, mask):
         result = torch.full_like(value, torch.nan)
         result[0] = value[mask].amax()
+        return result
+
+    @staticmethod
+    def horizontal_min(value, mask):
+        result = torch.full_like(value, torch.nan)
+        result[0] = value[mask].amin()
         return result
 
     @staticmethod
@@ -112,6 +120,22 @@ def test_row_sum_replays_reduction_and_has_no_tail_or_row_overrun(rows, width, f
     )
 
 
+@pytest.mark.parametrize("width", [2, 65, 129, 256])
+def test_amin_ignores_inactive_lanes_and_keeps_the_last_value(width):
+    x = torch.arange(1, 7 * width + 1, dtype=torch.float32).view(7, width)
+    x[0, -1] = torch.nan
+    x[1, -1] = -torch.inf
+    x[2].fill_(torch.inf)
+    x[3, -1] = 0.125
+    # Keep short reductions as Loop IR reductions when testing the row template.
+    with config.patch(unroll_reductions_threshold=0):
+        source, _, _ = emit(lambda t: t.amin(-1), x)
+    expected = x.amin(-1)
+    torch.testing.assert_close(
+        execute(source, x, expected.shape), expected, rtol=0, atol=0, equal_nan=True
+    )
+
+
 @pytest.mark.parametrize("input_shape", [(1, 13, 2, 32), (1, 13, 64)])
 def test_rank_four_abs_amax_replays_contiguous_rows(input_shape):
     def abs_amax(x):
@@ -134,7 +158,7 @@ def test_rank_four_abs_amax_replays_contiguous_rows(input_shape):
         (sum_rows, torch.empty((129, 13)).T, "requires contiguous buffers"),
         (sum_rows, torch.empty((14, 129))[1:], "zero storage offset"),
         (lambda x: x.sum(0), torch.empty((13, 129)), "same-row dense accesses"),
-        (lambda x: x.amin(-1), torch.empty((13, 129)), "sum or max by row"),
+        (lambda x: x.prod(-1), torch.empty((13, 129)), "sum, max or min by row"),
         (sum_rows, torch.empty((13, 129), dtype=torch.float16), "requires an FP32 sum"),
         (sum_rows, torch.empty((13, 257)), "width 2"),
     ],

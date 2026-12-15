@@ -3,7 +3,7 @@
 from types import SimpleNamespace
 
 import torch
-from torch._inductor import ir, lowering
+from torch._inductor import config, ir, lowering
 
 from tilelang_compile_npu.lowering.vector import register_vector_lowerings
 
@@ -51,3 +51,30 @@ def test_vector_dispatch_preserves_other_lowerings(monkeypatch):
         assert active[op](tensor(fp32)) == op
         assert active[op](tensor(torch.bfloat16)) == "upstream"
         assert active[op](tensor(fp32, "cpu")) == "upstream"
+
+
+def test_short_row_unrolling_is_disabled_only_in_npu_lowerings(monkeypatch):
+    from torch_npu._inductor.lowering_patch import capture_lowering_baseline
+
+    baseline = capture_lowering_baseline()
+    active = lowering.lowerings.copy()
+    monkeypatch.setattr(lowering, "lowerings", active)
+    aten = torch.ops.aten
+    ops = (aten.amin.default, aten.amax.default, aten.sum.dim_IntList, aten.mean.dim)
+
+    def upstream(x):
+        return config.unroll_reductions_threshold
+
+    for op in ops:
+        monkeypatch.setitem(baseline.lowerings_copy, op, upstream)
+        active[op] = upstream
+    register_vector_lowerings()
+    with config.patch(unroll_reductions_threshold=8):
+        for op in ops:
+            assert (
+                active[op](SimpleNamespace(get_device=lambda: torch.device("npu"))) == 0
+            )
+            assert (
+                active[op](SimpleNamespace(get_device=lambda: torch.device("cpu"))) == 8
+            )
+            assert config.unroll_reductions_threshold == 8

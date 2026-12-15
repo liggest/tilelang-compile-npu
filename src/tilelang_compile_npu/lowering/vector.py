@@ -1,10 +1,10 @@
-"""Native NPU boundaries for FP8 conversion and FP32 scale arithmetic."""
+"""NPU lowering choices for row reductions and low-precision scale arithmetic."""
 
 import torch
 
 
 def register_vector_lowerings():
-    from torch._inductor import ir, lowering
+    from torch._inductor import config, ir, lowering
     from torch_npu._inductor.lowering_patch import install_device_lowering_dispatch
 
     convert = torch.ops.prims.convert_element_type.default
@@ -48,4 +48,17 @@ def register_vector_lowerings():
     lowering.lowerings[convert] = lower_convert
     for op in scale_ops:
         lowering.lowerings[op] = lower_fp32_unary(op)
-    install_device_lowering_dispatch((convert, *scale_ops))
+
+    # Unrolling short rows into pointwise strided loads bypasses the row
+    # kernel. Keep the native reduction IR even below Inductor's threshold.
+    row_ops = (
+        aten.amin.default,
+        aten.amax.default,
+        aten.sum.dim_IntList,
+        aten.mean.dim,
+    )
+    for op in row_ops:
+        lowering.lowerings[op] = config.patch(unroll_reductions_threshold=0)(
+            lowering.lowerings[op]
+        )
+    install_device_lowering_dispatch((convert, *scale_ops, *row_ops))

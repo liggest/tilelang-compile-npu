@@ -331,11 +331,11 @@ def test_training_is_outside_current_scope():
 
 def test_unknown_op_is_rejected_by_actual_replay():
     kernel, graph = make_kernel(
-        expression=lambda load, index: virtualized.ops.log(load["left"](index))
+        expression=lambda load, index: virtualized.ops.sin(load["left"](index))
     )
     with (
         V.set_graph_handler(graph),
-        pytest.raises(NotImplementedError, match="ops.log"),
+        pytest.raises(NotImplementedError, match="ops.sin"),
     ):
         kernel.codegen()
 

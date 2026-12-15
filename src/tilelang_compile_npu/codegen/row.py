@@ -28,6 +28,7 @@ MAX_WIDTH = 4 * LANES
 REDUCTIONS = {
     "sum": ("0.0", "vadd", "vcadd"),
     "max": ('float("-inf")', "vmax", "vcmax"),
+    "min": ('float("inf")', "vmin", "vcmin"),
 }
 
 
@@ -99,7 +100,7 @@ class RowPhase(WrapperHandler):
             or reduction_type != self.reduction_kind
         ):
             raise NotImplementedError(
-                "TileLang row reduction requires an FP32 sum or max"
+                "TileLang row reduction requires an FP32 sum, max or min"
             )
         return self.ops.as_fp32(value)
 
@@ -231,7 +232,7 @@ class TileLangRowKernel:
             or not 2 <= width <= MAX_WIDTH
         ):
             raise NotImplementedError(
-                f"TileLang sum requires static rows and width 2..{MAX_WIDTH}"
+                f"TileLang row reduction requires static rows and width 2..{MAX_WIDTH}"
             )
         self.rows, self.width = int(rows), int(width)
         self.row = ROW if rows > 1 else 0
@@ -248,7 +249,7 @@ class TileLangRowKernel:
                     or prod(sizes) != rows
                 ):
                     raise NotImplementedError(
-                        "TileLang requires an independent sum or max by row"
+                        "TileLang requires an independent sum, max or min by row"
                     )
                 phase = RowPhase(self, self.width, kind)
                 indices, reduce_indices = loop_indices(sizes, self.row), [self.col]

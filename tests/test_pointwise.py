@@ -371,6 +371,34 @@ def test_special_values(target, operation, tmp_path):
 
 
 @pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("fn", [torch.neg, torch.sqrt, torch.log])
+def test_unary_math_special_values(target, fn, tmp_path):
+    limits = torch.finfo(torch.float32)
+    values = [
+        torch.nan,
+        torch.inf,
+        -torch.inf,
+        0.0,
+        -0.0,
+        1.0,
+        -1.0,
+        0.5,
+        2.0,
+        limits.max,
+        limits.tiny,
+        limits.tiny / 2,
+        -limits.tiny / 2,
+    ]
+    x = torch.tensor(values).repeat(5).npu()
+    _check(fn, (x,), target, tmp_path, signed_zero=True)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_silu_fuses_negation_into_one_kernel(target, tmp_path):
+    _check(torch.nn.functional.silu, (_tensor((7, 129)),), target, tmp_path)
+
+
+@pytest.mark.parametrize("target", TARGETS)
 @pytest.mark.parametrize(
     "unsupported", ("noncontiguous", "offset", "expanded", "dtype")
 )
