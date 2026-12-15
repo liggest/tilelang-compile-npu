@@ -1,0 +1,66 @@
+"""Generate a SIMT gather and segmented row sum for dense embedding tables."""
+
+from torch._inductor.utils import IndentedBuffer, ceildiv
+
+
+def embedding_bag_source(
+    shape, count, bags, index_dtype, include_last_offset, max_blocks
+):
+    rows, width = shape
+    offsets = bags + int(include_last_offset)
+    threads = 128
+    tiles = ceildiv(bags * width, threads)
+    blocks = min(max_blocks, tiles)
+    # NPU sum uses include_last_offset only to determine bag count. Even with
+    # a short sentinel the final segment extends to indices.numel().
+    end = (
+        f"T.if_then_else(bag + 1 < {bags}, O[bag + 1], "
+        f'T.Cast("{index_dtype}", {count}))'
+    )
+    valid = (
+        f"(bag > 0 or start == 0) and 0 <= start and start <= end and end <= {count}"
+    )
+    # Guard each dependent load before narrowing. Check bounds once per bag
+    # and index outside the VF because PTO cannot lower traps inside the loop.
+    source = IndentedBuffer()
+    source.splice(f"""
+        import tilelang.ascend.language as T
+
+        @T.prim_func
+        def main(
+            W: T.Tensor({shape}, "float32"),
+            I: T.Tensor(({count},), "{index_dtype}"),
+            O: T.Tensor(({offsets},), "{index_dtype}"),
+            Y: T.Tensor(({bags}, {width}), "float32"),
+        ):
+            with T.Kernel({blocks}) as block:
+                for tile in T.serial({ceildiv(tiles, blocks)}):
+                    with T.SimtVF(threads={threads}):
+                        for thread in T.Parallel({threads}):
+                            lane = (tile * {blocks} + block) * {threads} + thread
+                            if lane < {bags * width}:
+                                bag = lane // {width}
+                                col = lane % {width}
+                                start = O[bag]
+                                end = {end}
+                                valid = {valid}
+                                acc = T.alloc_var("float32", init=0.0)
+                                if valid:
+                                    for pos in T.serial(T.Cast("int32", start), T.Cast("int32", end)):
+                                        row = I[pos]
+                                        if 0 <= row and row < {rows}:
+                                            acc += W[T.Cast("int32", row), col]
+                                Y[bag, col] = acc
+                for group in T.serial({ceildiv(bags, blocks)}):
+                    bag = group * {blocks} + block
+                    if bag < {bags}:
+                        start = O[bag]
+                        end = {end}
+                        T.device_assert({valid}, no_stack_info=True)
+                for group in T.serial({ceildiv(count, blocks)}):
+                    pos = group * {blocks} + block
+                    if pos < {count}:
+                        row = I[pos]
+                        T.device_assert(0 <= row and row < {rows}, no_stack_info=True)
+    """)
+    return source.getvalue()
