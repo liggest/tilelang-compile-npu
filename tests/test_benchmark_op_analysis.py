@@ -1,4 +1,333 @@
+import json
+import subprocess
+import sys
 from types import SimpleNamespace
+
+import pytest
+
+from benchmarks.op_analysis.correlate import correlate, ns
+from benchmarks.op_analysis.metrics import compare, pipeline
+from benchmarks.op_analysis.report import analyze
+
+
+def event(name, ts, *, tid=7, pid=1, dur=1, args=None, **kwargs):
+    return dict(
+        name=name, ph="X", ts=ts, dur=dur, pid=pid, tid=tid, args=args or {}, **kwargs
+    )
+
+
+def device(task, ts, connection):
+    return event(
+        "same",
+        ts,
+        pid=2,
+        tid=61,
+        args={
+            "Task Id": task,
+            "Physic Stream Id": 61,
+            "connection_id": connection,
+        },
+    )
+
+
+def row(task, ts):
+    return dict(task=str(task), device="4", stream="61", start_ns=ns(ts))
+
+
+def test_direct_launch_and_async_queue_correlate_by_identity_not_order():
+    ts = "1797258956822834.934"
+    later = "1797258956822834.935"
+    assert ns(later) - ns(ts) == 1
+    events = [
+        event("benchmark.forward", 0, dur=50),
+        event("benchmark.site:A", 1, dur=10),
+        event("benchmark.site:B", 20, dur=10),
+        event(
+            "AscendCL@aclrtLaunchKernelWithHostArgs",
+            3,
+            pid=3,
+            args={"connection_id": 2},
+        ),
+        event("Runtime@LaunchKernelV2", 3, pid=3, args={"connection_id": 3}),
+        event("Enqueue@op", 21, cat="enqueue", args={"correlation_id": 19}),
+        event(
+            "Dequeue@op", 70, tid=9, dur=5, cat="dequeue", args={"correlation_id": 19}
+        ),
+        event("Node@launch", 72, tid=9, pid=3, args={"connection_id": 4}),
+        device(12, ts, 2),
+        device(12, later, 4),
+        device(13, 203, 2),
+        device(14, 205, 5),
+    ]
+    tasks = [row(12, later), row(12, ts), row(13, 203), row(14, 205)]
+    sites = {s: {"sources": [s]} for s in ("A", "B")}
+    assert correlate(events, tasks, sites) == 1
+    assert [t.get("site") for t in tasks] == ["B", "A", "A", None]
+    assert tasks[-1]["unmatched"] == "no linked host marker"
+
+
+def test_flow_fallback_and_conflicting_links():
+    events = [
+        event("benchmark.forward", 0, dur=100),
+        event("benchmark.site:A", 5, dur=10),
+        event("benchmark.site:B", 20, dur=10),
+        dict(cat="async_npu", ph="s", pid=1, tid=7, ts=8, id=20),
+        dict(cat="async_npu", ph="f", pid=2, tid=61, ts=102, id=20),
+        device(7, 102, 3),
+    ]
+    sites = {s: {"sources": [s]} for s in ("A", "B")}
+    tasks = [row(7, 102)]
+    correlate(events, tasks, sites)
+    assert tasks[0]["site"] == "A"
+    events.append(event("Node@launch", 21, args={"connection_id": 3}))
+    tasks = [row(7, 102)]
+    correlate(events, tasks, sites)
+    assert "ambiguous" in tasks[0]["unmatched"]
+    tasks = [row(7, 102), row(7, 102)]
+    correlate(events, tasks, sites)
+    assert all("ambiguous device" in t["unmatched"] for t in tasks)
+
+
+def test_pipeline_uses_time_columns_and_keeps_missing_distinct_from_zero():
+    tasks = [
+        {
+            "core": "MIX_AIC",
+            "pmu": {
+                "aic_total_cycles": "100",
+                "aiv_total_cycles": "20",
+                "aic_mac_time(us)": "0.4",
+                "aiv_vec_time(us)": "0",
+                "aiv_mte2_time(us)": "1",
+            },
+        },
+        {
+            "core": "AI_VECTOR_CORE",
+            "pmu": {"aiv_vec_time(us)": "0", "aiv_mte2_ratio": "0.8"},
+        },
+    ]
+    result = pipeline(tasks, 2)
+    assert result["aic_mac"] == {"applicable": 1, "measured": 1, "us": 0.2}
+    assert result["aiv_vec"]["us"] == 0
+    assert result["aiv_mte2"] == {"applicable": 2, "measured": 1, "us": None}
+    tasks[0]["pmu"]["aiv_total_cycles"] = "0"
+    assert pipeline(tasks[:1], 1)["aiv_vec"]["applicable"] == 0
+    tasks[0]["pmu"]["aic_total_cycles"] = "0"
+    assert pipeline(tasks[:1], 1)["aiv_vec"]["us"] is None
+
+
+def run_data(edges):
+    nodes = [
+        {"id": s, "target": "relu", "op": "call_function", "inputs": [], "modules": []}
+        for s in "abcd"
+    ]
+    sites = {s: {"sources": list(s)} for s in edges}
+    tasks = []
+    for forward in range(2):
+        for site, timings in edges.items():
+            for us in timings:
+                tasks.append(
+                    dict(
+                        id=len(tasks),
+                        name="same",
+                        core="AI_VECTOR_CORE",
+                        site=site,
+                        duration_us=us,
+                        forward=forward,
+                        pmu={
+                            "aiv_vec_time(us)": str(us / 2),
+                            "aiv_mte2_time(us)": "0",
+                            "aiv_mte3_time(us)": "0",
+                        },
+                    )
+                )
+    return dict(nodes=nodes, sites=sites, tasks=tasks, calls=2, errors=[])
+
+
+def test_transitive_groups_count_split_and_shared_tasks_once():
+    runs = {
+        "eager": run_data({"a": [2, 1], "b": [3], "c": [2], "d": []}),
+        "triton": run_data({"ab": [4], "c": [1]}),
+        "pto": run_data({"a": [1], "bc": [3]}),
+    }
+    data = compare(runs)
+    group, view = data["groups"]
+    assert group["sources"] == list("abc")
+    assert view["backends"]["eager"]["status"] == "no_device_work"
+    eager, triton, pto = group["backends"].values()
+    assert eager["us"] == 8
+    assert triton["us"] == 5
+    assert pto["delta_us"] == -4
+    assert pto["speedup"] == 2
+    assert pto["pipeline"]["aiv_vec"]["delta_us"] == -2
+    assert len(eager["task_ids"]) == len(set(eager["task_ids"])) == 8
+    assert runs["eager"]["sites"]["a"]["us"] == 3
+    assert runs["pto"]["sites"]["bc"]["sources"] == ["b", "c"]
+
+
+def test_partial_mapping_conserves_time_and_does_not_invent_speedups():
+    runs = {
+        "eager": run_data({"a": [1], "b": [2], "c": [3], "d": []}),
+        "pto": run_data({"ab": [2], "c": [1]}),
+    }
+    runs["pto"]["tasks"][0]["unmatched"] = "no linked host marker"
+    data = compare(runs)
+    coverage = runs["pto"]["coverage"]
+    assert coverage["matched"] == 3
+    assert coverage["time_fraction"] == pytest.approx(4 / 6)
+    grouped = sum(g["backends"]["pto"]["us"] or 0 for g in data["groups"])
+    assert grouped * 2 + coverage["unmatched_us"] == coverage["total_us"]
+    assert "speedup" not in data["groups"][0]["backends"]["pto"]
+
+
+def save_run(root):
+    case = "suite/case"
+    report = {
+        "cases": [case],
+        "profile_calls": 1,
+        "runs": {
+            backend: {
+                "cases": {case: {"kernel": {"task_count": 1, "sum_per_call_us": us}}}
+            }
+            for backend, us in (("eager", 6), ("pto", 2))
+        },
+        "op_analysis": {"worker_errors": {}},
+    }
+    (root / "report.json").write_text(json.dumps(report))
+    for backend, duration in (("eager", 6), ("pto", 2)):
+        path = root / "artifacts" / case / backend / "op_analysis"
+        path.mkdir(parents=True)
+        (path / "compile_metadata.json").write_text(
+            json.dumps(
+                {
+                    "calls": 1,
+                    "backend": backend,
+                    "sites": {"x": {"sources": ["x"]}},
+                    "nodes": [
+                        {
+                            "id": "x",
+                            "target": "relu",
+                            "op": "call_method",
+                            "modules": [],
+                            "inputs": [],
+                        }
+                    ],
+                }
+            )
+        )
+        csv = (
+            "Task ID,Stream ID,Device_id,Name,Accelerator Core,Start Time(us),Duration(us),"
+            "aiv_vec_time(us),aiv_mte2_time(us),aiv_mte3_time(us)\n"
+            f"8,61,4,same,AI_VECTOR_CORE,110,{duration},0.2,0.5,0.1\n"
+        )
+        (path / "kernel_details.csv").write_text(csv)
+        (path.parent / "kernel_details.csv").write_text(csv)
+        (path / "trace_view.json").write_text(
+            json.dumps(
+                {
+                    "traceEvents": [
+                        event("benchmark.forward", 0, dur=30),
+                        event("benchmark.site:x", 5, dur=10),
+                        event("AscendCL@launch", 6, args={"connection_id": 1}),
+                        device(8, 110, 1),
+                    ]
+                }
+            )
+        )
+    return path
+
+
+def test_offline_cli_no_torch_or_npu_and_deterministic_replay(tmp_path):
+    save_run(tmp_path)
+    before = (tmp_path / "report.json").read_bytes()
+    subprocess.run(
+        [sys.executable, "-S", "-m", "benchmarks.op_analysis", str(tmp_path)],
+        check=True,
+    )
+    rendered = (tmp_path / "op_analysis.md").read_text()
+    assert "加速比" in rendered and "| 2.000 | -4.000 | 3.00× |" in rendered
+    saved = (tmp_path / "op_analysis.json").read_bytes()
+    analyze(tmp_path)
+    assert (tmp_path / "op_analysis.json").read_bytes() == saved
+    assert (tmp_path / "report.json").read_bytes() == before
+
+
+def test_compiled_sequence_mismatch_keeps_diagnostic_timings_separate(tmp_path):
+    path = save_run(tmp_path)
+    regular = path.parent / "kernel_details.csv"
+    header, row = regular.read_text().splitlines()
+    old = row.replace("same", "old").replace(",110,2,", ",110,4,")
+    regular.write_text(f"{header}\n{old}\n{old}\n")
+    report = json.loads((tmp_path / "report.json").read_text())
+    report["runs"]["pto"]["cases"]["suite/case"]["kernel"].update(
+        task_count=2, sum_per_call_us=8
+    )
+    (tmp_path / "report.json").write_text(json.dumps(report))
+    case = analyze(tmp_path)["cases"]["suite/case"]
+    seq = case["runs"]["pto"]["sequence"]
+    assert seq["matches"] is False and seq["index"] == 0
+    assert case["totals"]["pto"]["regular"]["speedup"] == 0.75
+    assert case["totals"]["pto"]["diagnostic"]["speedup"] == 3
+    assert case["groups"][0]["backends"]["pto"]["speedup"] == 3
+    rendered = (tmp_path / "op_analysis.md").read_text()
+    assert "| PTO | 2 | 8.000 | 0.75× | 1 | 2.000 | 3.00× | **不一致**" in rendered
+    assert "无法解释主报告" in rendered and "`old`" in rendered
+    regular.write_text(f"{header}\n{row}\n{row}\n")
+    case = analyze(tmp_path)["cases"]["suite/case"]
+    assert case["runs"]["pto"]["sequence"] == {"matches": False, "index": 1}
+
+
+def test_matching_names_still_report_different_block_counts(tmp_path):
+    path = save_run(tmp_path)
+    for directory, blocks in ((path, 8), (path.parent, 16)):
+        csv = directory / "kernel_details.csv"
+        header, row = csv.read_text().splitlines()
+        csv.write_text(f"{header},Block Num\n{row},{blocks}\n")
+    case = analyze(tmp_path)["cases"]["suite/case"]
+    assert case["runs"]["pto"]["sequence"] == {"matches": True, "different_blocks": 1}
+    assert "Block 数不同" in (tmp_path / "op_analysis.md").read_text()
+
+
+def test_group_explains_fx_name_and_uses_saved_innermost_frame(tmp_path):
+    path = save_run(tmp_path)
+    for backend in ("eager", "pto"):
+        meta = path.parents[1] / backend / "op_analysis" / "compile_metadata.json"
+        data = json.loads(meta.read_text())
+        data["nodes"][0]["source"] = (
+            '  File "/ref/outer.py", line 1, in forward\n    y = self.foo()\n'
+            '  File "/ref/model.py", line 87, in foo\n    x = t.relu()\n'
+        )
+        meta.write_text(json.dumps(data))
+    analyze(tmp_path)
+    markdown = (tmp_path / "op_analysis.md").read_text()
+    assert "ReLU · FX 节点 `x` · `model.py:87` · `x = t.relu()`" in markdown
+    assert "outer.py" not in markdown
+
+
+def test_offline_partial_export_retains_available_measurements(tmp_path):
+    path = save_run(tmp_path)
+    csv = path / "kernel_details.csv"
+    csv.write_text(csv.read_text().replace("aiv_vec_time(us)", "aiv_vec_ratio"))
+    data = analyze(tmp_path)["cases"]["suite/case"]
+    result = data["groups"][0]["backends"]["pto"]
+    assert result["speedup"] == 3
+    assert result["pipeline"]["aiv_vec"]["us"] is None
+    assert result["pipeline"]["aiv_mte2"]["us"] == 0.5
+    assert data["runs"]["pto"]["status"] == "partial"
+    assert "0/1 applicable" in (tmp_path / "op_analysis.md").read_text()
+    (path / "trace_view.json").unlink()
+    data = analyze(tmp_path)["cases"]["suite/case"]
+    assert data["runs"]["pto"]["coverage"]["unmatched_us"] == 2
+    assert data["totals"]["pto"]["diagnostic"]["speedup"] is None
+    assert data["runs"]["eager"]["coverage"]["matched"] == 1
+    assert "speedup" not in data["groups"][0]["backends"]["pto"]
+    csv.unlink()
+    (path / "compile_metadata.json").write_text(
+        json.dumps({"backend": "pto", "calls": 1, "errors": ["compiler failed"]})
+    )
+    assert (
+        analyze(tmp_path)["cases"]["suite/case"]["runs"]["pto"]["errors"][0]
+        == "compiler failed"
+    )
 
 
 def test_both_workers_bypass_persisted_graphs(tmp_path, monkeypatch):
@@ -29,6 +358,21 @@ def test_both_workers_bypass_persisted_graphs(tmp_path, monkeypatch):
         capture.capture_backend(args, cases)
         assert config.fx_graph_cache and config.fx_graph_remote_cache
     assert observed == [(False, False), (False, False)]
+
+
+def test_eager_sequence_and_graph_mismatches_block_comparison(tmp_path):
+    path = save_run(tmp_path)
+    regular = path.parents[1] / "eager" / "kernel_details.csv"
+    regular.write_text(regular.read_text().replace("same", "different"))
+    case = analyze(tmp_path)["cases"]["suite/case"]
+    assert "sequences differ" in case["runs"]["eager"]["errors"][0]
+    assert "speedup" not in case["groups"][0]["backends"]["pto"]
+    meta = path / "compile_metadata.json"
+    data = json.loads(meta.read_text())
+    data["nodes"][0]["modules"] = ["other.layer"]
+    meta.write_text(json.dumps(data))
+    case = analyze(tmp_path)["cases"]["suite/case"]
+    assert case["runs"]["pto"]["coverage"]["matched"] == 0
 
 
 def test_wrapper_provenance_excludes_materialized_inputs_and_recovers_gather():
