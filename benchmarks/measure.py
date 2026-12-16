@@ -20,6 +20,14 @@ import torch_npu
 from torch._inductor import config
 from torch.utils._pytree import tree_flatten
 
+# Inductor's persisted graph can outlive changes to this repo's lowerings
+# and wrappers. Build both profiles from the current implementation while
+# allowing the underlying kernel compilers to reuse their own caches.
+BENCHMARK_CONFIG = {
+    "triton.cudagraphs": False,
+    "fx_graph_cache": False,
+    "fx_graph_remote_cache": False,
+}
 KERNEL_CORES = {"AI_CORE", "AI_VECTOR_CORE", "AI_CPU", "MIX_AIC", "MIX_AIV"}
 MIN_WARMUP_CALLS = 20
 PROFILE_WARMUP_CALLS = 3
@@ -310,6 +318,7 @@ def measure_backend(args, cases, save_report):
         },
         "cann": os.environ.get("ASCEND_HOME_PATH"),
         "msprof": shutil.which("msprof"),
+        "inductor_config": BENCHMARK_CONFIG,
         "min_warmup_calls": MIN_WARMUP_CALLS,
         "profile_warmup_calls": PROFILE_WARMUP_CALLS,
         "cases": {},
@@ -321,7 +330,7 @@ def measure_backend(args, cases, save_report):
         report["cases"][name] = result
         save_report(report)
 
-    with torch.inference_mode(), config.patch({"triton.cudagraphs": False}):
+    with torch.inference_mode(), config.patch(BENCHMARK_CONFIG):
         for name, case in cases.items():
             print(f"{args.worker} / {name}", flush=True)
             artifacts = args.output_dir / "artifacts" / name / args.worker
