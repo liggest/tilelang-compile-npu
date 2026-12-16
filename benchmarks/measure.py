@@ -1,6 +1,5 @@
 """Measure one torch.compile backend in its own process."""
 
-import csv
 import importlib.metadata
 import json
 import math
@@ -20,6 +19,9 @@ import torch_npu
 from torch._inductor import config
 from torch.utils._pytree import tree_flatten
 
+from benchmarks.kernels import KERNEL_CORES as KERNEL_CORES
+from benchmarks.kernels import kernel_rows
+
 # Inductor's persisted graph can outlive changes to this repo's lowerings
 # and wrappers. Build both profiles from the current implementation while
 # allowing the underlying kernel compilers to reuse their own caches.
@@ -28,7 +30,6 @@ BENCHMARK_CONFIG = {
     "fx_graph_cache": False,
     "fx_graph_remote_cache": False,
 }
-KERNEL_CORES = {"AI_CORE", "AI_VECTOR_CORE", "AI_CPU", "MIX_AIC", "MIX_AIV"}
 MIN_WARMUP_CALLS = 20
 PROFILE_WARMUP_CALLS = 3
 MAX_PROFILE_ATTEMPTS = 3
@@ -61,10 +62,7 @@ def prepare_triton():
     return True
 
 
-def compile_model(model, backend):
-    if backend == "eager":
-        return torch.compile(model, backend="eager", fullgraph=True, dynamic=False)
-
+def inductor_options(backend):
     options = {"npu_backend": "default"}
     if backend != "triton":
         import tilelang_compile_npu as tlcn
@@ -74,8 +72,19 @@ def compile_model(model, backend):
             "npu_backend": "tilelang",
             "tilelang_options": {"target": backend, "execution_backend": "tvm_ffi"},
         }
+    return options
+
+
+def compile_model(model, backend):
+    if backend == "eager":
+        return torch.compile(model, backend="eager", fullgraph=True, dynamic=False)
+
     return torch.compile(
-        model, backend="inductor", fullgraph=True, dynamic=False, options=options
+        model,
+        backend="inductor",
+        fullgraph=True,
+        dynamic=False,
+        options=inductor_options(backend),
     )
 
 
@@ -88,20 +97,8 @@ def synchronized_call(compiled, inputs):
 def kernel_summary(csv_path, calls):
     timings = defaultdict(list)
     excluded = Counter()
-    with csv_path.open(newline="") as handle:
-        rows = csv.DictReader(handle)
-        required = {"Name", "Accelerator Core", "Duration(us)"}
-        if not required.issubset(rows.fieldnames or ()):
-            raise RuntimeError(f"Missing kernel timing columns in {csv_path}")
-        for row in rows:
-            core = row["Accelerator Core"].strip().upper().replace(" ", "_")
-            if core not in KERNEL_CORES:
-                excluded[core] += 1
-                continue
-            duration = float(row["Duration(us)"])
-            if not math.isfinite(duration) or duration < 0:
-                raise RuntimeError(f"Invalid kernel duration in {csv_path}: {duration}")
-            timings[row["Name"], core].append(duration)
+    for row, core, duration in kernel_rows(csv_path, excluded):
+        timings[row["Name"], core].append(duration)
 
     task_count = sum(map(len, timings.values()))
     if task_count < calls or task_count % calls:
@@ -151,30 +148,39 @@ def validate_trace(path, calls, tasks):
     return launches
 
 
-def profile_once(compiled, inputs, calls, artifacts, keep_trace):
+def capture_profile(compiled, inputs, calls, profile_dir, metrics):
     profiler_api = torch_npu.profiler
-    with tempfile.TemporaryDirectory(prefix="benchprof_") as profile_dir:
-        for _ in range(PROFILE_WARMUP_CALLS):
-            output = synchronized_call(compiled, inputs)
-        with profiler_api.profile(
-            activities=[
-                profiler_api.ProfilerActivity.CPU,
-                profiler_api.ProfilerActivity.NPU,
-            ],
-            schedule=profiler_api.schedule(wait=0, warmup=0, active=1, repeat=1),
-            experimental_config=profiler_api._ExperimentalConfig(
-                profiler_level=profiler_api.ProfilerLevel.Level2,
-                aic_metrics=profiler_api.AiCMetrics.AiCoreNone,
-            ),
-            on_trace_ready=profiler_api.tensorboard_trace_handler(profile_dir),
-        ) as profiler:
-            for _ in range(calls):
-                with torch.profiler.record_function("benchmark.forward"):
-                    output = compiled(*inputs)
-                torch.npu.synchronize()
-            profiler.step()
-        del output
+    for _ in range(PROFILE_WARMUP_CALLS):
+        output = synchronized_call(compiled, inputs)
+    with profiler_api.profile(
+        activities=[
+            profiler_api.ProfilerActivity.CPU,
+            profiler_api.ProfilerActivity.NPU,
+        ],
+        schedule=profiler_api.schedule(wait=0, warmup=0, active=1, repeat=1),
+        experimental_config=profiler_api._ExperimentalConfig(
+            profiler_level=profiler_api.ProfilerLevel.Level2,
+            aic_metrics=metrics,
+        ),
+        on_trace_ready=profiler_api.tensorboard_trace_handler(profile_dir),
+    ) as profiler:
+        for _ in range(calls):
+            with torch.profiler.record_function("benchmark.forward"):
+                output = compiled(*inputs)
+            torch.npu.synchronize()
+        profiler.step()
+    del output
 
+
+def profile_once(compiled, inputs, calls, artifacts, keep_trace):
+    with tempfile.TemporaryDirectory(prefix="benchprof_") as profile_dir:
+        capture_profile(
+            compiled,
+            inputs,
+            calls,
+            profile_dir,
+            torch_npu.profiler.AiCMetrics.AiCoreNone,
+        )
         csv_paths = list(
             Path(profile_dir).glob("*/ASCEND_PROFILER_OUTPUT/kernel_details.csv")
         )
