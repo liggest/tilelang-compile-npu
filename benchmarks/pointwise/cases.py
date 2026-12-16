@@ -9,6 +9,10 @@ def add(a, b):
     return a + b
 
 
+def add_relu(a, b):
+    return (a + b).relu()
+
+
 def sub(a, b):
     return a - b
 
@@ -50,6 +54,7 @@ SUITE = Suite(
             )
             for length in (1024, 1025, 1048576)
         },
+        "add_relu_n1024": Case(add_relu, normal_inputs((1024,), (1024,)), TOLERANCE),
         "bias_chain_2x3x65": Case(chain, normal_inputs((2, 3, 65), (65,)), TOLERANCE),
         "fusion_bias_2x3x65": Case(
             fusion, normal_inputs((2, 3, 65), (65,), ()), TOLERANCE

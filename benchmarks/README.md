@@ -20,7 +20,7 @@ python -m benchmarks.run --suite pointwise --suite residual --device 0
 | 套件 | 测例 | 最新实测 |
 | --- | --- | --- |
 | [examples](examples/README.md) | 复用样例模型，输入由 benchmark 定义 | [报告](examples/report.md) |
-| [pointwise](pointwise/README.md) | 19 个逐元素、广播和融合测例 | [报告](pointwise/report.md) |
+| [pointwise](pointwise/README.md) | 20 个逐元素、广播和融合测例 | [报告](pointwise/report.md) |
 | [residual](residual/README.md) | 六步融合模型 | [报告](residual/report.md) |
 
 ## 测量口径
