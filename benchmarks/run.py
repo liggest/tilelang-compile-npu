@@ -128,6 +128,8 @@ def render_report(report, *, include_artifacts=True):
             )
     if errors:
         lines.extend(["", "## Errors", "", *errors])
+    if include_artifacts and report.get("op_analysis"):
+        lines.extend(["", "[Operator groups and pipeline timings](op_analysis.md)"])
     if include_artifacts:
         lines.extend(["", "[Raw results and environment](report.json)"])
     return "\n".join(lines) + "\n"
@@ -156,7 +158,8 @@ def run_benchmarks(args, case_names):
         "profile_calls": args.profile_calls,
         "runs": {},
     }
-    for backend, label in BACKENDS.items():
+
+    def worker(backend, label, *, diagnostic=False):
         command = [
             sys.executable,
             "-m",
@@ -180,23 +183,30 @@ def run_benchmarks(args, case_names):
             command.extend(("--suite", str(script)))
         for case in case_names:
             command.extend(("--case", case))
-        if args.trace:
+        if diagnostic:
+            command.append("--op-analysis")
+        elif args.trace:
             command.append("--trace")
         if backend == "triton":
             command = ["bash", str(ROOT / "scripts/with_triton_compiler.sh"), *command]
-        log_path = workers / f"{backend}.log"
+        suffix = ".op_analysis" if diagnostic else ""
+        log_path = workers / f"{backend}{suffix}.log"
         print(f"Running {label} ({len(case_names)} cases) · {log_path}", flush=True)
         with log_path.open("w") as log:
             completed = subprocess.run(
                 command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, check=False
             )
+        return completed.returncode
+
+    for backend, label in BACKENDS.items():
+        code = worker(backend, label)
         result_path = workers / f"{backend}.json"
         if result_path.is_file():
             run = json.loads(result_path.read_text())
         else:
             run = {"cases": {}, "worker_error": "Worker did not write results"}
-        if completed.returncode:
-            run["worker_error"] = f"Worker exited with code {completed.returncode}"
+        if code:
+            run["worker_error"] = f"Worker exited with code {code}"
         for case in case_names:
             run["cases"].setdefault(
                 case,
@@ -206,7 +216,20 @@ def run_benchmarks(args, case_names):
                 },
             )
         report["runs"][backend] = run
+    if args.op_analysis:
+        report["op_analysis"] = {"worker_errors": {}}
     write_report(directory, report)
+    if args.op_analysis:
+        for backend, label in BACKENDS.items():
+            code = worker(backend, f"{label} diagnostics", diagnostic=True)
+            if code:
+                report["op_analysis"]["worker_errors"][backend] = (
+                    f"Diagnostic worker exited with code {code}"
+                )
+        write_json(directory / "report.json", report)
+        from benchmarks.op_analysis.report import analyze
+
+        analyze(directory)
     return int(
         any(
             "worker_error" in run
@@ -258,6 +281,11 @@ def main(argv=None):
     parser.add_argument(
         "--trace", action="store_true", help="Keep each trace_view.json"
     )
+    parser.add_argument(
+        "--op-analysis",
+        action="store_true",
+        help="Collect marked profiles and compare operator groups and pipeline timings",
+    )
     parser.add_argument("--worker", choices=BACKENDS, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     try:
@@ -283,6 +311,11 @@ def main(argv=None):
         return 0
 
     if args.worker:
+        if args.op_analysis:
+            from benchmarks.op_analysis.capture import capture_backend
+
+            capture_backend(args, selected)
+            return 0
         from benchmarks.measure import measure_backend
 
         result_path = args.output_dir / "workers" / f"{args.worker}.json"
@@ -301,7 +334,10 @@ def main(argv=None):
             args.output_dir.mkdir(parents=True, exist_ok=True)
         except FileExistsError:
             parser.error(f"--output-dir is not a directory: {args.output_dir}")
-        for name in ("workers", "artifacts", "report.md", "report.json"):
+        reserved = ["workers", "artifacts", "report.md", "report.json"]
+        if args.op_analysis:
+            reserved.extend(["op_analysis.md", "op_analysis.json"])
+        for name in reserved:
             if (args.output_dir / name).exists() or (
                 args.output_dir / name
             ).is_symlink():

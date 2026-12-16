@@ -51,6 +51,23 @@ python -m benchmarks.run --suite pointwise --suite residual --device 0
 
 [Stage 1 历史结果和专项诊断工具](archive/stage1/README.md)
 
+## 算子组和流水线分析
+
+使用 `--op-analysis` 可在常规测量后自动生成算子分析报告。以下命令用内置测例检查各后端是否将加法和 ReLU 融合为一个 kernel。
+
+```bash
+python -m benchmarks.run --suite pointwise --case add_relu_n1024 \
+    --op-analysis --output-dir tmp/results/add-relu
+```
+
+脚本先测量模型的整体性能，生成 `report.md`，再单独采集算子级数据，生成 `op_analysis.md`。两份报告都在 `tmp/results/add-relu/` 下。
+
+先检查 `op_analysis.md` 对照表中的“任务序列”。如果显示“不一致”，请换一个 `--output-dir` 重新运行上面的命令。若复测后仍不一致，先排查报告标出的第一处 kernel 差异，暂不对比该后端的两份结果。
+
+任务序列一致后，可按算子组比较各后端的 kernel、设备耗时和加速比（Eager 耗时 / 后端耗时）。Cube 和 Vector 的各流水线可并行，耗时不能直接相加。
+
+如需离线分析，保留完整运行目录，执行 `python -m benchmarks.op_analysis tmp/results/add-relu`。该命令只用已有数据重新生成 `op_analysis.md` 和 `op_analysis.json`，不会重新测量。
+
 ## 新增测例和套件
 
 运行器会扫描 `benchmarks/` 的一级子目录。脚本用一个顶层 `SUITE = Suite(...)` 声明同时提供套件名和测例。发现时读取声明里的字符串字面量名称，选中套件后才加载脚本。套件名和测例名可用英文字母、数字、下划线和连字符，从字母或数字开头。`all` 是命令行保留的套件名。

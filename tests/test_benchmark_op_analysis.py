@@ -8,6 +8,7 @@ import pytest
 from benchmarks.op_analysis.correlate import correlate, ns
 from benchmarks.op_analysis.metrics import compare, pipeline
 from benchmarks.op_analysis.report import analyze
+from benchmarks.run import main
 
 
 def event(name, ts, *, tid=7, pid=1, dur=1, args=None, **kwargs):
@@ -360,6 +361,51 @@ def test_both_workers_bypass_persisted_graphs(tmp_path, monkeypatch):
     assert observed == [(False, False), (False, False)]
 
 
+def test_regular_results_are_saved_before_diagnostics_even_on_worker_crash(
+    tmp_path, monkeypatch
+):
+    monkeypatch.setattr("benchmarks.run.shutil.which", lambda _: "/bin/msprof")
+    monkeypatch.setattr("benchmarks.run.BACKENDS", {"eager": "Eager"})
+
+    def worker(command, **kwargs):
+        if "--op-analysis" in command:
+            assert (tmp_path / "report.md").exists()
+            return SimpleNamespace(returncode=-9)
+        (tmp_path / "workers/eager.json").write_text(
+            json.dumps(
+                {
+                    "cases": {
+                        "pointwise/add_relu_n1024": {
+                            "status": "ok",
+                            "end_to_end_us": {"median": 6},
+                            "kernel": {"sum_per_call_us": 3},
+                        }
+                    }
+                }
+            )
+        )
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr("benchmarks.run.subprocess.run", worker)
+    assert (
+        main(
+            [
+                "--suite",
+                "pointwise",
+                "--case",
+                "add_relu_n1024",
+                "--output-dir",
+                str(tmp_path),
+                "--op-analysis",
+            ]
+        )
+        == 0
+    )
+    assert "3.000" in (tmp_path / "report.md").read_text()
+    assert "op_analysis.md" in (tmp_path / "report.md").read_text()
+    assert "exited with code -9" in (tmp_path / "op_analysis.md").read_text()
+
+
 def test_eager_sequence_and_graph_mismatches_block_comparison(tmp_path):
     path = save_run(tmp_path)
     regular = path.parents[1] / "eager" / "kernel_details.csv"
@@ -409,3 +455,26 @@ def test_wrapper_provenance_excludes_materialized_inputs_and_recovers_gather():
     gather.meta.clear()
     info = call_metadata([SimpleNamespace(node=fused)], nodes)
     assert info["unknown_origins"] == [gather.name]
+
+
+def test_ordinary_runs_cannot_be_analyzed_or_overwritten(tmp_path, monkeypatch):
+    (tmp_path / "report.json").write_text("{}")
+    with pytest.raises(ValueError, match="--op-analysis"):
+        analyze(tmp_path)
+    output = tmp_path / "custom"
+    output.mkdir()
+    (output / "op_analysis.json").write_text("previous")
+    monkeypatch.setattr("benchmarks.run.shutil.which", lambda _: "/bin/msprof")
+    with pytest.raises(SystemExit, match="2"):
+        main(
+            [
+                "--suite",
+                "pointwise",
+                "--case",
+                "add_relu_n1024",
+                "--op-analysis",
+                "--output-dir",
+                str(output),
+            ]
+        )
+    assert (output / "op_analysis.json").read_text() == "previous"
