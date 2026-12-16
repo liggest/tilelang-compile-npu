@@ -15,10 +15,29 @@ def pointwise_inputs(width, *, generator, device):
     return (*inputs, torch.tensor(0.25, dtype=torch.float32, device=device))
 
 
-def row_inputs(rows, dtype, *, generator, device, weighted=False):
+def masked_sqrt_inputs(*, generator, device):
     import torch
 
-    width = 129
+    x = torch.randn((2, 3, 65), generator=generator)
+    x[0, 0, 0] = torch.inf
+    x[0, 1, 0] = torch.nan
+    enabled = torch.rand(x.shape, generator=generator) > 0.25
+    return x.to(device), enabled.to(device)
+
+
+def embedding_bag_inputs(width, dtype, *, generator, device):
+    import torch
+
+    weight = torch.randn((17, width), generator=generator, dtype=getattr(torch, dtype))
+    # Match the example's repeated index and empty second bag.
+    indices = torch.tensor([2, 2, 5, 1, 7, 0, 9, 4])
+    offsets = torch.tensor([0, 3, 3, 5])
+    return weight.to(device), indices.to(device), offsets.to(device)
+
+
+def row_inputs(rows, dtype, *, generator, device, width=129, weighted=False):
+    import torch
+
     dtype = getattr(torch, dtype)
     x = torch.randn((rows, width), generator=generator, dtype=dtype).to(device)
     if weighted:
@@ -110,6 +129,15 @@ SUITE = Suite(
             partial(pointwise_inputs, 65),
             FP32_TOLERANCE,
         ),
+        "silu": Case(
+            "examples.pointwise:silu", normal_inputs((2, 3, 1024)), FP32_TOLERANCE
+        ),
+        "masked-sqrt": Case(
+            "examples.pointwise:masked_sqrt", masked_sqrt_inputs, FP32_TOLERANCE
+        ),
+        "row-amin": Case(
+            "examples.rowwise:row_min", partial(row_inputs, 13, "float32", width=3)
+        ),
         "row-sum": Case("examples.rowwise:row_sum", partial(row_inputs, 13, "float32")),
         "rmsnorm": Case(
             "examples.rowwise:rmsnorm",
@@ -122,8 +150,37 @@ SUITE = Suite(
         "softmax": Case(
             "examples.rowwise:stable_softmax", partial(row_inputs, 13, "float16")
         ),
+        "log-softmax": Case(
+            "examples.rowwise:log_softmax", partial(row_inputs, 13, "float32")
+        ),
+        **{
+            f"embedding-bag-{mode}-{label}": Case(
+                f"examples.embedding_bag:{model}",
+                partial(embedding_bag_inputs, width, dtype),
+            )
+            for mode, model in (
+                ("sum", "embedding_bag"),
+                ("mean", "embedding_bag_mean"),
+            )
+            for label, dtype, width in (
+                ("fp32", "float32", 13),
+                ("fp16", "float16", 13),
+                ("bf16", "bfloat16", 65),
+            )
+        },
         "matmul": Case(
             "examples.matmul:matmul", normal_inputs((8, 64), (32, 64), dtype="bfloat16")
+        ),
+        "matmul-k257": Case(
+            "examples.matmul:matmul",
+            normal_inputs((8, 257), (32, 257), dtype="bfloat16"),
+        ),
+        "bmm": Case(
+            "examples.matmul:batched_matmul",
+            normal_inputs((3, 8, 63), (3, 32, 63), dtype="bfloat16"),
+        ),
+        "bmm-fp32": Case(
+            "examples.matmul:batched_matmul", normal_inputs((3, 8, 63), (3, 32, 63))
         ),
         "matmul-bias-relu": Case(
             "examples.matmul_fusion:bias_relu", partial(matmul_bias_inputs, 32, 32, 96)

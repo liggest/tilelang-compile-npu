@@ -254,6 +254,34 @@ def test_example_model_has_independent_benchmark_inputs_and_reproducible_seeds()
     assert not torch.equal(first, different)
 
 
+@pytest.mark.parametrize("mode", ["sum", "mean"])
+@pytest.mark.parametrize(
+    ("label", "dtype", "width"),
+    [
+        ("fp32", torch.float32, 13),
+        ("fp16", torch.float16, 13),
+        ("bf16", torch.bfloat16, 65),
+    ],
+)
+def test_embedding_bag_cases_cover_empty_bags_and_repeated_indices(
+    mode, label, dtype, width
+):
+    cases = load_cases(select_suites(("examples",), discover_suites()))
+    model, inputs = cases[f"examples/embedding-bag-{mode}-{label}"].build(
+        generator=torch.Generator().manual_seed(42), device="cpu"
+    )
+    weight, indices, offsets = inputs
+    assert weight.dtype == dtype and weight.shape == (17, width)
+    assert indices[0] == indices[1]
+    assert offsets[1] == offsets[2]
+    result = model(*inputs)
+    expected = weight[indices[:3]].float().sum(dim=0)
+    if mode == "mean":
+        expected /= 3
+    torch.testing.assert_close(result[0], expected.to(dtype))
+    torch.testing.assert_close(result[1], torch.zeros_like(result[1]))
+
+
 def test_case_accepts_a_custom_module_and_input_factory():
     case = Case(torch.nn.ReLU(), normal_inputs((2, 5)))
     model, inputs = case.build(generator=torch.Generator().manual_seed(7), device="cpu")
