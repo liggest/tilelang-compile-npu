@@ -7,8 +7,8 @@ import pytest
 
 from benchmarks.op_analysis.correlate import correlate, ns
 from benchmarks.op_analysis.metrics import compare, pipeline
-from benchmarks.op_analysis.report import analyze
-from benchmarks.run import main
+from benchmarks.op_analysis.report import analyze, render
+from benchmarks.run import main, render_report
 
 
 def event(name, ts, *, tid=7, pid=1, dur=1, args=None, **kwargs):
@@ -252,6 +252,18 @@ def test_offline_cli_no_torch_or_npu_and_deterministic_replay(tmp_path):
     assert (tmp_path / "report.json").read_bytes() == before
 
 
+def test_static_operator_report_keeps_timings_without_artifact_links(tmp_path):
+    save_run(tmp_path)
+    analysis = analyze(tmp_path)
+    full = render(analysis)
+    static = render(analysis, include_artifacts=False)
+    assert "(artifacts/" in full and "(op_analysis.json)" in full
+    assert "(artifacts/" not in static and "(op_analysis.json)" not in static
+    assert "(report.md)" in static
+    assert "| 2.000 | -4.000 | 3.00× |" in static
+    assert "| PTO | 1/1 | 100.0% | ok |" in static
+
+
 def test_compiled_sequence_mismatch_keeps_diagnostic_timings_separate(tmp_path):
     path = save_run(tmp_path)
     regular = path.parent / "kernel_details.csv"
@@ -410,6 +422,9 @@ def test_regular_results_are_saved_before_diagnostics_even_on_worker_crash(
     assert "3.000" in (tmp_path / "report.md").read_text()
     assert "op_analysis.md" in (tmp_path / "report.md").read_text()
     assert "exited with code -9" in (tmp_path / "op_analysis.md").read_text()
+    report = json.loads((tmp_path / "report.json").read_text())
+    static = render_report(report, include_artifacts=False)
+    assert "(op_analysis.md)" in static and "(report.json)" not in static
 
 
 def test_eager_sequence_and_graph_mismatches_block_comparison(tmp_path):

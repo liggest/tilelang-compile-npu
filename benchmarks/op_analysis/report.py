@@ -156,39 +156,38 @@ def totals_table(case, data):
     return lines
 
 
-def coverage_table(case, data):
+def coverage_table(case, data, *, include_artifacts):
     lines = [
         "",
         "**诊断任务归属（全部采集轮次）**",
         "",
-        "| 后端 | 匹配任务数 | 匹配耗时占比 | 状态 | 诊断产物 |",
-        "| --- | ---: | ---: | --- | --- |",
+        "| 后端 | 匹配任务数 | 匹配耗时占比 | 状态 |"
+        + (" 诊断产物 |" if include_artifacts else ""),
+        "| --- | ---: | ---: | --- |" + (" --- |" if include_artifacts else ""),
     ]
     issues = []
     for b, run in data["runs"].items():
         c = run["coverage"]
         frac = c["time_fraction"]
         percent = f"{frac:.1%}" if frac is not None else "N/A"
-        path = f"artifacts/{case}/{b}/op_analysis"
-        labels = {
-            "trace_view.json": "trace",
-            "kernel_details.csv": "CSV",
-            "compile_metadata.json": "编译",
-        }
-        links = (
-            " · ".join(f"[{labels[f]}]({path}/{f})" for f in run["artifacts"]) or "—"
-        )
-        lines.append(
-            f"| {LABELS[b]} | {c['matched']}/{c['tasks']} | {percent} | {run['status']} | {links} |"
-        )
+        row = f"| {LABELS[b]} | {c['matched']}/{c['tasks']} | {percent} | {run['status']} |"
+        if include_artifacts:
+            path = f"artifacts/{case}/{b}/op_analysis"
+            labels = {
+                "trace_view.json": "trace",
+                "kernel_details.csv": "CSV",
+                "compile_metadata.json": "编译",
+            }
+            links = " · ".join(f"[{labels[f]}]({path}/{f})" for f in run["artifacts"])
+            row += f" {links or '—'} |"
+        lines.append(row)
         if c["unmatched_ids"]:
             issues.append(
                 f"- {LABELS[b]} · 未匹配 {len(c['unmatched_ids'])} 条任务，合计 {c['unmatched_us']:.3f} µs（全部采集轮次）"
             )
         for error in run["errors"]:
-            issues.append(
-                f"- {LABELS[b]} · {error.splitlines()[0]} ([日志](workers/{b}.op_analysis.log))"
-            )
+            log = f" ([日志](workers/{b}.op_analysis.log))" if include_artifacts else ""
+            issues.append(f"- {LABELS[b]} · {error.splitlines()[0]}{log}")
     if issues:
         lines.extend(["", *issues])
     return lines
@@ -271,11 +270,12 @@ def group_tables(index, group, nodes, runs):
     return lines
 
 
-def render(analysis):
+def render(analysis, *, include_artifacts=True):
     lines = [
         "# 算子组与流水线分析",
         "",
-        "[常规性能报告](report.md) · [原始映射和任务明细](op_analysis.json)",
+        "[常规性能报告](report.md)"
+        + (" · [原始映射和任务明细](op_analysis.json)" if include_artifacts else ""),
         "",
         "常规列来自主报告。诊断列和下方各组来自另一次带标记和流水线计数的采集。任务序列按 kernel 名称和核类型逐条核对，即使一致，两次耗时也会有差异。",
         "",
@@ -287,7 +287,7 @@ def render(analysis):
     ]
     for case, data in analysis["cases"].items():
         lines.extend(totals_table(case, data))
-        lines.extend(coverage_table(case, data))
+        lines.extend(coverage_table(case, data, include_artifacts=include_artifacts))
         nodes = {n["id"]: n for n in data["nodes"]}
         for index, group in enumerate(data["groups"], 1):
             lines.extend(group_tables(index, group, nodes, data["runs"]))

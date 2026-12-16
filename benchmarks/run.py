@@ -129,7 +129,7 @@ def render_report(report, *, include_artifacts=True):
             )
     if errors:
         lines.extend(["", "## Errors", "", *errors])
-    if include_artifacts and report.get("op_analysis"):
+    if report.get("op_analysis"):
         lines.extend(["", "[Operator groups and pipeline timings](op_analysis.md)"])
     if include_artifacts:
         lines.extend(["", "[Raw results and environment](report.json)"])
