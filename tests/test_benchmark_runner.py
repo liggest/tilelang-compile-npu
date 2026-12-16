@@ -254,6 +254,36 @@ def test_example_model_has_independent_benchmark_inputs_and_reproducible_seeds()
     assert not torch.equal(first, different)
 
 
+def test_dlrm_cases_share_reproducible_inputs_and_preserve_cpu_rng():
+    state = torch.random.get_rng_state()
+    cases = load_cases(select_suites(("dlrm",), discover_suites()))
+    assert set(cases) == {"dlrm/dot-b256", "dlrm/cat-b256"}
+
+    def build(name):
+        return cases[f"dlrm/{name}-b256"].build(
+            generator=torch.Generator().manual_seed(42), device="cpu"
+        )
+
+    dot, inputs = build("dot")
+    cat, other = build("cat")
+    assert torch.equal(state, torch.random.get_rng_state())
+    torch.testing.assert_close(inputs, other)
+    dense, offsets, indices = inputs
+    assert dense.shape == (256, 13)
+    assert len(offsets) == len(indices) == 4
+    for table, starts, ids in zip(dot.emb_l, offsets, indices, strict=True):
+        torch.testing.assert_close(starts, torch.arange(0, 1280, 5))
+        assert ids.shape == (1280,)
+        assert 0 <= ids.min() and ids.max() < table.num_embeddings
+
+    with torch.inference_mode():
+        for model, width in ((dot, 26), (cat, 80)):
+            assert model.top_l[0].in_features == width
+            result = model(*inputs)
+            assert result.shape == (256, 1)
+            assert ((0 <= result) & (result <= 1)).all()
+
+
 @pytest.mark.parametrize("mode", ["sum", "mean"])
 @pytest.mark.parametrize(
     ("label", "dtype", "width"),
