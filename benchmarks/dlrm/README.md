@@ -10,6 +10,8 @@ python -m benchmarks.run --suite dlrm --case dot-b256 --trace
 python -m benchmarks.run --suite dlrm --op-analysis
 ```
 
+[四后端实测报告](report.md) · [算子组和流水线分析](op_analysis.md)
+
 ## 模型和输入
 
 [两个测例](cases.py) 都使用 batch 256。底层 MLP 将 13 个稠密特征映射为 16 维向量。4 张 EmbeddingBag 表分别有 1000、1200、800、2000 行，每行 16 维，每个样本在每张表中查 5 个索引并求和。顶层 MLP 接收特征交互结果，输出点击概率。

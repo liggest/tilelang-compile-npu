@@ -6,6 +6,7 @@
 
 ```bash
 python -m benchmarks.run --suite residual --trace
+python -m benchmarks.run --suite residual --op-analysis
 ```
 
-[四后端实测报告](report.md)
+[四后端实测报告](report.md) · [算子组和流水线分析](op_analysis.md)
