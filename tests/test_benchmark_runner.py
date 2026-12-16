@@ -1,3 +1,4 @@
+import importlib.metadata
 import json
 from types import SimpleNamespace
 
@@ -119,6 +120,21 @@ def test_output_validation_pairs_dict_values_by_key():
         {"metadata": None, "values": torch.ones(2)},
         {"values": torch.ones(2), "metadata": None},
     )
+
+
+def test_triton_package_is_optional_only_for_other_backends(monkeypatch):
+    def version(package):
+        if package == "triton-ascend":
+            raise importlib.metadata.PackageNotFoundError(package)
+        return "1.0"
+
+    monkeypatch.setattr(importlib.metadata, "version", version)
+    for backend in ("eager", "ascend", "pto"):
+        versions = measure.package_versions(backend)
+        assert versions["triton-ascend"] == "not installed"
+        assert versions["tilelang"] == "1.0"
+    with pytest.raises(importlib.metadata.PackageNotFoundError, match="triton-ascend"):
+        measure.package_versions("triton")
 
 
 @pytest.mark.parametrize("interrupted", [False, True], ids=("retry", "worker-crash"))

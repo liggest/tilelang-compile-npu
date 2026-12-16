@@ -312,16 +312,25 @@ def measure_case(case, args, artifacts, checkpoint):
     return {**result, "status": "ok", "kernel": kernel}
 
 
+def package_versions(backend):
+    versions = {}
+    for package in ("torch", "torch-npu", "triton-ascend", "tilelang", "ptoas"):
+        try:
+            versions[package] = importlib.metadata.version(package)
+        except importlib.metadata.PackageNotFoundError:
+            if package != "triton-ascend" or backend == "triton":
+                raise
+            versions[package] = "not installed"
+    return versions
+
+
 def measure_backend(args, cases, save_report):
     torch.set_num_threads(1)
     torch.set_num_interop_threads(1)
     torch.npu.set_device(args.device)
     report = {
         "device": torch.npu.get_device_name(),
-        "versions": {
-            package: importlib.metadata.version(package)
-            for package in ("torch", "torch-npu", "triton-ascend", "tilelang", "ptoas")
-        },
+        "versions": package_versions(args.worker),
         "cann": os.environ.get("ASCEND_HOME_PATH"),
         "msprof": shutil.which("msprof"),
         "inductor_config": BENCHMARK_CONFIG,
