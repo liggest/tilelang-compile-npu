@@ -359,6 +359,12 @@ def test_both_workers_bypass_persisted_graphs(tmp_path, monkeypatch):
         capture.capture_backend(args, cases)
         assert config.fx_graph_cache and config.fx_graph_remote_cache
     assert observed == [(False, False), (False, False)]
+    metadata = tmp_path / "artifacts/suite/case/pto/op_analysis/compile_metadata.json"
+    assert json.loads(metadata.read_text()) == {
+        "case": "suite/case",
+        "backend": "pto",
+        "calls": 1,
+    }
 
 
 def test_regular_results_are_saved_before_diagnostics_even_on_worker_crash(

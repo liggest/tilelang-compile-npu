@@ -35,6 +35,7 @@ def seed_int(value):
 
 
 def write_json(path, value):
+    path.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(
         dir=path.parent, prefix=f".{path.name}."
     ) as staging:

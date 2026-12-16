@@ -65,7 +65,6 @@ def capture_backend(args, cases):
     with torch.inference_mode(), config.patch(BENCHMARK_CONFIG):
         for name, case in cases.items():
             path = args.output_dir / "artifacts" / name / args.worker / "op_analysis"
-            path.mkdir(parents=True)
             metadata = {
                 "case": name,
                 "backend": args.worker,
