@@ -92,6 +92,7 @@ def test_aclgraph_runner_checks_replay_without_profiling_or_overwriting(
     monkeypatch, tmp_path
 ):
     monkeypatch.setenv("TLCN_NPUGRAPH_EX", "1")
+    monkeypatch.setenv("TORCHINDUCTOR_NPU_BACKEND", "tilelang")
     monkeypatch.setattr(run.shutil, "which", lambda _: None)
     monkeypatch.setattr(torch, "set_num_threads", lambda _: None)
     monkeypatch.setattr(torch, "set_num_interop_threads", lambda _: None)
@@ -125,6 +126,7 @@ def test_aclgraph_runner_checks_replay_without_profiling_or_overwriting(
 
     def worker(command, *, env, **kwargs):
         assert "TLCN_NPUGRAPH_EX" not in env
+        assert "TORCHINDUCTOR_NPU_BACKEND" not in env
         assert "--aclgraph" in command
         return SimpleNamespace(
             returncode=run.main(command[command.index("--worker") :])

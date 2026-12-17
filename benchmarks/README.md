@@ -40,7 +40,7 @@ python -m benchmarks.run --aclgraph --suite dlrm --output-dir tmp/dlrm-graphs
 | Triton-Ascend + ACLGraph | Inductor 的 `npu_backend="default"` 和 `triton.cudagraphs=True` |
 | TileLang Ascend / PTO + ACLGraph | Inductor 的 `npu_backend="tilelang"`、相应 target 和 `npugraph_ex=True` |
 
-TileLang 的开关启用 Inductor 的 NPUGraphTree，保留 TileLang 代码生成。TorchAir 行使用独立的编译后端。运行器会从子进程环境中移除 `TLCN_NPUGRAPH_EX`，由命令行选择对照组。
+TileLang 的开关启用 Inductor 的 NPUGraphTree，保留 TileLang 代码生成。TorchAir 行使用独立的编译后端。运行器会从子进程环境中移除 `TLCN_NPUGRAPH_EX` 和 `TORCHINDUCTOR_NPU_BACKEND`，避免交互环境的默认配置改变对照组。
 
 预热后，脚本先用输入工厂生成下一批数据，再切回原始输入，两次都与 NPU eager 比较输出。它在计时窗口外记录这两次调用中的 `NPUGraph.replay`。图模式后端没有回放或两次回放的图实例序列不同，测例会报错。分区后一次 forward 可以回放多个图，`Replays/call` 显示每次执行的回放次数。这个计数不能证明所有算子都已入图。排查跳过捕获的原因时可设置 `TORCH_LOGS=cudagraphs`，正式计时请关闭日志。
 

@@ -199,6 +199,8 @@ def run_benchmarks(args, case_names):
     # Keep comparison groups independent of an interactive TileLang default.
     worker_env = os.environ.copy()
     worker_env.pop("TLCN_NPUGRAPH_EX", None)
+    # torch_npu resolves npu_backend="default" through this variable too.
+    worker_env.pop("TORCHINDUCTOR_NPU_BACKEND", None)
 
     def worker(backend, label, *, diagnostic=False):
         command = [
