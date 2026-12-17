@@ -120,15 +120,15 @@ class RowPhase(WrapperHandler):
             f"accumulator = T.simd.{combine}(accumulator, {valid}, full_mask)"
         )
 
-    def freeze(self, output):
-        if self.result is None or self.result.buffer.name != output:
-            raise NotImplementedError("TileLang row kernel requires a direct result")
+    def freeze(self, wait_for, last_use):
         return RowPhasePlan(
-            tuple(self.loaded),
-            self.result,
-            self.elements,
-            self.reduction_kind,
-            self.lines.getvalue(),
+            inputs=tuple(self.loaded),
+            output=self.result,
+            elements=self.elements,
+            reduction_kind=self.reduction_kind,
+            body=self.lines.getvalue(),
+            wait_for=wait_for,
+            last_use=last_use,
         )
 
 
@@ -139,6 +139,18 @@ class RowPhasePlan:
     elements: int
     reduction_kind: str | None
     body: str = field(repr=False)
+    wait_for: tuple[int, ...]  # Producer VF scopes that must have completed.
+    last_use: int  # Inclusive. The GM writeback follows the final VF scope.
+
+    @property
+    def domain(self) -> str:
+        if self.reduction_kind:
+            return "reduction"
+        if self.elements == 1:
+            return "scalar"
+        if any(tile.elements == 1 for tile in self.inputs):
+            return "broadcast"
+        return "pointwise"
 
     def render(self, source):
         with source.indent():
@@ -165,6 +177,30 @@ class RowPhasePlan:
                 source.writeline(f"T.simd.vsts({self.output.name}[0], total, out_mask)")
 
 
+def generate_node_schedule(phases: list[RowPhase], outputs) -> tuple[RowPhasePlan, ...]:
+    """Keep the original VF order, including reduction finishes and precision casts."""
+    # A phase defines its tile at the end of its VF scope. A visible result
+    # remains live through the final copy even when also read by a later VF.
+    producers = {phase.result: i for i, phase in enumerate(phases)}
+    last_use = [
+        len(phases) if phase.result.buffer.name in outputs else i
+        for i, phase in enumerate(phases)
+    ]
+    dependencies = []
+    for i, phase in enumerate(phases):
+        wait_for = tuple(producers[t] for t in phase.loaded if t in producers)
+        for producer in wait_for:
+            if producer >= i:
+                raise NotImplementedError(
+                    "TileLang row kernel requires ordered producers"
+                )
+            last_use[producer] = max(last_use[producer], i)
+        dependencies.append(wait_for)
+    return tuple(
+        phase.freeze(dependencies[i], last_use[i]) for i, phase in enumerate(phases)
+    )
+
+
 @dataclass(frozen=True)
 class RowPlan:
     rows: int
@@ -172,11 +208,18 @@ class RowPlan:
     blocks: int
     rounds: int
     inputs: tuple[str, ...]
-    outputs: tuple[str, ...]
     local_values: frozenset[str]
     input_tiles: tuple[RowTile, ...]
     phases: tuple[RowPhasePlan, ...]
     ub: UBUsage
+
+    @property
+    def output_tiles(self) -> tuple[RowTile, ...]:
+        return tuple(p.output for p in self.phases if p.last_use == len(self.phases))
+
+    @property
+    def outputs(self) -> tuple[str, ...]:
+        return tuple(tile.buffer.name for tile in self.output_tiles)
 
     def has_shared_row_input(self) -> bool:
         """Check two siblings for a common vector load, excluding scalars."""
@@ -208,7 +251,7 @@ class TileLangRowKernel:
         self.input_tiles: dict[tuple[RowBuffer, RowSlice, int], RowTile] = {}
         self.produced: dict[str, RowTile] = {}
         self.allocations = []
-        self.phases = []
+        self.phases: tuple[RowPhasePlan, ...] = ()
         self.call_args = []
         self.next_register = 0
 
@@ -288,10 +331,9 @@ class TileLangRowKernel:
                 blocks=blocks,
                 rounds=(self.rows + blocks - 1) // blocks,
                 inputs=tuple(self.inputs),
-                outputs=tuple(self.outputs),
                 local_values=frozenset(self.removed_buffers),
                 input_tiles=tuple(self.input_tiles.values()),
-                phases=tuple(self.phases),
+                phases=self.phases,
                 ub=UBUsage(tuple(self.allocations)),
             )
         self._plan.ub.check(self.ub_capacity_bytes)
@@ -332,6 +374,7 @@ class TileLangRowKernel:
         self.col = COLUMN
         self.producer_names = {node.node.get_name() for node in self.nodes}
 
+        phases = []
         for node in self.nodes:
             sizes, reduction = node.get_ranges()
             if reduction:
@@ -361,7 +404,12 @@ class TileLangRowKernel:
                 reduce_indices = []
             with V.set_ops_handler(phase):
                 node._body(indices, reduce_indices)
-            self.phases.append(phase.freeze(node.node.get_name()))
+            if phase.result is None or phase.result.buffer.name != node.node.get_name():
+                raise NotImplementedError(
+                    "TileLang row kernel requires a direct result"
+                )
+            phases.append(phase)
+        self.phases = generate_node_schedule(phases, self.outputs)
 
     def has_shared_row_input(self):
         return self.plan().has_shared_row_input()
@@ -408,9 +456,8 @@ class TileLangRowKernel:
         for phase in plan.phases:
             source.writeline("with T.SimdVF():")
             phase.render(source)
-        for name in plan.outputs:
-            param = self.outputs[name]
-            write = self.produced[name]
+        for write in plan.output_tiles:
+            param = self.outputs[write.buffer.name]
             source.writeline(
                 f"T.copy({write.name}[:{write.elements}], "
                 f"{param}_flat[{write.start}:{write.start} + {write.elements}])"
