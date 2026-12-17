@@ -140,3 +140,34 @@ def test_wrapper_leaves_pass_config_defaults_and_values_to_compiler(
     assert submitted == requested
     if requested.get("pass_configs"):
         assert submitted["pass_configs"]["tl.emit_line_directives"] is True
+
+
+def test_partitions_share_module_kernel_but_emit_local_calls(monkeypatch):
+    from torch._inductor.virtualized import V
+
+    # Avoid generating the module's device-specific preamble in this CPU test.
+    monkeypatch.setattr(TileLangWrapperCodeGen, "write_header", lambda self: None)
+    monkeypatch.setattr(TileLangWrapperCodeGen, "write_prefix", lambda self: None)
+    graph = SimpleNamespace(
+        cpp_wrapper=False, aot_mode=False, is_dual_wrapper_mode=False, constant_reprs={}
+    )
+    with V.set_graph_handler(graph):
+        root = TileLangWrapperCodeGen.create(False, None, None)
+        for i in range(2):
+            signature = object()
+            partition = root.create(True, f"partition_{i}", root, signature)
+            assert partition.partition_signatures is signature
+            partition.generate_tilelang_call(
+                SOURCE, {"target": "ascend"}, [], ["add"], [f"in{i}", f"out{i}"]
+            )
+            (name,) = root.src_to_kernel.values()
+            assert partition.lines[-1] == f"{name}(in{i}, out{i})"
+            assert "_tlcn_compile_kernel" not in partition.imports.getvalue()
+
+    assert len(root.lines) == 1
+    assert root.imports.getvalue().count("_tlcn_compile_kernel") == 1
+
+
+def test_control_flow_subgraphs_remain_unsupported():
+    with pytest.raises(NotImplementedError, match="graph partition"):
+        TileLangWrapperCodeGen.create(True, "branch", None)
