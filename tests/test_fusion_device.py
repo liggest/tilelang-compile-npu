@@ -6,6 +6,7 @@ from unittest import mock
 
 import pytest
 import torch
+from test_matmul_epilogue import wrapper_kernels
 from torch._inductor import config
 from torch._inductor.scheduler import FusedSchedulerNode, SchedulerNode
 from torch._inductor.utils import run_and_get_code
@@ -14,6 +15,7 @@ from torch._inductor.virtualized import V
 import tilelang_compile_npu as tlcn
 from tilelang_compile_npu.codegen.fusion import private_buffers
 from tilelang_compile_npu.codegen.kernel import TileLangKernel
+from tilelang_compile_npu.codegen.row import TileLangRowKernel
 from tilelang_compile_npu.scheduling import TileLangScheduling
 
 pytestmark = pytest.mark.npu
@@ -24,16 +26,49 @@ def realize_pointwise(graph):
         if node.op == "call_function" and node.target in {
             torch.ops.aten.add.Tensor,
             torch.ops.aten.mul.Tensor,
+            torch.ops.aten.sub.Tensor,
             torch.ops.aten.relu.default,
         }:
             node.meta["inductor_realize_to_strides"] = True
 
 
-def run_observed(fn, inputs, target, tmp_path):
+def check_ub_usage(source, usage):
+    """Reconstruct physical storage from the emitted TileLang program."""
+    tiles, versions = {}, {}
+    for stmt in ast.walk(ast.parse(source)):
+        if not isinstance(stmt, (ast.Assign, ast.Expr)) or not isinstance(
+            stmt.value, ast.Call
+        ):
+            continue
+        call = stmt.value
+        if ast.unparse(call.func) == "T.alloc_shared":
+            name = stmt.targets[0].id
+            assert name not in tiles
+            (elements,) = ast.literal_eval(call.args[0])
+            tiles[name] = elements, getattr(torch, ast.literal_eval(call.args[1]))
+        elif ast.unparse(call.func) == "T.annotate_buffer_versions":
+            (mapping,) = call.args
+            for key, value in zip(mapping.keys, mapping.values, strict=True):
+                assert key.id not in versions
+                versions[key.id] = ast.literal_eval(value)
+
+    assert len(tiles) == len(usage.allocations)
+    assert tiles == {
+        a.name: (a.elements, torch.uint8 if a.dtype == torch.bool else a.dtype)
+        for a in usage.allocations
+    }
+    assert versions == {a.name: a.versions for a in usage.allocations if a.versions > 1}
+    assert usage.total_bytes == sum(
+        count * dtype.itemsize * versions.get(name, 1)
+        for name, (count, dtype) in tiles.items()
+    )
+
+
+def run_observed(fn, inputs, target, tmp_path, *, realize=True):
     tlcn.install()
     before, records = [], []
     original = TileLangScheduling.codegen_node
-    original_kernel = TileLangKernel.codegen
+    emitters = {cls: cls.codegen for cls in (TileLangKernel, TileLangRowKernel)}
     kernels = []
 
     def capture(nodes):
@@ -56,22 +91,39 @@ def run_observed(fn, inputs, target, tmp_path):
         )
         return nodes
 
+    def capture_after(nodes):
+        groups = [[part.get_name() for part in node.get_nodes()] for node in nodes]
+        (tmp_path / "after_fusion.json").write_text(json.dumps(groups, indent=2))
+        return nodes
+
     def emit(kernel):
-        source = original_kernel(kernel)
+        source = emitters[type(kernel)](kernel)
+        usage = kernel.plan().ub
         index = len(kernels)
         if source is not None:
             (tmp_path / f"kernel_{index}.py").write_text(source)
-        kernels.append(
-            {
-                "arguments": kernel.call_args,
-                "loaded_inputs": [
-                    {"name": name, "access": access, "tile": tile, "value": value}
-                    for (name, access), (tile, value) in kernel.loaded.items()
-                ],
-                "local_values": dict(kernel.values),
-                "removed": sorted(kernel.removed_buffers),
+            check_ub_usage(source, usage)
+        details = {
+            "arguments": kernel.call_args,
+            "removed": sorted(kernel.removed_buffers),
+            "ub_bytes": usage.total_bytes,
+            "allocations": {
+                a.name: (a.elements, str(a.dtype), a.versions)
+                for a in usage.allocations
+            },
+        }
+        if isinstance(kernel, TileLangRowKernel):
+            details["loaded_inputs"] = {
+                name: kernel.buffers[name] for name in kernel.inputs
             }
-        )
+            details["phases"] = [phase.reduction_kind for phase in kernel.phases]
+        else:
+            details["loaded_inputs"] = [
+                {"name": name, "access": access, "tile": tile, "value": value}
+                for (name, access), (tile, value) in kernel.loaded.items()
+            ]
+            details["local_values"] = dict(kernel.values)
+        kernels.append(details)
         return source
 
     def codegen(self, node):
@@ -81,19 +133,24 @@ def run_observed(fn, inputs, target, tmp_path):
             "bodies": len({id(part._body) for part in node.get_nodes()}),
             "private": sorted(private_buffers(node)),
         }
-        original(self, node)
+        # Only observe final emission, excluding speculative fusion checks.
+        cls = TileLangRowKernel if node.is_reduction() else TileLangKernel
+        with mock.patch.object(cls, "codegen", emit):
+            original(self, node)
+        record["ub_bytes"] = kernels[-1]["ub_bytes"]
+        record["allocations"] = kernels[-1]["allocations"]
         record["removed"] = sorted(V.graph.removed_buffers)
         records.append(record)
 
     with (
         config.patch(
-            post_grad_custom_post_pass=realize_pointwise,
+            post_grad_custom_post_pass=realize_pointwise if realize else None,
             _pre_fusion_custom_pass=capture,
+            _post_fusion_custom_pass=capture_after,
             force_disable_caches=True,
             inplace_buffers=False,
         ),
         mock.patch.object(TileLangScheduling, "codegen_node", codegen),
-        mock.patch.object(TileLangKernel, "codegen", emit),
         torch.inference_mode(),
     ):
         expected = fn(*inputs)
@@ -118,6 +175,201 @@ def run_observed(fn, inputs, target, tmp_path):
         json.dumps(kernels, indent=2, default=str)
     )
     return before[0], records, wrappers
+
+
+def tilelang_call_sources(wrappers):
+    """Count launches in the wrapper body, including repeated kernel symbols."""
+    (wrapper,) = wrappers
+    kernels = wrapper_kernels(wrapper)
+    call = next(
+        node
+        for node in ast.walk(ast.parse(wrapper))
+        if isinstance(node, ast.FunctionDef) and node.name == "call"
+    )
+    calls = [ast.unparse(n.func) for n in ast.walk(call) if isinstance(n, ast.Call)]
+    assert not any(name.startswith(("extern_kernels.", "torch.ops.")) for name in calls)
+    return [kernels[name] for name in calls if name in kernels]
+
+
+def pointwise_pair(x, b, s):
+    return x + b, x * s
+
+
+def row_pair(x):
+    return x.sum(-1), x.amax(-1)
+
+
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+@pytest.mark.parametrize("model", [pointwise_pair, row_pair])
+def test_ub_capacity_splits_horizontal_pair(model, target, tmp_path):
+    # Each standalone pointwise kernel has three 64-lane tiles. Each reduction
+    # needs one padded 128-lane input and a 64-lane output. Neither pair fits.
+    budget = 3 * 64 * 4
+    if model is pointwise_pair:
+        inputs = tuple(torch.randn(64, device="npu") for _ in range(3))
+    else:
+        x = torch.arange(13 * 65, dtype=torch.float32).view(13, 65)
+        inputs = ((x % 37 - 18).npu(),)
+    with mock.patch(
+        "tilelang_compile_npu.scheduling.vector_ub_capacity", return_value=budget
+    ):
+        before, records, wrappers = run_observed(
+            model, inputs, target, tmp_path, realize=False
+        )
+    assert len(before) == 2
+    assert [r["nodes"] for r in records] == [1, 1]
+    assert [r["ub_bytes"] for r in records] == [budget, budget]
+    assert all(not r["removed"] for r in records)
+    sources = tilelang_call_sources(wrappers)
+    assert len(sources) == 2
+    assert all("T.annotate_buffer_versions" not in s for s in sources)
+
+
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+def test_ub_budget_shrinks_rotating_tiles_and_keeps_bias_resident(target, tmp_path):
+    def model(x, bias):
+        return x + bias
+
+    # One core would pick 1024 elements. The budget fits just one 128-element
+    # bias and two versions each of the input and output tiles.
+    budget = 5 * 128 * 4
+    inputs = (torch.randn(32, 128, device="npu"), torch.randn(128, device="npu"))
+    with mock.patch.object(
+        TileLangScheduling, "_vector_limits", return_value=(1, budget)
+    ):
+        _, records, wrappers = run_observed(model, inputs, target, tmp_path)
+    (record,) = records
+    assert record["ub_bytes"] == budget
+    assert record["allocations"] == {
+        "in_ptr0_flat_ub": (128, "torch.float32", 2),
+        "in_ptr1_flat_ub": (128, "torch.float32", 1),
+        "out_ptr0_ub": (128, "torch.float32", 2),
+    }
+    (source,) = tilelang_call_sources(wrappers)
+    assert source.index("T.copy(in_ptr1_flat[") < source.index("T.Pipelined(")
+
+
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+def test_ub_includes_private_row_intermediate(target, tmp_path):
+    def model(x):
+        return (x * x).sum(-1)
+
+    x = torch.arange(13 * 65, dtype=torch.float32).view(13, 65)
+    before, records, wrappers = run_observed(
+        model, ((x % 17 - 8).npu(),), target, tmp_path
+    )
+    assert len(before) == 2 and before[1].is_reduction()
+    (record,) = records
+    (private,) = before[0].get_buffer_names()
+    assert private in record["removed"]
+    # Both input and squares occupy a padded row. Only the sum is written back.
+    assert record["ub_bytes"] == (128 + 128 + 64) * 4
+    (source,) = tilelang_call_sources(wrappers)
+    assert source.count("T.copy(") == 2
+
+
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+@pytest.mark.parametrize("model, arity", [(pointwise_pair, 3), (row_pair, 1)])
+def test_horizontal_fusion_reuses_shared_input(model, arity, target, tmp_path):
+    # Binary fractions make the reduction exact across eager and SIMD orders.
+    values = torch.arange(13 * 65, dtype=torch.float32).view(13, 65)
+    args = [((values + i * 11) % 37 - 18) / 8 for i in range(arity)]
+    if model is row_pair:
+        # A zero-filled tail must not win the max. Both reductions must see
+        # special values in the last valid lane.
+        args[0][0].fill_(-3)
+        args[0][1:4, -1] = torch.tensor([torch.nan, torch.inf, -torch.inf])
+    inputs = tuple(t.npu() for t in args)
+    before, records, wrappers = run_observed(
+        model, inputs, target, tmp_path, realize=False
+    )
+    assert len(before) == 2
+    (record,) = records
+    assert record["fused"] and record["nodes"] == record["bodies"] == 2
+    assert not record["private"]
+    (source,) = tilelang_call_sources(wrappers)
+    # Each original input needs a single GM-to-UB copy site, including x.
+    assert source.count("T.copy(in_ptr") == arity
+    for i in range(arity):
+        assert source.count(f"T.copy(in_ptr{i}_flat[") == 1
+    for i in range(2):
+        assert source.count(f", out_ptr{i}_flat[") == 1
+
+
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_horizontal_fusion_preserves_mixed_output_types(dtype, target, tmp_path):
+    def model(x, bias, threshold):
+        return x + bias, x > threshold
+
+    values = torch.arange(13 * 65).view(13, 65) % 17 - 8
+    inputs = tuple(
+        t.to(device="npu", dtype=dtype) for t in (values, values[0], torch.tensor(0.5))
+    )
+    before, records, wrappers = run_observed(
+        model, inputs, target, tmp_path, realize=False
+    )
+    assert len(before) == 2
+    (record,) = records
+    assert record["fused"] and record["nodes"] == 2
+    assert len(tilelang_call_sources(wrappers)) == 1
+
+
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+def test_horizontal_fusion_preserves_independent_row_statistics(target, tmp_path):
+    def model(x):
+        y = x.float()
+        return y.sum(-1), y.square().sum(-1)
+
+    x = torch.arange(13 * 65).view(13, 65) % 17 - 8
+    inputs = (x.to(device="npu", dtype=torch.float16),)
+    before, records, wrappers = run_observed(
+        model, inputs, target, tmp_path, realize=False
+    )
+    assert len(before) == 2 and all(n.is_reduction() for n in before)
+    (record,) = records
+    assert record["fused"] and record["nodes"] == 2
+    (source,) = tilelang_call_sources(wrappers)
+    assert source.count("T.copy(in_ptr") == 1
+
+
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+@pytest.mark.parametrize("broadcast_row", [False, True])
+def test_horizontal_row_fusion_checks_each_shared_access(
+    target, broadcast_row, tmp_path
+):
+    def model(x, b):
+        scale = b[:, None] if broadcast_row else b
+        return (x + b).sum(-1), (x * scale).amax(-1)
+
+    # The column case returns 64 throughout. Row broadcast must return 1..64.
+    inputs = (torch.ones(64, 64).npu(), torch.arange(1, 65, dtype=torch.float32).npu())
+    before, records, wrappers = run_observed(
+        model, inputs, target, tmp_path, realize=False
+    )
+    assert len(before) == 2 and all(n.is_reduction() for n in before)
+    expected_groups = [1, 1] if broadcast_row else [2]
+    assert [record["nodes"] for record in records] == expected_groups
+    assert len(tilelang_call_sources(wrappers)) == len(expected_groups)
+
+
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+def test_vertical_fork_still_eliminates_shared_producer(target, tmp_path):
+    def model(x, b, s):
+        t = x + b
+        return t * s, t - s
+
+    inputs = tuple(torch.randn(13, 65, device="npu") for _ in range(3))
+    with mock.patch.object(
+        TileLangScheduling, "can_fuse_horizontal", return_value=False
+    ):
+        before, records, wrappers = run_observed(model, inputs, target, tmp_path)
+    assert len(before) == 3
+    (record,) = records
+    assert record["nodes"] == record["bodies"] == 3
+    (producer,) = before[0].get_buffer_names()
+    assert record["private"] == [producer] and producer in record["removed"]
+    assert len(tilelang_call_sources(wrappers)) == 1
 
 
 @pytest.mark.parametrize("target", ["ascend", "pto"])
