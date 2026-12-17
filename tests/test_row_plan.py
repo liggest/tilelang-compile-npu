@@ -211,3 +211,61 @@ def test_row_ub_uses_aligned_storage_dtype_per_tile(dtype):
                 f'{tile.name} = T.alloc_shared(({tile.elements},), "{storage_type}")'
                 in source
             )
+
+
+def test_wide_row_charges_aligned_input_and_scalar_output():
+    with tilelang_graph(lambda x: x.sum(-1), [torch.empty(13, 257)]) as (_, scheduler):
+        kernel = TileLangRowKernel(
+            scheduler.nodes, max_blocks=8, ub_capacity_bytes=1536
+        )
+        plan = kernel.plan()
+        assert plan.ub.allocations == (
+            UBAllocation("tile0", 320, torch.float32),
+            UBAllocation("tile1", 64, torch.float32),
+        )
+        source = kernel.codegen()
+        assert 'tile0 = T.alloc_shared((320,), "float32")' in source
+        assert 'tile1 = T.alloc_shared((64,), "float32")' in source
+        with pytest.raises(UBBudgetExceeded, match="1536 UB bytes.*1535 bytes"):
+            TileLangRowKernel(
+                scheduler.nodes, max_blocks=8, ub_capacity_bytes=1535
+            ).plan()
+
+
+def test_unknown_capacity_limits_only_new_wide_rows(monkeypatch):
+    from tilelang_compile_npu.codegen import row
+
+    # Eight full-width inputs fill 128 KiB before allocating the row result.
+    inputs = [torch.empty(7, 4096) for _ in range(8)]
+    with tilelang_graph(lambda *xs: sum(xs).sum(-1), inputs) as (_, scheduler):
+        with pytest.raises(UBBudgetExceeded, match="131328 UB bytes.*131072 bytes"):
+            TileLangRowKernel(scheduler.nodes, max_blocks=8).plan()
+        kernel = TileLangRowKernel(
+            scheduler.nodes, max_blocks=8, ub_capacity_bytes=131328
+        )
+        assert kernel.plan().ub.total_bytes == 131328
+
+    monkeypatch.setattr(row, "OFFLINE_WIDE_UB_BYTES", 1)
+    with tilelang_graph(lambda x: x.sum(-1), [torch.empty(13, 256)]) as (_, scheduler):
+        assert TileLangRowKernel(scheduler.nodes, max_blocks=8).plan().width == 256
+
+
+@pytest.mark.parametrize("width,chunks,tail", [(257, 5, 1), (4096, 64, 64)])
+def test_wide_row_uses_each_phases_own_loop_extent(width, chunks, tail):
+    def normalize(x):
+        scale = x.sum(-1, keepdim=True).rsqrt()
+        return x * scale
+
+    with tilelang_graph(
+        normalize, [torch.empty(13, width)], fuse=False, realize=True
+    ) as (_, scheduler):
+        kernel = TileLangRowKernel(scheduler.nodes, max_blocks=8)
+        reduction, scalar, broadcast = kernel.plan().phases
+        for phase in (reduction, broadcast):
+            assert (phase.chunks, phase.tail_elements) == (chunks, tail)
+            assert not phase.unroll
+        assert scalar.chunks == scalar.tail_elements == 1
+        assert scalar.unroll
+        source = kernel.codegen()
+        assert source.count(f"for chunk in T.serial({chunks}):") == 2
+        assert source.count("for chunk in T.unroll(1):") == 1

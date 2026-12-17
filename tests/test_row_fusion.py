@@ -132,6 +132,9 @@ def test_grouped_amax_reuses_the_token_scale(tmp_path, monkeypatch):
         pytest.param(
             rmsnorm_and_inverse, (13, 64), torch.float16, True, id="fp16-inverse-output"
         ),
+        pytest.param(
+            rmsnorm_and_inverse, (7, 768), torch.bfloat16, True, id="wide-bf16-inverse"
+        ),
     ],
 )
 def test_rmsnorm_fuses_the_row_and_preserves_outputs(
@@ -161,6 +164,10 @@ def test_rmsnorm_fuses_the_row_and_preserves_outputs(
         pytest.param(softmax_and_exp, (13, 129), torch.bfloat16, id="bf16-exp-output"),
         pytest.param(builtin_softmax, (1, 64), torch.float16, id="fp16-builtin"),
         pytest.param(builtin_log_softmax, (7, 129), torch.float32, id="log-softmax"),
+        pytest.param(builtin_softmax, (7, 768), torch.float32, id="wide-768"),
+        pytest.param(stable_softmax, (7, 1024), torch.float32, id="wide-1024"),
+        pytest.param(softmax_and_exp, (7, 4096), torch.float32, id="wide-exp-output"),
+        pytest.param(builtin_log_softmax, (7, 1025), torch.float32, id="wide-tail"),
     ],
 )
 def test_softmax_fuses_the_row_and_preserves_outputs(
@@ -174,7 +181,7 @@ def test_softmax_fuses_the_row_and_preserves_outputs(
     check_both_targets(fn, (x.to(dtype),), tmp_path, monkeypatch)
 
 
-@pytest.mark.parametrize("width", [2, 129])
+@pytest.mark.parametrize("width", [2, 129, 257])
 def test_amin_with_positive_values_and_nonfinite_tail(width, tmp_path, monkeypatch):
     x = torch.linspace(1.0, 2.0, width).repeat(5, 1)
     x[0, -1] = torch.nan

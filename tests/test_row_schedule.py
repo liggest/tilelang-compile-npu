@@ -11,7 +11,7 @@ from tilelang_compile_npu.codegen.fusion import private_buffers
 from tilelang_compile_npu.codegen.row import TileLangRowKernel
 
 
-@pytest.mark.parametrize("width", [2, 63, 64, 65, 129, 256])
+@pytest.mark.parametrize("width", [2, 63, 64, 65, 129, 256, 257, 4096])
 def test_softmax_keeps_exp_through_writeback(width):
     x = torch.empty(1, width)
     with (

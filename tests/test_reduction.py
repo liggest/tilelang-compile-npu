@@ -105,7 +105,7 @@ def square_sum_keepdim(x):
 
 
 @pytest.mark.parametrize("rows", [1, 13])
-@pytest.mark.parametrize("width", [64, 128, 129])
+@pytest.mark.parametrize("width", [64, 128, 129, 256, 257, 768, 4096])
 @pytest.mark.parametrize("fn", [sum_rows, square_sum_keepdim])
 def test_row_sum_replays_reduction_and_has_no_tail_or_row_overrun(rows, width, fn):
     x = (torch.arange(rows * width, dtype=torch.float32) % 37 - 19).view(rows, width)
@@ -114,13 +114,15 @@ def test_row_sum_replays_reduction_and_has_no_tail_or_row_overrun(rows, width, f
     assert f"T.Kernel({min(rows, 8)})" in source
     assert ("T.simd.vmul" in source) == (fn is square_sum_keepdim)
     assert "T.simd.vcadd" in source and "T.simd.vsts" in source
+    loop = "unroll" if width <= 256 else "serial"
+    assert f"for chunk in T.{loop}({(width + 63) // 64}):" in source
     expected = fn(x)
     torch.testing.assert_close(
         execute(source, x, expected.shape), expected, rtol=0, atol=0
     )
 
 
-@pytest.mark.parametrize("width", [2, 65, 129, 256])
+@pytest.mark.parametrize("width", [2, 65, 129, 256, 257, 1025])
 def test_amin_ignores_inactive_lanes_and_keeps_the_last_value(width):
     x = torch.arange(1, 7 * width + 1, dtype=torch.float32).view(7, width)
     x[0, -1] = torch.nan
@@ -160,7 +162,7 @@ def test_rank_four_abs_amax_replays_contiguous_rows(input_shape):
         (lambda x: x.sum(0), torch.empty((13, 129)), "same-row dense accesses"),
         (lambda x: x.prod(-1), torch.empty((13, 129)), "sum, max or min by row"),
         (sum_rows, torch.empty((13, 129), dtype=torch.float16), "requires an FP32 sum"),
-        (sum_rows, torch.empty((13, 257)), "width 2"),
+        (sum_rows, torch.empty((13, 4097)), "width 2..4096"),
     ],
 )
 def test_unsupported_reduction_layout_or_kind_is_rejected(fn, x, message):
@@ -192,7 +194,7 @@ def test_real_row_sum_lowers_without_device_compilation(
 @pytest.mark.npu
 @pytest.mark.parametrize("target", ["ascend", "pto"])
 @pytest.mark.parametrize("fn", [sum_rows, square_sum_keepdim])
-@pytest.mark.parametrize("shape", [(1, 64), (13, 129)])
+@pytest.mark.parametrize("shape", [(1, 64), (13, 129), (57, 257), (3, 4096)])
 def test_compiled_row_sum_launches_one_kernel(target, fn, shape, tmp_path, monkeypatch):
     tlcn.install()
     monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path))

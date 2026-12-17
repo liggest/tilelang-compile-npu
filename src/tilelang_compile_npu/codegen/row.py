@@ -27,7 +27,9 @@ from .ops import TileLangOpsHandler
 from .resources import UBAllocation, UBUsage
 
 LANES = 64  # A 256-byte FP32 SIMD register.
-MAX_WIDTH = 4 * LANES
+MAX_WIDTH = 4096
+MAX_UNROLL = 4
+OFFLINE_WIDE_UB_BYTES = 128 * 1024
 REDUCTIONS = {
     "sum": ("0.0", "vadd", "vcadd"),
     "max": ('float("-inf")', "vmax", "vcmax"),
@@ -152,6 +154,21 @@ class RowPhasePlan:
             return "broadcast"
         return "pointwise"
 
+    @property
+    def chunks(self) -> int:
+        return (self.elements + LANES - 1) // LANES
+
+    @property
+    def tail_elements(self) -> int:
+        """Valid lanes in the final chunk, including a full last register."""
+        return self.elements - (self.chunks - 1) * LANES
+
+    @property
+    def unroll(self) -> bool:
+        # Long unrolled VFs can overflow the compiler's spill stack even
+        # when all the explicit row allocations fit in UB.
+        return self.chunks <= MAX_UNROLL
+
     def render(self, source):
         with source.indent():
             if self.reduction_kind:
@@ -162,8 +179,8 @@ class RowPhasePlan:
                 )
                 source.writeline('accumulator = T.simd.alloc_var("float32")')
                 source.writeline("accumulator = identity")
-            chunks = (self.elements + LANES - 1) // LANES
-            source.writeline(f"for chunk in T.unroll({chunks}):")
+            loop = "unroll" if self.unroll else "serial"
+            source.writeline(f"for chunk in T.{loop}({self.chunks}):")
             with source.indent():
                 source.writeline(f"offset = chunk * {LANES}")
                 source.writeline(
@@ -336,7 +353,12 @@ class TileLangRowKernel:
                 phases=self.phases,
                 ub=UBUsage(tuple(self.allocations)),
             )
-        self._plan.ub.check(self.ub_capacity_bytes)
+        capacity = self.ub_capacity_bytes
+        # Keep the established short-row path unchanged for offline codegen.
+        # A reported capacity already accounts for the device reservations.
+        if capacity is None and self._plan.width > 256:
+            capacity = OFFLINE_WIDE_UB_BYTES
+        self._plan.ub.check(capacity)
         return self._plan
 
     def _replay(self):

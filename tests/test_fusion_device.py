@@ -382,18 +382,21 @@ def row_access_inputs(width):
 
 @pytest.mark.parametrize("target", ["ascend", "pto"])
 @pytest.mark.parametrize("fits", [True, False])
-def test_horizontal_row_tail_counts_extra_broadcast_tile(target, fits, tmp_path):
+@pytest.mark.parametrize("width,padded", [(65, 128), (257, 320)])
+def test_horizontal_row_tail_counts_extra_broadcast_tile(
+    target, fits, width, padded, tmp_path
+):
     def model(x, b):
         return (x + b).sum(-1), (x * b[:, None]).amax(-1)
 
-    # Two 65-element vectors, one broadcast and two outputs, padded to 64 lanes.
-    required = (2 * 128 + 3 * 64) * 4
+    # Two vectors, one broadcast and two outputs, each padded to 64 lanes.
+    required = (2 * padded + 3 * 64) * 4
     with mock.patch(
         "tilelang_compile_npu.scheduling.vector_ub_capacity",
         return_value=required if fits else required - 1,
     ):
         before, records, wrappers = run_observed(
-            model, row_access_inputs(65), target, tmp_path, realize=False
+            model, row_access_inputs(width), target, tmp_path, realize=False
         )
     assert len(before) == 2
     sources = tilelang_call_sources(wrappers)
@@ -401,15 +404,18 @@ def test_horizontal_row_tail_counts_extra_broadcast_tile(target, fits, tmp_path)
         (record,) = records
         assert record["fused"] and record["ub_bytes"] == required
         (source,) = sources
-        check_row_reads(source, 65, outputs=2, broadcast=True)
+        check_row_reads(source, width, outputs=2, broadcast=True)
     else:
         assert [r["nodes"] for r in records] == [1, 1]
-        assert sorted(r["ub_bytes"] for r in records) == [1024, 1280]
+        assert sorted(r["ub_bytes"] for r in records) == [
+            (padded + 2 * 64) * 4,
+            (2 * padded + 64) * 4,
+        ]
         assert len(sources) == 2
 
 
 @pytest.mark.parametrize("target", ["ascend", "pto"])
-@pytest.mark.parametrize("width", [63, 65])
+@pytest.mark.parametrize("width", [63, 65, 257])
 def test_inlined_row_reads_vector_and_broadcast_in_one_phase(target, width, tmp_path):
     def model(x, b):
         return ((x + b) * b[:, None]).sum(-1)
