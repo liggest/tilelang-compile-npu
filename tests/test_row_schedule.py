@@ -89,9 +89,12 @@ def test_low_precision_add_rounds_before_accumulation(dtype, realize):
         else:
             (total,) = plan.phases
         assert total.reduction_kind == "sum"
+        ((name, storage_type),) = (item for p in plan.phases for item in p.rounding)
+        assert storage_type == dtype
         source = kernel.codegen()
         # The addition rounds once even when it is inlined into the reduction.
         rounded = f'"{str(dtype).removeprefix("torch.")}", mask=mask, sat=False'
         assert source.count(rounded) == 1
+        assert f"{name} = T.simd.vcvt(" in source
         assert source.index("T.simd.vadd(") < source.index(rounded)
         assert source.index(rounded) < source.index("T.simd.vcadd(")

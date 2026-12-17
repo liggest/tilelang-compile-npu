@@ -25,6 +25,7 @@ from .indexing import (
 )
 from .ops import TileLangOpsHandler
 from .resources import UBAllocation, UBUsage
+from .vf import VFPressure, VFRegisterTrace
 
 LANES = 64  # A 256-byte FP32 SIMD register.
 MAX_WIDTH = 4096
@@ -70,7 +71,10 @@ class RowPhase(WrapperHandler):
         self.lines = IndentedBuffer()
         self.loaded = {}
         self.result = None
-        self.ops = TileLangOpsHandler(emit=self.emit, load=self.load, store=self.store)
+        self.trace = VFRegisterTrace()
+        self.ops = TileLangOpsHandler(
+            emit=self.emit, load=self.load, store=self.store, record=self.trace.record
+        )
         super().__init__(self.ops)
 
     def emit(self, expression):
@@ -118,6 +122,7 @@ class RowPhase(WrapperHandler):
         self.result = self.kernel.access(name, index, 1, output=True)
         _, combine, _ = REDUCTIONS[self.reduction_kind]
         valid = self.emit(f"T.simd.vsel({value}, identity, mask)")
+        self.trace.record(valid, (value,))
         self.lines.writeline(
             f"accumulator = T.simd.{combine}(accumulator, {valid}, full_mask)"
         )
@@ -131,6 +136,8 @@ class RowPhase(WrapperHandler):
             body=self.lines.getvalue(),
             wait_for=wait_for,
             last_use=last_use,
+            pressure=self.trace.pressure(),
+            rounding=tuple(self.trace.rounding),
         )
 
 
@@ -143,6 +150,8 @@ class RowPhasePlan:
     body: str = field(repr=False)
     wait_for: tuple[int, ...]  # Producer VF scopes that must have completed.
     last_use: int  # Inclusive. The GM writeback follows the final VF scope.
+    pressure: VFPressure
+    rounding: tuple[tuple[str, torch.dtype], ...]
 
     @property
     def domain(self) -> str:
@@ -167,7 +176,9 @@ class RowPhasePlan:
     def unroll(self) -> bool:
         # Long unrolled VFs can overflow the compiler's spill stack even
         # when all the explicit row allocations fit in UB.
-        return self.chunks <= MAX_UNROLL
+        return self.chunks <= MAX_UNROLL and self.pressure.allows_unroll(
+            self.chunks, reduction=self.reduction_kind is not None
+        )
 
     def render(self, source):
         with source.indent():

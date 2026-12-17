@@ -32,10 +32,24 @@ class Predicate:
 class TileLangOpsHandler(DefaultHandler):
     """One complete ops handler, owned by a kernel for LoopBody replay."""
 
-    def __init__(self, *, emit: Callable[[str], str], load: Callable, store: Callable):
-        self._emit = emit
+    def __init__(
+        self,
+        *,
+        emit: Callable[[str], str],
+        load: Callable,
+        store: Callable,
+        record: Callable | None = None,
+    ):
+        self._emit_expr = emit
+        self._record = record
         self._load = load
         self._store = store
+
+    def _emit(self, op, *args, predicate=False, rounding=None):
+        name = self._emit_expr(f"{op}({', '.join(args)})")
+        if self._record is not None:
+            self._record(name, args, predicate=predicate, rounding=rounding)
+        return name
 
     def _default(self, name, args, kwargs):
         raise NotImplementedError(f"TileLang SIMD does not implement ops.{name}")
@@ -54,15 +68,19 @@ class TileLangOpsHandler(DefaultHandler):
             # One byte per 32-bit lane. Nonzero bytes are true, including a
             # scalar broadcast that fills all four bytes of each lane.
             dist = "BRC_B8" if broadcast else "UNPK4_B8"
-            raw = self._emit(f'T.simd.vld({pointer}, "{dist}")')
-            lanes = self._emit(f'T.reinterpret({raw}, "uint32x64")')
-            return Predicate(self._emit(f'T.simd.vcmps({lanes}, 0, mask, op="ne")'))
+            raw = self._emit("T.simd.vld", pointer, f'"{dist}"')
+            lanes = self._emit("T.reinterpret", raw, '"uint32x64"')
+            return Predicate(
+                self._emit(
+                    "T.simd.vcmps", lanes, "0", "mask", 'op="ne"', predicate=True
+                )
+            )
         dist = fp32_dist if dtype == torch.float32 else "UNPK_B16"
-        option = f', "{dist}"' if dist else ""
-        name = self._emit(f"T.simd.vld({pointer}{option})")
+        option = (f'"{dist}"',) if dist else ()
+        name = self._emit("T.simd.vld", pointer, *option)
         value = name if dtype == torch.float32 else PackedVector(name, dtype)
         if broadcast and dist != "BRC_B32":
-            return self._emit(f"T.simd.vdupv({self.as_fp32(value)}, mask)")
+            return self._emit("T.simd.vdupv", self.as_fp32(value), "mask")
         return value
 
     def render_vector_store(
@@ -72,7 +90,7 @@ class TileLangOpsHandler(DefaultHandler):
         if isinstance(value, Predicate):
             # The zeroing broadcast materializes 0/1. PK4_B32 writes the
             # low byte of each lane, guarded by the original tail mask.
-            bits = self._emit(f'T.simd.vdup(1, "uint32", {value.name})')
+            bits = self._emit("T.simd.vdup", "1", '"uint32"', value.name)
             return f'T.simd.vsts({pointer}, {bits}, mask, "PK4_B32")'
         if isinstance(value, PackedVector):
             return f'T.simd.vsts({pointer}, {value.name}, mask, "PK_B32")'
@@ -82,7 +100,11 @@ class TileLangOpsHandler(DefaultHandler):
         # OpOverrides.relu uses constant(0, torch.int32). This permits that
         # scalar literal, not integer vector arithmetic or integer buffers.
         if dtype == torch.bool and type(value) is bool:
-            return Predicate("mask" if value else self._emit("T.simd.pnot(mask, mask)"))
+            return Predicate(
+                "mask"
+                if value
+                else self._emit("T.simd.pnot", "mask", "mask", predicate=True)
+            )
         if dtype == torch.int32 and type(value) is int:
             if -(2**31) <= value < 2**31:
                 return value
@@ -97,13 +119,13 @@ class TileLangOpsHandler(DefaultHandler):
             return value
         if isinstance(value, PackedVector):
             if value.fp32 is None:
-                value.fp32 = self._emit(f'T.simd.vcvt({value.name}, "float32")')
+                value.fp32 = self._emit("T.simd.vcvt", value.name, '"float32"')
             return value.fp32
         if type(value) not in (int, float):
             raise NotImplementedError(f"TileLang SIMD cannot broadcast {value!r}")
         value = c_float(value).value
         literal = repr(value) if math.isfinite(value) else f"float({str(value)!r})"
-        return self._emit(f'T.simd.vdup({literal}, "float32", mask)')
+        return self._emit("T.simd.vdup", literal, '"float32"', "mask")
 
     def to_storage(self, value, dtype: torch.dtype) -> str | PackedVector | Predicate:
         if dtype == torch.bool:
@@ -114,7 +136,12 @@ class TileLangOpsHandler(DefaultHandler):
             return value
         value = self.as_fp32(value)
         name = self._emit(
-            f'T.simd.vcvt({value}, "{FLOAT_DTYPES[dtype]}", mask=mask, sat=False)'
+            "T.simd.vcvt",
+            value,
+            f'"{FLOAT_DTYPES[dtype]}"',
+            "mask=mask",
+            "sat=False",
+            rounding=dtype,
         )
         return PackedVector(name, dtype)
 
@@ -132,7 +159,7 @@ class TileLangOpsHandler(DefaultHandler):
         if dtype == torch.bool:
             return self.to_storage(x, dtype)
         if isinstance(x, Predicate):
-            x = self._emit(f'T.simd.vdup(1.0, "float32", {x.name})')
+            x = self._emit("T.simd.vdup", "1.0", '"float32"', x.name)
         if use_compute_types and src_dtype is None and dtype != torch.float32:
             # The widening half of Inductor's precision barrier can stay packed
             # until arithmetic needs it. A following store can use it directly.
@@ -141,13 +168,13 @@ class TileLangOpsHandler(DefaultHandler):
 
     def _unary(self, intrinsic: str, value, *, precision=None) -> str:
         value = self.as_fp32(value)
-        option = "" if precision is None else f", precision={precision!r}"
-        return self._emit(f"T.simd.{intrinsic}({value}, mask{option})")
+        option = () if precision is None else (f"precision={precision!r}",)
+        return self._emit(f"T.simd.{intrinsic}", value, "mask", *option)
 
     def _binary(self, intrinsic: str, left, right) -> str:
         left = self.as_fp32(left)
         right = self.as_fp32(right)
-        return self._emit(f"T.simd.{intrinsic}({left}, {right}, mask)")
+        return self._emit(f"T.simd.{intrinsic}", left, right, "mask")
 
     def _commutative_binary(self, intrinsic: str, left, right) -> str:
         for vector, scalar in ((left, right), (right, left)):
@@ -157,7 +184,7 @@ class TileLangOpsHandler(DefaultHandler):
                 if math.isfinite(scalar):
                     vector = self.as_fp32(vector)
                     return self._emit(
-                        f"T.simd.{intrinsic}s({vector}, {scalar!r}, mask)"
+                        f"T.simd.{intrinsic}s", vector, repr(scalar), "mask"
                     )
         return self._binary(intrinsic, left, right)
 
@@ -221,7 +248,9 @@ class TileLangOpsHandler(DefaultHandler):
         if isinstance(right, Predicate):
             right = self.to_dtype(right, torch.float32)
         a, b = self.as_fp32(left), self.as_fp32(right)
-        return Predicate(self._emit(f'T.simd.vcmp({a}, {b}, mask, op="{op}")'))
+        return Predicate(
+            self._emit("T.simd.vcmp", a, b, "mask", f'op="{op}"', predicate=True)
+        )
 
     def eq(self, left, right):
         return self._compare("eq", left, right)
@@ -252,18 +281,23 @@ class TileLangOpsHandler(DefaultHandler):
             raise NotImplementedError("TileLang ops.where requires a boolean condition")
         if isinstance(left, Predicate) and isinstance(right, Predicate):
             return Predicate(
-                self._emit(f"T.simd.psel({left.name}, {right.name}, {condition.name})")
+                self._emit(
+                    "T.simd.psel", left.name, right.name, condition.name, predicate=True
+                )
             )
         a, b = self.as_fp32(left), self.as_fp32(right)
-        return self._emit(f"T.simd.vsel({a}, {b}, {condition.name})")
+        return self._emit("T.simd.vsel", a, b, condition.name)
 
     def _logical(self, op, *values):
         if not all(isinstance(x, Predicate) for x in values):
             raise NotImplementedError(
                 "TileLang logical operators require boolean operands"
             )
-        operands = ", ".join(x.name for x in values)
-        return Predicate(self._emit(f"T.simd.{op}({operands}, mask)"))
+        return Predicate(
+            self._emit(
+                f"T.simd.{op}", *(x.name for x in values), "mask", predicate=True
+            )
+        )
 
     def logical_and(self, left, right):
         return self._logical("pand", left, right)
