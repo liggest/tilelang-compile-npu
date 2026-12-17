@@ -40,6 +40,13 @@ def test_graph_partition(target, unsafe, partition, graphs, tmp_path, monkeypatc
         # The two partitions can use the same module-owned kernel.
         return custom_sin(a * 0.5 + b) * 0.5 + b
 
+    # Exercise the public option with the default partition policy. Keep the
+    # native, whole-graph path as a control for the unsafe operator.
+    graph_options = (
+        {"npugraph_ex": True}
+        if partition
+        else {"triton.cudagraphs": True, "graph_partition": False}
+    )
     compiled = torch.compile(
         model,
         backend="inductor",
@@ -49,8 +56,7 @@ def test_graph_partition(target, unsafe, partition, graphs, tmp_path, monkeypatc
             "npu_backend": "tilelang",
             "tilelang_options": {"target": target},
             "tilelang_dump_dir": str(tmp_path),
-            "triton.cudagraphs": True,
-            "graph_partition": partition,
+            **graph_options,
         },
     )
 
@@ -92,3 +98,46 @@ def test_graph_partition(target, unsafe, partition, graphs, tmp_path, monkeypatc
     assert wrapper.count(" = _tlcn_compile_kernel(") == 1
     (frontend,) = folder.glob("tl_*_kernel.py")
     assert wrapper.count(f"{frontend.stem}(") == 2
+
+
+def test_graph_static_input_and_parameter_updates(monkeypatch):
+    tlcn.install()
+    monkeypatch.setenv("TLCN_NPUGRAPH_EX", "1")
+    calls = 0
+    replay = torch.npu.NPUGraph.replay
+
+    def count_replay(graph):
+        nonlocal calls
+        calls += 1
+        return replay(graph)
+
+    class Scale(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.ones(1024, device="npu"))
+            self.register_buffer("bias", torch.zeros(1024, device="npu"))
+
+        def forward(self, x):
+            return x * self.weight + self.bias
+
+    with torch.inference_mode():
+        model = Scale().eval()
+        x = torch.ones_like(model.weight)
+        torch._dynamo.mark_static_address(x, guard=True)
+        compiled = torch.compile(
+            model,
+            fullgraph=True,
+            dynamic=False,
+            options={"npu_backend": "tilelang"},
+        )
+        for _ in range(3):
+            compiled(x)
+        monkeypatch.setattr(torch.npu.NPUGraph, "replay", count_replay)
+        with torch.compiler.set_stance("fail_on_recompile"):
+            for i in range(1, 5):
+                x.fill_(i)
+                model.weight.fill_(i + 1)
+                model.bias.fill_(i + 2)
+                expected = torch.full((1024,), float(i * (i + 1) + i + 2))
+                torch.testing.assert_close(compiled(x).cpu(), expected)
+        assert calls == 4

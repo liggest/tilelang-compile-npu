@@ -12,6 +12,7 @@ def install() -> None:
     from torch.utils._config_module import Config, _ConfigEntry
     from torch_npu import _inductor as npu_inductor
 
+    from .graph_options import install_graph_options
     from .loader import install_triton_reload_workaround, load_tilelang_backend
 
     # Use the same option mechanism as torch_npu's npu_backend entry.
@@ -30,5 +31,6 @@ def install() -> None:
         ),
     )
     npu_inductor._BACKEND_LOADERS["tilelang"] = load_tilelang_backend
+    install_graph_options()
     if torch_npu.__version__.split(".", 2)[:2] == ["2", "14"]:
         install_triton_reload_workaround(npu_inductor)
