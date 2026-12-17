@@ -88,7 +88,7 @@ def test_measurement_reports_tensor_metadata_in_input_structure(
         trace=False,
     )
     monkeypatch.setattr(measure, "MIN_WARMUP_CALLS", 1)
-    monkeypatch.setattr(measure, "compile_model", lambda model, *_: model)
+    monkeypatch.setattr(measure, "compile_model", lambda model, *_, **kw: model)
     monkeypatch.setattr(measure, "synchronized_call", lambda fn, args: fn(*args))
     monkeypatch.setattr(measure, "profile_kernels", lambda *_: {})
 
@@ -206,7 +206,7 @@ def test_report_preserves_measurements_when_profiler_fails(
     monkeypatch.setattr(torch.npu, "set_device", lambda _: None)
     monkeypatch.setattr(torch.npu, "get_device_name", lambda: "Test")
     monkeypatch.setattr(measure, "MIN_WARMUP_CALLS", 1)
-    monkeypatch.setattr(measure, "compile_model", lambda model, *_: model)
+    monkeypatch.setattr(measure, "compile_model", lambda model, *_, **kw: model)
     monkeypatch.setattr(measure, "synchronized_call", lambda fn, args: fn(*args))
     failures = []
 

@@ -1,7 +1,8 @@
-"""Compare four torch.compile backends on one or more benchmark suites."""
+"""Compare torch.compile backends with optional ACLGraph replay."""
 
 import argparse
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -15,6 +16,12 @@ BACKENDS = {
     "triton": "Inductor / Triton-Ascend",
     "ascend": "Inductor / TileLang / Ascend",
     "pto": "Inductor / TileLang / PTO",
+}
+
+ACLGRAPH_BACKENDS = {
+    "eager": BACKENDS["eager"],
+    "npugraph_ex": "torch.compile / npugraph_ex",
+    **{key: f"{label} + ACLGraph" for key, label in BACKENDS.items() if key != "eager"},
 }
 
 
@@ -48,7 +55,9 @@ def write_json(path, value):
 
 def render_report(report, *, include_artifacts=True):
     lines = [f"# NPU benchmark — {', '.join(report['suites'])}", ""]
-    for backend in BACKENDS:
+    aclgraph = report.get("aclgraph", False)
+    backends = ACLGRAPH_BACKENDS if aclgraph else BACKENDS
+    for backend in backends:
         device = report["runs"][backend].get("device")
         if device:
             run = report["runs"][backend]
@@ -68,30 +77,45 @@ def render_report(report, *, include_artifacts=True):
                 ]
             )
             break
-    lines.extend(
-        [
-            f"Seed {report['seed']} · Warmup ≥ {report['warmup_ms']} ms · "
-            f"{report['samples']} end-to-end samples · "
-            f"{report['profile_calls']} profiled forwards per case and backend.",
-            "",
-            "Both metrics are in µs per model call. Speedup is eager time / backend time.",
-            "",
-            "| Case | Backend | End-to-end median (µs) | E2E speedup |"
-            " Kernel sum (µs) | Kernel speedup |"
-            + (" Trace |" if include_artifacts else ""),
-            "| --- | --- | ---: | ---: | ---: | ---: |"
-            + (" --- |" if include_artifacts else ""),
-        ]
+    settings = (
+        f"Seed {report['seed']} · Warmup ≥ {report['warmup_ms']} ms · "
+        f"{report['samples']} end-to-end samples"
     )
+    if aclgraph:
+        lines.extend(
+            [
+                f"{settings} per case and backend.",
+                "",
+                "Host measures time until the call returns. End-to-end includes NPU "
+                "synchronization. Replays per call are checked separately on two inputs.",
+                "",
+                "| Case | Backend | End-to-end median (µs) | E2E speedup | Host median (µs) | Replays/call |",
+                "| --- | --- | ---: | ---: | ---: | ---: |",
+            ]
+        )
+    else:
+        lines.extend(
+            [
+                f"{settings} · {report['profile_calls']} profiled forwards per case and backend.",
+                "",
+                "Both metrics are in µs per model call. Speedup is eager time / backend time.",
+                "",
+                "| Case | Backend | End-to-end median (µs) | E2E speedup |"
+                " Kernel sum (µs) | Kernel speedup |"
+                + (" Trace |" if include_artifacts else ""),
+                "| --- | --- | ---: | ---: | ---: | ---: |"
+                + (" --- |" if include_artifacts else ""),
+            ]
+        )
     errors = []
     for case in report["cases"]:
         baseline = report["runs"]["eager"]["cases"][case]
-        for backend, label in BACKENDS.items():
+        for backend, label in backends.items():
             result = report["runs"][backend]["cases"][case]
             if result["status"] == "error":
                 lines.append(
                     f"| {case} | {label} | error | — | — | — |"
-                    + (" — |" if include_artifacts else "")
+                    + (" — |" if include_artifacts and not aclgraph else "")
                 )
                 errors.append(
                     f"- {case} / {backend} — {result['error'].splitlines()[0]}"
@@ -99,12 +123,19 @@ def render_report(report, *, include_artifacts=True):
                 )
                 continue
             e2e = result["end_to_end_us"]["median"]
+            e2e_speedup = "—"
+            if e2e > 0 and "end_to_end_us" in baseline:
+                e2e_speedup = f"{baseline['end_to_end_us']['median'] / e2e:.2f}×"
+            if aclgraph:
+                lines.append(
+                    f"| {case} | {label} | {e2e:.3f} | {e2e_speedup} | "
+                    f"{result['host_us']['median']:.3f} | {result['replays_per_call']} |"
+                )
+                continue
             kernel = result["kernel"]
             baseline_kernel = baseline.get("kernel")
             kernel_time = "—" if kernel is None else f"{kernel['sum_per_call_us']:.3f}"
-            e2e_speedup = kernel_speedup = "—"
-            if e2e > 0 and "end_to_end_us" in baseline:
-                e2e_speedup = f"{baseline['end_to_end_us']['median'] / e2e:.2f}×"
+            kernel_speedup = "—"
             if kernel is not None and baseline_kernel is not None:
                 kernel_us = kernel["sum_per_call_us"]
                 if kernel_us > 0:
@@ -158,9 +189,16 @@ def run_benchmarks(args, case_names):
         "device_index": args.device,
         "warmup_ms": args.warmup_ms,
         "samples": args.samples,
-        "profile_calls": args.profile_calls,
         "runs": {},
     }
+    backends = ACLGRAPH_BACKENDS if args.aclgraph else BACKENDS
+    if args.aclgraph:
+        report["aclgraph"] = True
+    else:
+        report["profile_calls"] = args.profile_calls
+    # Keep comparison groups independent of an interactive TileLang default.
+    worker_env = os.environ.copy()
+    worker_env.pop("TLCN_NPUGRAPH_EX", None)
 
     def worker(backend, label, *, diagnostic=False):
         command = [
@@ -177,11 +215,13 @@ def run_benchmarks(args, case_names):
             str(args.warmup_ms),
             "--samples",
             str(args.samples),
-            "--profile-calls",
-            str(args.profile_calls),
             "--seed",
             str(args.seed),
         ]
+        if args.aclgraph:
+            command.append("--aclgraph")
+        else:
+            command.extend(("--profile-calls", str(args.profile_calls)))
         for script in args.suites.values():
             command.extend(("--suite", str(script)))
         for case in case_names:
@@ -197,11 +237,16 @@ def run_benchmarks(args, case_names):
         print(f"Running {label} ({len(case_names)} cases) · {log_path}", flush=True)
         with log_path.open("w") as log:
             completed = subprocess.run(
-                command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, check=False
+                command,
+                cwd=ROOT,
+                env=worker_env,
+                stdout=log,
+                stderr=subprocess.STDOUT,
+                check=False,
             )
         return completed.returncode
 
-    for backend, label in BACKENDS.items():
+    for backend, label in backends.items():
         code = worker(backend, label)
         result_path = workers / f"{backend}.json"
         if result_path.is_file():
@@ -223,7 +268,7 @@ def run_benchmarks(args, case_names):
         report["op_analysis"] = {"worker_errors": {}}
     write_report(directory, report)
     if args.op_analysis:
-        for backend, label in BACKENDS.items():
+        for backend, label in backends.items():
             code = worker(backend, f"{label} diagnostics", diagnostic=True)
             if code:
                 report["op_analysis"]["worker_errors"][backend] = (
@@ -278,8 +323,7 @@ def main(argv=None):
     parser.add_argument(
         "--profile-calls",
         type=positive_int,
-        default=10,
-        help="Profiled forwards per case",
+        help="Profiled forwards per case (default: 10 in regular mode)",
     )
     parser.add_argument(
         "--trace", action="store_true", help="Keep each trace_view.json"
@@ -289,8 +333,23 @@ def main(argv=None):
         action="store_true",
         help="Collect marked profiles and compare operator groups and pipeline timings",
     )
-    parser.add_argument("--worker", choices=BACKENDS, help=argparse.SUPPRESS)
+    parser.add_argument(
+        "--aclgraph",
+        action="store_true",
+        help="Compare eager, npugraph_ex and three Inductor backends with ACLGraph replay",
+    )
+    parser.add_argument("--worker", choices=ACLGRAPH_BACKENDS, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.aclgraph:
+        if args.op_analysis or args.trace or args.profile_calls is not None:
+            parser.error(
+                "--aclgraph does not support --op-analysis, --trace or --profile-calls"
+            )
+    else:
+        if args.worker == "npugraph_ex":
+            parser.error("The npugraph_ex worker requires --aclgraph")
+        if args.profile_calls is None:
+            args.profile_calls = 10
     try:
         args.suites = select_suites(
             args.suite or ("all" if args.list else "examples",), discover_suites()
@@ -326,7 +385,7 @@ def main(argv=None):
         return 0
     if args.device < 0:
         parser.error("--device must be nonnegative")
-    if not shutil.which("msprof"):
+    if not args.aclgraph and not shutil.which("msprof"):
         parser.error("msprof was not found on PATH; load the CANN environment first")
 
     if args.output_dir is None:

@@ -13,6 +13,7 @@ from inspect import signature
 from pathlib import Path
 from statistics import median
 from time import perf_counter_ns
+from unittest.mock import patch
 
 import cann_cann
 import torch
@@ -63,7 +64,7 @@ def prepare_triton():
     return True
 
 
-def inductor_options(backend, compile_options=None):
+def inductor_options(backend, compile_options=None, *, aclgraph=False):
     options = {"npu_backend": "default"}
     if backend != "triton":
         import tilelang_compile_npu as tlcn
@@ -73,20 +74,22 @@ def inductor_options(backend, compile_options=None):
             "npu_backend": "tilelang",
             "tilelang_options": {"target": backend, "execution_backend": "tvm_ffi"},
         }
+    if aclgraph:
+        options["triton.cudagraphs" if backend == "triton" else "npugraph_ex"] = True
     # Keep the worker's backend and target authoritative.
     return {**(compile_options or {}), **options}
 
 
-def compile_model(model, backend, compile_options=None):
-    if backend == "eager":
-        return torch.compile(model, backend="eager", fullgraph=True, dynamic=False)
+def compile_model(model, backend, compile_options=None, *, aclgraph=False):
+    if backend in ("eager", "npugraph_ex"):
+        return torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
 
     return torch.compile(
         model,
         backend="inductor",
         fullgraph=True,
         dynamic=False,
-        options=inductor_options(backend, compile_options),
+        options=inductor_options(backend, compile_options, aclgraph=aclgraph),
     )
 
 
@@ -268,12 +271,59 @@ def input_metadata(value):
     return {"type": f"{type(value).__module__}.{type(value).__qualname__}"}
 
 
+def check_replay(compiled, model, inputs, fresh_inputs, tolerance, *, require_replay):
+    """Check two untimed forwards, including their graph identities and values."""
+    replay = torch.npu.NPUGraph.replay
+    graphs = []
+
+    def record(graph):
+        graphs.append(graph)
+        return replay(graph)
+
+    for index, batch in enumerate((fresh_inputs, inputs)):
+        reference = synchronized_call(model, batch)
+        graphs.clear()
+        with patch.object(torch.npu.NPUGraph, "replay", record):
+            output = synchronized_call(compiled, batch)
+        assert_outputs_close(output, reference, **tolerance)
+        del output, reference
+        if require_replay and not graphs:
+            raise RuntimeError(
+                "No NPUGraph replay after warmup. Check TORCH_LOGS=cudagraphs"
+            )
+        if index == 0:
+            first = graphs.copy()
+        elif graphs != first:
+            raise RuntimeError(
+                "Different NPUGraph instances replayed on successive calls"
+            )
+    return len(graphs)
+
+
+def measure_graph_samples(compiled, inputs, count):
+    host, e2e = [], []
+    for _ in range(count):
+        start = perf_counter_ns()
+        output = compiled(*inputs)
+        returned = perf_counter_ns()
+        torch.npu.synchronize()
+        finished = perf_counter_ns()
+        del output
+        host.append((returned - start) / 1_000)
+        e2e.append((finished - start) / 1_000)
+    return {
+        "host_us": {"median": median(host), "samples": host},
+        "end_to_end_us": {"median": median(e2e), "samples": e2e},
+    }
+
+
 def measure_case(case, args, artifacts, checkpoint):
     generator = torch.Generator(device="cpu").manual_seed(args.seed)
     model, inputs = case.build(generator=generator, device=f"npu:{args.device}")
     torch._dynamo.reset()
     reference = synchronized_call(model, inputs)
-    compiled = compile_model(model, args.worker, case.compile_options)
+    aclgraph = getattr(args, "aclgraph", False)
+    compiled = compile_model(model, args.worker, case.compile_options, aclgraph=aclgraph)
     output = synchronized_call(compiled, inputs)
     tolerance = (
         dict(zip(("rtol", "atol"), case.tolerance, strict=True))
@@ -293,6 +343,27 @@ def measure_case(case, args, artifacts, checkpoint):
         ):
             output = synchronized_call(compiled, inputs)
             warmup_calls += 1
+
+        if aclgraph:
+            del output
+            fresh_inputs = case.make_inputs(
+                generator=generator, device=f"npu:{args.device}"
+            )
+            replays = check_replay(
+                compiled,
+                model,
+                inputs,
+                fresh_inputs,
+                tolerance,
+                require_replay=args.worker != "eager",
+            )
+            return {
+                "status": "ok",
+                "inputs": metadata,
+                "warmup_calls": warmup_calls,
+                "replays_per_call": replays,
+                **measure_graph_samples(compiled, inputs, args.samples),
+            }
 
         samples = []
         for _ in range(args.samples):
@@ -337,16 +408,25 @@ def measure_backend(args, cases, save_report):
     torch.set_num_threads(1)
     torch.set_num_interop_threads(1)
     torch.npu.set_device(args.device)
+    aclgraph = getattr(args, "aclgraph", False)
+    inductor_config = BENCHMARK_CONFIG.copy()
+    if aclgraph:
+        # Each graph worker enables replay via its own explicit compile options.
+        del inductor_config["triton.cudagraphs"]
     report = {
         "device": torch.npu.get_device_name(),
         "versions": package_versions(args.worker),
         "cann": None,
         "msprof": shutil.which("msprof"),
-        "inductor_config": BENCHMARK_CONFIG,
+        "inductor_config": inductor_config,
         "min_warmup_calls": MIN_WARMUP_CALLS,
-        "profile_warmup_calls": PROFILE_WARMUP_CALLS,
         "cases": {},
     }
+    if aclgraph:
+        if args.worker not in ("eager", "npugraph_ex"):
+            report["compile_options"] = inductor_options(args.worker, aclgraph=True)
+    else:
+        report["profile_warmup_calls"] = PROFILE_WARMUP_CALLS
     with suppress(cann_cann.CannCannError, OSError):
         report["cann"] = str(cann_cann.ascend_home())
         report["cann_version"] = cann_cann.cann_version()
@@ -357,13 +437,13 @@ def measure_backend(args, cases, save_report):
         report["cases"][name] = result
         save_report(report)
 
-    with torch.inference_mode(), config.patch(BENCHMARK_CONFIG):
+    with torch.inference_mode(), config.patch(inductor_config):
         for name, case in cases.items():
             print(f"{args.worker} / {name}", flush=True)
             artifacts = args.output_dir / "artifacts" / name / args.worker
             try:
                 result = measure_case(case, args, artifacts, partial(save_case, name))
-                if result["status"] == "ok":
+                if result["status"] == "ok" and not aclgraph:
                     result["kernel_csv"] = str(
                         (artifacts / "kernel_details.csv").relative_to(args.output_dir)
                     )
@@ -379,6 +459,6 @@ def measure_backend(args, cases, save_report):
                     result = {"status": "error", "error": message}
                 else:
                     result = {**checkpoint, "profile_error": message}
-            if args.worker != "eager" and case.compile_options:
+            if args.worker not in ("eager", "npugraph_ex") and case.compile_options:
                 result["compile_options"] = case.compile_options
             save_case(name, result)

@@ -25,7 +25,28 @@ python -m benchmarks.run --suite pointwise --suite residual --device 0
 | [dlrm](dlrm/README.md) | 预测用户是否会点击推荐内容的深度学习模型 | [报告](dlrm/report.md) · [算子分析](dlrm/op_analysis.md) |
 | [transformer](transformer/README.md) | CLIP ViT-B/32 编码器层和 Qwen3-0.6B 解码器层 | [报告](transformer/report.md) |
 
-## 测量口径
+## ACLGraph 对照
+
+```bash
+python -m benchmarks.run --aclgraph --suite dlrm --output-dir tmp/dlrm-graphs
+```
+
+`--aclgraph` 切换到五组独立进程，仍支持原有的套件、测例、输入种子、设备和计时参数。新建输出目录以保留常规对照的报告。
+
+| 比较项 | `torch.compile` 配置 |
+| --- | --- |
+| Eager | `backend="eager"` |
+| TorchAir | `backend="npugraph_ex"` |
+| Triton-Ascend + ACLGraph | Inductor 的 `npu_backend="default"` 和 `triton.cudagraphs=True` |
+| TileLang Ascend / PTO + ACLGraph | Inductor 的 `npu_backend="tilelang"`、相应 target 和 `npugraph_ex=True` |
+
+TileLang 的开关启用 Inductor 的 NPUGraphTree，保留 TileLang 代码生成。TorchAir 行使用独立的编译后端。运行器会从子进程环境中移除 `TLCN_NPUGRAPH_EX`，由命令行选择对照组。
+
+预热后，脚本先用输入工厂生成下一批数据，再切回原始输入，两次都与 NPU eager 比较输出。它在计时窗口外记录这两次调用中的 `NPUGraph.replay`。图模式后端没有回放或两次回放的图实例序列不同，测例会报错。分区后一次 forward 可以回放多个图，`Replays/call` 显示每次执行的回放次数。这个计数不能证明所有算子都已入图。排查跳过捕获的原因时可设置 `TORCH_LOGS=cudagraphs`，正式计时请关闭日志。
+
+报告给出每次调用开始至返回的 Host 时间，以及从同一起点到 `torch.npu.synchronize()` 完成的端到端时间。Host 时间包括调用期间可能发生的等待。JSON 保留两组原始样本。每次图回放可能对应多个设备任务，因此该模式跳过常规 kernel 计数和 profiler，不需要 `msprof`，也不接受 `--trace`、`--profile-calls` 和 `--op-analysis`。
+
+## 常规测量口径
 
 脚本在同一张 NPU 上串行运行四个独立进程，对应 `torch.compile(backend="eager")`、Inductor/Triton-Ascend、Inductor/TileLang Ascend 和 Inductor/TileLang PTO。锁定的 PyTorch/TorchNPU 2.14.0 环境还需要在 Triton 子进程内适配 `strict_sum=False`，报告 JSON 会记录是否启用。
 
