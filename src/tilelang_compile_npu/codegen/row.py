@@ -138,6 +138,7 @@ class RowPhase(WrapperHandler):
             last_use=last_use,
             pressure=self.trace.pressure(),
             rounding=tuple(self.trace.rounding),
+            force_serial=self.kernel.force_serial,
         )
 
 
@@ -152,6 +153,7 @@ class RowPhasePlan:
     last_use: int  # Inclusive. The GM writeback follows the final VF scope.
     pressure: VFPressure
     rounding: tuple[tuple[str, torch.dtype], ...]
+    force_serial: bool = False
 
     @property
     def domain(self) -> str:
@@ -176,7 +178,8 @@ class RowPhasePlan:
     def unroll(self) -> bool:
         # Long unrolled VFs can overflow the compiler's spill stack even
         # when all the explicit row allocations fit in UB.
-        return self.chunks <= MAX_UNROLL and self.pressure.allows_unroll(
+        limit = 1 if self.force_serial else MAX_UNROLL
+        return self.chunks <= limit and self.pressure.allows_unroll(
             self.chunks, reduction=self.reduction_kind is not None
         )
 
@@ -264,11 +267,18 @@ class TileLangRowKernel:
     """One block at a time owns a row and all intermediate buffers for that row."""
 
     def __init__(
-        self, nodes, *, max_blocks, eliminated_buffers=(), ub_capacity_bytes=None
+        self,
+        nodes,
+        *,
+        max_blocks,
+        eliminated_buffers=(),
+        ub_capacity_bytes=None,
+        force_serial=False,
     ):
         self.nodes = nodes
         self.max_blocks = max_blocks
         self.ub_capacity_bytes = ub_capacity_bytes
+        self.force_serial = force_serial
         self._plan: RowPlan | None = None
         self.private = set(eliminated_buffers)
         self.removed_buffers = set()

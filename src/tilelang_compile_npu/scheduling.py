@@ -55,6 +55,8 @@ class TileLangScheduling(BaseScheduling):
             **config.tilelang_options,
         }
         self._device_limits = {}
+        # Choices that compiled on the second attempt, local to this graph.
+        self._serial_rows = set()
 
         if scheduler is not None and not any(
             isinstance(backend, TileLangScheduling)
@@ -144,7 +146,7 @@ class TileLangScheduling(BaseScheduling):
             )
         return self._device_limits[device]
 
-    def _vector_kernel(self, group):
+    def _vector_kernel(self, group, *, force_serial=False):
         # The final group can have different external users from a candidate.
         # Share the planner, but recompute visibility for each group.
         cores, capacity = self._vector_limits(group.get_device())
@@ -154,7 +156,12 @@ class TileLangScheduling(BaseScheduling):
             eliminated_buffers=fusion.private_buffers(group),
         )
         if group.is_reduction():
-            return TileLangRowKernel(group.get_nodes(), **options)
+            nodes = group.get_nodes()
+            return TileLangRowKernel(
+                nodes,
+                force_serial=force_serial or tuple(nodes) in self._serial_rows,
+                **options,
+            )
         return TileLangKernel(group, **options)
 
     def _can_fuse(self, node1, node2, *, vertical):
@@ -206,7 +213,9 @@ class TileLangScheduling(BaseScheduling):
     ):
         # hint_override only affects symbolic extents. TileLang plans static
         # shapes and uses their exact values for both codegen and benchmarks.
-        group = candidate_group(nodes)
+        return self._candidate_source(candidate_group(nodes), benchmark_kernel)
+
+    def _candidate_source(self, group, benchmark_kernel, *, force_serial=False):
         nodes = list(group.get_nodes())
         if group.is_template():
             prologue, template, epilogue = group.get_prologue_template_epilogue(nodes)
@@ -216,7 +225,7 @@ class TileLangScheduling(BaseScheduling):
                 raise NotImplementedError("TileLang requires one matmul template")
             kernel = self._matmul_kernel(group, template, prologue, epilogue)
         else:
-            kernel = self._vector_kernel(group)
+            kernel = self._vector_kernel(group, force_serial=force_serial)
         kind = "reduction" if group.is_reduction() else "pointwise"
         label = "_".join(_kernel_operations(nodes)) or kind
         return candidate_source(

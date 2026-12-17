@@ -2,6 +2,7 @@
 
 import logging
 import math
+import re
 from types import ModuleType
 
 import torch
@@ -11,7 +12,12 @@ from torch._inductor.runtime.benchmarking import InductorBenchmarker
 from torch._inductor.scheduler import FusionResult
 from torch._subclasses.fake_tensor import unset_fake_temporarily
 
+from .candidate import candidate_group
+
 log = logging.getLogger(__name__)
+_VF_OVERFLOW = re.compile(
+    r"The total stack object size \(\d+\) exceeded vf stack size \(\d+\)"
+)
 
 
 def _measure(module: ModuleType) -> float:
@@ -55,6 +61,18 @@ def benchmark_codegened_module(module: ModuleType) -> tuple[float, str]:
     return ms, path
 
 
+def _compile_candidate(source):
+    key, path = PyCodeCache.write(source)
+    try:
+        return PyCodeCache.load_by_key_path(key, path), path
+    except RuntimeError as error:
+        overflow = _VF_OVERFLOW.search(str(error))
+        if not overflow:
+            raise
+        log.debug("Rejected TileLang candidate %s: %s", path, overflow.group())
+        return None, path
+
+
 def benchmark_fused_nodes(backend, nodes) -> tuple[float, str]:
     """Use the same module and timing path as Scheduler.compile_kernel."""
     try:
@@ -62,12 +80,20 @@ def benchmark_fused_nodes(backend, nodes) -> tuple[float, str]:
     except NotImplementedError:
         log.debug("No benchmarkable TileLang candidate", exc_info=True)
         return math.inf, ""
-    key, path = PyCodeCache.write(source)
-    try:
-        module = PyCodeCache.load_by_key_path(key, path)
-    except RuntimeError:
-        log.debug("Cannot compile TileLang candidate %s", path, exc_info=True)
-        return math.inf, path
+    module, path = _compile_candidate(source)
+    if module is None:
+        group = candidate_group(nodes)
+        if group.is_template() or not group.is_reduction():
+            return math.inf, path
+        # Replan once. A serial VF or a single chunk yields the same source
+        # and cannot reduce spilling by changing the loop.
+        serial = backend._candidate_source(group, True, force_serial=True)
+        if serial == source:
+            return math.inf, path
+        module, path = _compile_candidate(serial)
+        if module is None:
+            return math.inf, path
+        backend._serial_rows.add(tuple(group.get_nodes()))
     return backend.benchmark_codegened_module(module)
 
 

@@ -8,12 +8,15 @@ from unittest.mock import Mock, patch
 
 import pytest
 import torch
+from test_fusion import tilelang_graph
+from test_row_fusion import rmsnorm_and_inverse
 from torch._inductor import config
 from torch._inductor.codecache import PyCodeCache
+from torch._inductor.scheduler import SchedulerNode
 from torch._subclasses.fake_tensor import unset_fake_temporarily
 
 import tilelang_compile_npu as tlcn
-from tilelang_compile_npu import benchmark
+from tilelang_compile_npu import benchmark, compiler
 from tilelang_compile_npu.scheduling import TileLangScheduling
 
 
@@ -58,7 +61,7 @@ def test_missing_benchmark_arguments_and_deterministic_mode_skip_launch():
         timer.assert_not_called()
 
 
-def test_node_benchmark_uses_cached_module_and_keeps_failed_source(tmp_path):
+def test_node_benchmark_uses_cached_module_and_preserves_compile_errors(tmp_path):
     with patch("tilelang_compile_npu.scheduling.config", tilelang_options={}):
         backend = TileLangScheduling(None)
     source = f"label = {str(tmp_path)!r}\ndef get_args(): return ()\n"
@@ -79,8 +82,8 @@ def test_node_benchmark_uses_cached_module_and_keeps_failed_source(tmp_path):
     ):
         nodes = [object()]
         assert backend.benchmark_fused_nodes(nodes) == (math.inf, "")
-        ms, path = backend.benchmark_fused_nodes(nodes)
-        assert ms == math.inf and Path(path).read_text() == broken
+        with pytest.raises(RuntimeError, match="compilation failed"):
+            backend.benchmark_fused_nodes(nodes)
         first = backend.benchmark_fused_nodes(nodes)
         assert first == (0.001, PyCodeCache.load(source).__file__)
         assert backend.benchmark_fused_nodes(nodes) == first
@@ -89,6 +92,111 @@ def test_node_benchmark_uses_cached_module_and_keeps_failed_source(tmp_path):
         assert ms == 0.002 and path != first[1]
         assert timer.call_count == 2
         generate.assert_called_with(nodes, benchmark_kernel=True)
+
+
+VF_OVERFLOW = (
+    "Ascend device compilation failed.\nCompiler output:\n"
+    "fatal error: error in backend: The total stack object size (8192) "
+    "exceeded vf stack size (6144). The spilled objects are:"
+)
+
+
+def test_vf_overflow_retries_only_the_candidate_and_reuses_the_choice():
+    with (
+        tilelang_graph(lambda x: rmsnorm_and_inverse(x), [torch.empty(8, 129)]) as (
+            graph,
+            scheduler,
+        ),
+        patch.object(PyCodeCache, "modules_no_attr", {}),
+        patch.object(
+            compiler,
+            "compile_kernel",
+            side_effect=[RuntimeError(VF_OVERFLOW), object()],
+        ) as compile_kernel,
+        patch.object(benchmark, "_measure", return_value=0.01) as timer,
+        patch.object(SchedulerNode, "mark_run") as mark,
+        patch.object(scheduler, "free_buffers") as free,
+    ):
+        graph.scheduler = scheduler
+        (group,) = scheduler.nodes
+        backend = scheduler.get_backend(group.get_device())
+        leaves = group.get_nodes()
+        assert backend.can_fuse_vertical(leaves[0], leaves[1])
+        compile_kernel.assert_not_called()
+        ms, path = backend.benchmark_fused_nodes(leaves)
+        assert ms == 0.01 and Path(path).is_file()
+        original, serial = (args.args[0] for args in compile_kernel.call_args_list)
+        assert "for chunk in T.unroll(3)" in original
+        assert "for chunk in T.serial(3)" in serial
+        assert "for chunk in T.unroll(1)" in serial
+        assert backend.benchmark_fused_nodes([group]) == (ms, path)
+        assert compile_kernel.call_count == 2 and timer.call_count == 1
+        assert backend._vector_kernel(leaves[0]).plan().phases[0].unroll
+        mark.assert_not_called()
+        free.assert_not_called()
+        assert not graph.removed_buffers and not graph.wrapper_code.lines
+
+        with patch.object(
+            graph.wrapper_code, "generate_tilelang_call", create=True
+        ) as emit:
+            backend.codegen_node(group)
+        assert emit.call_args.args[0] == serial
+
+
+@pytest.mark.parametrize(
+    "fn,width,attempts",
+    [
+        (lambda x: x.sum(-1), 129, 2),
+        (lambda x: x.sum(-1), 64, 1),
+        (lambda x: x.sum(-1), 768, 1),
+        (lambda x: x + 1, 129, 1),
+    ],
+)
+def test_persistent_vf_overflow_rejects_without_publishing_a_choice(
+    fn, width, attempts
+):
+    with (
+        tilelang_graph(fn, [torch.empty(8, width)]) as (graph, scheduler),
+        patch.object(PyCodeCache, "modules_no_attr", {}),
+        patch.object(
+            compiler, "compile_kernel", side_effect=RuntimeError(VF_OVERFLOW)
+        ) as compile_kernel,
+        patch.object(benchmark, "_measure") as timer,
+    ):
+        graph.scheduler = scheduler
+        (group,) = scheduler.nodes
+        backend = scheduler.get_backend(group.get_device())
+        original = backend.generate_kernel_code_from_nodes([group], True)
+        ms, path = backend.benchmark_fused_nodes([group])
+        assert ms == math.inf and Path(path).is_file()
+        assert compile_kernel.call_count == attempts
+        assert backend.generate_kernel_code_from_nodes([group], True) == original
+        assert not graph.removed_buffers and not graph.wrapper_code.lines
+        timer.assert_not_called()
+
+
+def test_other_compile_error_during_vf_retry_is_propagated():
+    with (
+        tilelang_graph(lambda x: x.sum(-1), [torch.empty(8, 129)]) as (
+            graph,
+            scheduler,
+        ),
+        patch.object(PyCodeCache, "modules_no_attr", {}),
+        patch.object(
+            compiler,
+            "compile_kernel",
+            side_effect=[
+                RuntimeError(VF_OVERFLOW),
+                RuntimeError("invalid instruction"),
+            ],
+        ),
+    ):
+        graph.scheduler = scheduler
+        (group,) = scheduler.nodes
+        backend = scheduler.get_backend(group.get_device())
+        with pytest.raises(RuntimeError, match="invalid instruction"):
+            backend.benchmark_fused_nodes([group])
+        assert backend._vector_kernel(group).plan().phases[0].unroll
 
 
 def scheduler_fixture(patched):
