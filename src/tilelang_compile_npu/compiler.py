@@ -1,6 +1,35 @@
 """Load generated Python source and compile its TileLang PrimFunc."""
 
+import hashlib
+import re
+
 from torch._inductor.codecache import PyCodeCache
+
+
+def kernel_definition(source, compile_options, label):
+    """Build the same compile expression for wrappers and standalone candidates."""
+    pass_configs = compile_options.get("pass_configs")
+    if pass_configs is not None:
+        from tilelang.transform.pass_config import PassConfigKey
+
+        # Enum reprs are not Python expressions. Leave the original dict intact.
+        compile_options = {
+            **compile_options,
+            "pass_configs": {
+                key.value if isinstance(key, PassConfigKey) else key: value
+                for key, value in pass_configs.items()
+            },
+        }
+    key = (source, repr(dict(sorted(compile_options.items()))))
+    digest = hashlib.sha256(repr(key).encode()).hexdigest()[:8]
+    label = re.sub(r"[^A-Za-z0-9_]+", "_", label)[:40].strip("_")
+    entry = f"tl_{label}_{digest}"
+    expression = (
+        f"_tlcn_compile_kernel({source!r}, True, "
+        f"kernel_symbol={entry!r}, **{compile_options!r})"
+    )
+    # TileLang's device splitter appends _kernel to the host symbol.
+    return key, f"{entry}_kernel", expression
 
 
 def compile_kernel(

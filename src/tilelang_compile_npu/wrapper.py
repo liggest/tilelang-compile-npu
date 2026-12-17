@@ -1,12 +1,11 @@
 """Define module-owned TileLang callables using Inductor's Python wrapper."""
 
-import hashlib
-import re
-
 from torch._inductor import config
 from torch._inductor.utils import aggregate_origins
 from torch._ops import OpOverload
 from torch_npu._inductor.codegen.wrapper import NPUPythonWrapperCodeGen
+
+from .compiler import kernel_definition
 
 
 def _format_fx_origin(node):
@@ -56,33 +55,12 @@ class TileLangWrapperCodeGen(NPUPythonWrapperCodeGen):
         self.writeline(f"{name}({', '.join(args)})")
 
     def define_tilelang_kernel(self, source, compile_options, label):
-        pass_configs = compile_options.get("pass_configs")
-        if pass_configs is not None:
-            from tilelang.transform.pass_config import PassConfigKey
-
-            # Enum reprs are not Python expressions; normalization belongs to TileLang.
-            compile_options = {
-                **compile_options,
-                "pass_configs": {
-                    key.value if isinstance(key, PassConfigKey) else key: value
-                    for key, value in pass_configs.items()
-                },
-            }
-        key = (source, repr(dict(sorted(compile_options.items()))))
+        key, name, expression = kernel_definition(source, compile_options, label)
         if key not in self.src_to_kernel:
-            digest = hashlib.sha256(repr(key).encode()).hexdigest()[:8]
-            label = re.sub(r"[^A-Za-z0-9_]+", "_", label)[:40].strip("_")
-            entry = f"tl_{label}_{digest}"
-            # TileLang's device splitter appends _kernel to the host symbol.
-            name = f"{entry}_kernel"
             self.src_to_kernel[key] = name
             self.imports.writeline(
                 "from tilelang_compile_npu.compiler import "
                 "compile_kernel as _tlcn_compile_kernel"
             )
-            self.define_kernel(
-                name,
-                f"_tlcn_compile_kernel({source!r}, True, "
-                f"kernel_symbol={entry!r}, **{compile_options!r})",
-            )
+            self.define_kernel(name, expression)
         return self.src_to_kernel[key]

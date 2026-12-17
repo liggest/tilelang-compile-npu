@@ -8,6 +8,7 @@ from torch._inductor.utils import sympy_product
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 
+from .candidate import candidate_group, candidate_source
 from .codegen import fusion
 from .codegen.kernel import TileLangKernel
 from .codegen.matmul import MatmulKernel
@@ -195,6 +196,28 @@ class TileLangScheduling(BaseScheduling):
                 why("TileLang siblings need a shared row or dense input")
                 return False
         return True
+
+    def generate_kernel_code_from_nodes(
+        self, nodes, benchmark_kernel=False, hint_override=None
+    ):
+        # hint_override only affects symbolic extents. TileLang plans static
+        # shapes and uses their exact values for both codegen and benchmarks.
+        group = candidate_group(nodes)
+        nodes = list(group.get_nodes())
+        if group.is_template():
+            prologue, template, epilogue = group.get_prologue_template_epilogue(nodes)
+            if not isinstance(template.node, TileLangMatmulBuffer) or any(
+                node.is_template() for node in epilogue
+            ):
+                raise NotImplementedError("TileLang requires one matmul template")
+            kernel = self._matmul_kernel(group, template, prologue, epilogue)
+        else:
+            kernel = self._vector_kernel(group)
+        kind = "reduction" if group.is_reduction() else "pointwise"
+        label = "_".join(_kernel_operations(nodes)) or kind
+        return candidate_source(
+            group, kernel, label, self.compile_options, benchmark_kernel
+        )
 
     def codegen_node(self, node):
         nodes = node.get_nodes()
