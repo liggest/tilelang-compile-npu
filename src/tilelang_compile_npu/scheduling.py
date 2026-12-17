@@ -61,6 +61,10 @@ class TileLangScheduling(BaseScheduling):
             for backend in scheduler.backends.values()
         ):
             self._install_prologue_heuristic(scheduler)
+            if config.benchmark_fusion:
+                from .benchmark import install_fusion_benchmark
+
+                install_fusion_benchmark(scheduler)
 
     def _install_prologue_heuristic(self, scheduler):
         # Inductor 2.14 uses a Triton profitability heuristic that rejects
@@ -218,6 +222,16 @@ class TileLangScheduling(BaseScheduling):
         return candidate_source(
             group, kernel, label, self.compile_options, benchmark_kernel
         )
+
+    def benchmark_codegened_module(self, module):
+        from .benchmark import benchmark_codegened_module
+
+        return benchmark_codegened_module(module)
+
+    def benchmark_fused_nodes(self, nodes):
+        from .benchmark import benchmark_fused_nodes
+
+        return benchmark_fused_nodes(self, nodes)
 
     def codegen_node(self, node):
         nodes = node.get_nodes()
