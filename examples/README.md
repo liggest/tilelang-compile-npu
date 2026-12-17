@@ -13,6 +13,17 @@ python examples/minimal_add.py --target pto --numel 1025
 
 `--target` 默认为 `ascend`，也可选 `pto`。`--numel` 是输入长度，也支持不足一个 tile 的尾块。
 
+## ACLGraph 和 custom op
+
+[aclgraph.py](aclgraph.py) 在两个 TileLang 计算段之间调用一个自定义的 NPU 正弦算子。默认整段回放一次。`--split` 将自定义算子标为 `torch.Tag.cudagraph_unsafe`，由外层 wrapper 调用，两侧各回放一次。样例还演示了更新固定地址的 bias、替换普通输入、跨轮保存输出和在计时外检查回放次数。
+
+```bash
+python examples/aclgraph.py --target ascend
+python examples/aclgraph.py --target pto --split
+```
+
+[开关与使用限制](../README.md#aclgraph-回放)
+
 ## 逐元素计算、广播和掩码
 
 [pointwise.py](pointwise.py) 的 `affine` 用例计算 `relu((a - b) * scale + bias + 0.125)`，将标量 `scale` 和长度为 `width` 的偏置广播到形状为 `[2, 3, width]` 的输入上。`silu` 演示 SiLU 激活函数，`quick-gelu` 计算 `x * sigmoid(1.702 * x)`，`masked-sqrt` 对掩码选中的非负有限值求平方根，并返回有效位置的掩码。

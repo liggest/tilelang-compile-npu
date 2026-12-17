@@ -62,6 +62,29 @@ TileLang 的编译参数统一放在 `tilelang_options` 中，例如 `target`、
 
 首次调用包含编译，后续调用复用编译结果。
 
+## ACLGraph 回放
+
+在上面的 `options` 中加入 `"npugraph_ex": True` 就能让 Inductor 在生成 TileLang kernel 后尝试捕获和回放。也可以用 `TLCN_NPUGRAPH_EX=1` 启用已有的 TileLang 示例。
+
+```python
+tlcn.install()
+compiled = torch.compile(
+    model,
+    backend="inductor",
+    dynamic=False,
+    fullgraph=True,
+    options={"npu_backend": "tilelang", "npugraph_ex": True},
+)
+```
+
+- 这个布尔选项是 Inductor `triton.cudagraphs` 的别名。torch_npu 走 NPUGraphTree，TileLang 仍负责融合与生成 kernel。独立的 `backend="npugraph_ex"` 由 TorchAir 提供。两条路径都使用 ACLGraph。
+- 在默认编译模式下，显式选项优先于 `TLCN_NPUGRAPH_EX`（只接受 `0` 或 `1`）。同时传入别名和原生选项时，二者必须一致。都未设置时沿用 Inductor 的默认行为，当前环境默认关闭。环境变量只影响 TileLang。
+- 保留默认的 `graph_partition=True`。可捕获的 custom op 可与前后的 TileLang kernel 一起回放。带 `torch.Tag.cudagraph_unsafe` 的算子留在图外，两侧可分别回放。这与 Dynamo 的 `fullgraph=True` 兼容。设备运行时的捕获错误未必能自动回退，普通控制流子图仍不支持。
+- 普通输入可更换地址。如果调用方能复用同一块存储，可先调用 `torch._dynamo.mark_static_address(x, guard=True)`，再原地更新输入，以省去图管理器的额外拷贝。固定地址改变或 Python 标量变化可能触发重编译。参数和 buffer 原地更新可被后续回放读到。
+- **跨轮保留输出时，须在下一次调用前，在编译函数外执行 `saved = output.clone()`。** 图可能复用输出对象和存储。首次调用会编译、预热，后续还有录制开销，短图和多分区场景也可能变慢。
+
+[可运行示例](examples/README.md#aclgraph-和-custom-op) 展示混合回放和分区。用 [`python -m benchmarks.run --aclgraph --suite dlrm`](benchmarks/README.md#aclgraph-对照) 对比 Host、端到端延迟和实际回放次数。
+
 ## 运行样例与测试
 
 以下命令均从仓库根目录执行：
@@ -100,7 +123,7 @@ python -m pytest -q -m npu
 | [src/tilelang_compile_npu/](src/tilelang_compile_npu/) | 后端注册、Inductor 调度、TileLang 代码生成和调用代码生成 |
 | [examples/](examples/README.md) | 逐元素与按行计算、水平融合、转置、EmbeddingBag、矩阵乘和线性层 |
 | [tests/](tests/) | 代码生成、后端集成和 NPU 测试 |
-| [benchmarks/](benchmarks/README.md) | 样例模型、逐元素、残差融合、DLRM 和 Transformer 的四后端性能对照与算子分析 |
+| [benchmarks/](benchmarks/README.md) | 样例模型、逐元素、残差融合、DLRM 和 Transformer 的常规四组对照、ACLGraph 五组对照与算子分析 |
 | [scripts/](scripts/README.md) | 环境准备、依赖与工具链检查、编译产物导出和编译器适配 |
 
 ## 实现状态与限制
@@ -120,7 +143,7 @@ python -m pytest -q -m npu
 - FP16 和 BF16 矩阵乘可以融合输入缩放、输出 bias、逐行缩放、残差和 ReLU。符合模板条件的 `addmm` 也支持非默认的 `alpha` 和 `beta`。[矩阵乘融合示例](examples/README.md#cube-与-vector-融合)
 - 使用 TileLang 0.1.16 的 `pto` target 时，部分 `mm` 和 `bmm` 在以 FP32 累加并直接输出 FP16 时会编译失败。BF16 输出不受此限制。见 [TileLang #4132](https://github.com/tile-ai/tilelang/issues/4132)。
 - 当前范围限于静态推理。任意广播、通用非连续布局、其它 dtype 和更通用的归约在编译时可能报告不支持。
-- NPU 图捕获（NPUGraph）、跨设备输入和其它 TileLang 调用方式尚未验证。接入使用了 PyTorch/torch_npu 的内部接口，升级这些依赖后需要重新验证。
+- 仅验证了静态推理的 ACLGraph 回放。在 Ascend 950PR 上，图模式下无 dropout 的原生 `npu_fusion_attention` 使用 `sync=True`，避免捕获结束时子流未汇合。跨设备输入和其它 TileLang 调用方式尚未验证。接入使用了 PyTorch/torch_npu 的内部接口，升级这些依赖后需要重新验证。
 
 性能数据和测试命令见 [benchmarks/README.md](benchmarks/README.md)。
 
