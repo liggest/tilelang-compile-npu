@@ -79,7 +79,7 @@ compiled = torch.compile(
 
 - 这个布尔选项是 Inductor `triton.cudagraphs` 的别名。torch_npu 走 NPUGraphTree，TileLang 仍负责融合与生成 kernel。独立的 `backend="npugraph_ex"` 由 TorchAir 提供。两条路径都使用 ACLGraph。
 - 在默认编译模式下，显式选项优先于 `TLCN_NPUGRAPH_EX`（只接受 `0` 或 `1`）。同时传入别名和原生选项时，二者必须一致。都未设置时沿用 Inductor 的默认行为，当前环境默认关闭。环境变量只影响 TileLang。
-- 保留默认的 `graph_partition=True`。可捕获的 custom op 可与前后的 TileLang kernel 一起回放。带 `torch.Tag.cudagraph_unsafe` 的算子留在图外，两侧可分别回放。这与 Dynamo 的 `fullgraph=True` 兼容。设备运行时的捕获错误未必能自动回退，普通控制流子图仍不支持。
+- 保留默认的 `graph_partition=True`。可捕获的 custom op 可与前后的 TileLang kernel 一起回放。带 `torch.Tag.cudagraph_unsafe` 的算子留在图外，两侧可分别回放。对于已有的外部算子，也可在 `options` 中用 `"custom_should_partition_ops": ["my_ops::foo"]` 指定分区边界。这与 Dynamo 的 `fullgraph=True` 兼容。设备运行时的捕获错误未必能自动回退，普通控制流子图仍不支持。
 - 普通输入可更换地址。如果调用方能复用同一块存储，可先调用 `torch._dynamo.mark_static_address(x, guard=True)`，再原地更新输入，以省去图管理器的额外拷贝。固定地址改变或 Python 标量变化可能触发重编译。参数和 buffer 原地更新可被后续回放读到。
 - **跨轮保留输出时，须在下一次调用前，在编译函数外执行 `saved = output.clone()`。** 图可能复用输出对象和存储。首次调用会编译、预热，后续还有录制开销，短图和多分区场景也可能变慢。
 

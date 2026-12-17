@@ -4,7 +4,7 @@ import torch
 from torch._inductor import config, ir
 from torch._inductor.codegen.common import BackendFeature
 from torch._inductor.scheduler import BaseScheduling, FusedSchedulerNode, WhyNoFuse
-from torch._inductor.utils import sympy_product
+from torch._inductor.utils import get_op_names, sympy_product
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 
@@ -68,6 +68,27 @@ class TileLangScheduling(BaseScheduling):
                 from .benchmark import install_fusion_benchmark
 
                 install_fusion_benchmark(scheduler)
+            if config.triton.cudagraphs and config.custom_should_partition_ops:
+                self._partition_custom_outputs(scheduler)
+
+    @staticmethod
+    def _partition_custom_outputs(scheduler):
+        # Inductor 2.14 checks custom_should_partition_ops only on the fallback
+        # itself. Index its tuple outside capture too. NPUGraphTree requires
+        # individual tensor inputs, not the producer's Python tuple.
+        native_check = scheduler.should_partition
+        excluded = set(config.custom_should_partition_ops)
+
+        def check(node):
+            if isinstance(node.node, ir.MultiOutput):
+                producer = node.node.inputs[0]
+                if isinstance(producer, ir.FallbackKernel):
+                    op = producer.op_overload
+                    if op is not None and excluded.intersection(get_op_names(op)):
+                        return f"output of custom partition op: {op}"
+            return native_check(node)
+
+        scheduler.should_partition = check
 
     def _install_prologue_heuristic(self, scheduler):
         # Inductor 2.14 uses a Triton profitability heuristic that rejects

@@ -141,3 +141,44 @@ def test_graph_static_input_and_parameter_updates(monkeypatch):
                 expected = torch.full((1024,), float(i * (i + 1) + i + 2))
                 torch.testing.assert_close(compiled(x).cpu(), expected)
         assert calls == 4
+
+
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+def test_partition_multi_output_custom_op(target, tmp_path):
+    tlcn.install()
+    name = f"tlcn_test::pair_{target}"
+    captures = []
+
+    @torch.library.custom_op(name, mutates_args=(), device_types="npu")
+    def pair(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        captures.append(torch.npu.is_current_stream_capturing())
+        return x.sin(), x.cos()
+
+    @pair.register_fake
+    def _(x):
+        return torch.empty_like(x), torch.empty_like(x)
+
+    def model(x):
+        a, b = pair(x * 2 + 1)
+        return (a + b) * 0.5
+
+    compiled = torch.compile(
+        model,
+        fullgraph=True,
+        dynamic=False,
+        options={
+            "npu_backend": "tilelang",
+            "tilelang_options": {"target": target},
+            "tilelang_dump_dir": str(tmp_path),
+            "npugraph_ex": True,
+            "custom_should_partition_ops": [name],
+        },
+    )
+    with torch.inference_mode():
+        for _ in range(5):
+            x = torch.randn(4096, device="npu")
+            y = x * 2 + 1
+            torch.testing.assert_close(compiled(x), (y.sin() + y.cos()) * 0.5)
+    assert captures == [False] * 5
+    (wrapper,) = tmp_path.glob("graph-*/wrapper.py")
+    assert wrapper.read_text().count("def partition_") == 2
