@@ -3,17 +3,18 @@
 import importlib.metadata
 import json
 import math
-import os
 import shutil
 import tempfile
 import traceback
 from collections import Counter, defaultdict
+from contextlib import suppress
 from functools import partial
 from inspect import signature
 from pathlib import Path
 from statistics import median
 from time import perf_counter_ns
 
+import cann_cann
 import torch
 import torch_npu
 from torch._inductor import config
@@ -314,7 +315,14 @@ def measure_case(case, args, artifacts, checkpoint):
 
 def package_versions(backend):
     versions = {}
-    for package in ("torch", "torch-npu", "triton-ascend", "tilelang", "ptoas"):
+    for package in (
+        "torch",
+        "torch-npu",
+        "triton-ascend",
+        "tilelang",
+        "ptoas",
+        "cann-cann",
+    ):
         try:
             versions[package] = importlib.metadata.version(package)
         except importlib.metadata.PackageNotFoundError:
@@ -331,13 +339,16 @@ def measure_backend(args, cases, save_report):
     report = {
         "device": torch.npu.get_device_name(),
         "versions": package_versions(args.worker),
-        "cann": os.environ.get("ASCEND_HOME_PATH"),
+        "cann": None,
         "msprof": shutil.which("msprof"),
         "inductor_config": BENCHMARK_CONFIG,
         "min_warmup_calls": MIN_WARMUP_CALLS,
         "profile_warmup_calls": PROFILE_WARMUP_CALLS,
         "cases": {},
     }
+    with suppress(cann_cann.CannCannError, OSError):
+        report["cann"] = str(cann_cann.ascend_home())
+        report["cann_version"] = cann_cann.cann_version()
     if args.worker == "triton":
         report["triton_strict_sum_compatibility"] = prepare_triton()
 

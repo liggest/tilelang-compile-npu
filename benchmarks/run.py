@@ -55,7 +55,9 @@ def render_report(report, *, include_artifacts=True):
             versions = [
                 f"{name} {version}" for name, version in run.get("versions", {}).items()
             ]
-            if run.get("cann"):
+            if run.get("cann_version"):
+                versions.append(f"CANN {run['cann_version']}")
+            elif run.get("cann"):
                 versions.append(Path(run["cann"]).name)
             lines.extend(
                 [

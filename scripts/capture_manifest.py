@@ -16,6 +16,7 @@ def environment_manifest(*, query_devices=False):
     packages = {}
     for name in (
         "tilelang-compile-npu",
+        "cann-cann",
         "torch",
         "torch-npu",
         "tilelang",

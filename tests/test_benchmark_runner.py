@@ -2,6 +2,7 @@ import importlib.metadata
 import json
 from types import SimpleNamespace
 
+import cann_cann
 import pytest
 import torch
 
@@ -15,7 +16,7 @@ from benchmarks.cases import (
     select_suites,
 )
 from benchmarks.measure import IncompleteProfileError, kernel_summary, validate_trace
-from benchmarks.run import main
+from benchmarks.run import main, render_report
 
 
 def test_kernel_sum_counts_each_task_and_normalizes_by_forward_calls(tmp_path):
@@ -135,6 +136,45 @@ def test_triton_package_is_optional_only_for_other_backends(monkeypatch):
         assert versions["tilelang"] == "1.0"
     with pytest.raises(importlib.metadata.PackageNotFoundError, match="triton-ascend"):
         measure.package_versions("triton")
+
+
+@pytest.mark.parametrize("installed", [True, False])
+def test_benchmark_cann_version_and_path_fallback(monkeypatch, tmp_path, installed):
+    monkeypatch.setattr(torch, "set_num_threads", lambda _: None)
+    monkeypatch.setattr(torch, "set_num_interop_threads", lambda _: None)
+    monkeypatch.setattr(torch.npu, "set_device", lambda _: None)
+    monkeypatch.setattr(torch.npu, "get_device_name", lambda: "Test")
+    monkeypatch.setattr(cann_cann, "ascend_home", lambda: tmp_path / "cann-latest")
+
+    def version():
+        if not installed:
+            raise cann_cann.CANNInstallInfoNotFoundError()
+        return "9.2.0"
+
+    monkeypatch.setattr(cann_cann, "cann_version", version)
+    runs = {}
+    args = SimpleNamespace(worker="eager", device=0)
+    monkeypatch.setattr(measure, "measure_case", lambda *_: {"status": "partial"})
+    args.output_dir = tmp_path
+    measure.measure_backend(args, {"add": None}, lambda run: runs.update(eager=run))
+    assert runs["eager"]["cann"] == str(tmp_path / "cann-latest")
+    summary = render_report(
+        dict(
+            runs=runs,
+            cases=[],
+            suites=[],
+            seed=0,
+            device_index=0,
+            warmup_ms=1,
+            samples=1,
+            profile_calls=1,
+        )
+    )
+    if installed:
+        assert "CANN 9.2.0" in summary
+        assert "cann-latest" not in summary
+    else:
+        assert "cann-latest" in summary
 
 
 @pytest.mark.parametrize("interrupted", [False, True], ids=("retry", "worker-crash"))
