@@ -1,9 +1,4 @@
-"""Conservative vertical fusion using Inductor's native scheduler objects.
-
-The scheduler still owns global legality, ordering, and group construction.
-These checks establish a common replay domain and same-iteration dataflow;
-they do not imply that every operation in a LoopBody has a TileLang emitter.
-"""
+"""TileLang fusion constraints for Inductor's native scheduler nodes."""
 
 from __future__ import annotations
 
@@ -11,29 +6,50 @@ from math import prod
 
 import sympy
 from torch._inductor import dependencies, ir
+from torch._inductor.loop_body import MemoryUsageType
 from torch._inductor.scheduler import (
     BaseSchedulerNode,
     FusedSchedulerNode,
     SchedulerNode,
 )
+from torch._inductor.virtualized import V
 
 from .indexing import loop_indices
 
 
+def _functional_node(node: BaseSchedulerNode) -> bool:
+    return (
+        isinstance(node, SchedulerNode)
+        and isinstance(node.node, ir.ComputedBuffer)
+        and not node.has_side_effects()
+        and not node.has_aliasing_or_mutation()
+        and not node.mutation_renames
+    )
+
+
+def is_independent_pair(node1: BaseSchedulerNode, node2: BaseSchedulerNode) -> bool:
+    """Limit horizontal fusion to two independent, ungrouped computations."""
+    if not _functional_node(node1) or not _functional_node(node2):
+        return False
+    if (
+        node1 is node2
+        or node1.scheduler is not node2.scheduler
+        or node1.get_device() != node2.get_device()
+    ):
+        return False
+    return not (
+        node1.get_name() in node2.ancestors
+        or node2.get_name() in node1.ancestors
+        or node1.get_buffer_names() & node2.used_buffer_names()
+        or node2.get_buffer_names() & node1.used_buffer_names()
+    )
+
+
 def _pointwise_domain(node: BaseSchedulerNode):
-    if not isinstance(node, SchedulerNode):
+    if not _functional_node(node):
         return None
     buffer = node.node
-    if not isinstance(buffer, ir.ComputedBuffer) or not isinstance(
-        buffer.data, ir.Pointwise
-    ):
-        return None
-    if (
-        node.is_reduction()
-        or node.has_side_effects()
-        or node.has_aliasing_or_mutation()
-        or node.mutation_renames
-    ):
+    if not isinstance(buffer.data, ir.Pointwise) or node.is_reduction():
         return None
     layout = buffer.get_layout()
     if (
@@ -72,23 +88,47 @@ def _pointwise_domain(node: BaseSchedulerNode):
     return shape
 
 
-def _flat_read_writes(node: SchedulerNode, numel: int):
-    sizes, _ = node.get_ranges()
+def _pointwise_accesses(nodes):
+    """Check every internal edge and return the buffers read by each node."""
+    domain = _pointwise_domain(nodes[0])
+    if domain is None or any(_pointwise_domain(node) != domain for node in nodes[1:]):
+        return None
+    if any(node.get_device() != nodes[0].get_device() for node in nodes):
+        return None
 
-    def replay(indices):
-        return node._body(loop_indices(sizes, indices[0]), [])
-
-    return dependencies.extract_read_writes(replay, [numel], normalize=False)
+    # Substitute the same flat coordinate into LoopBody's original access
+    # expressions. Normalized scheduler dependencies may hide a permutation.
+    # This avoids interpreting the full body once here and again in plan().
+    index = sympy.Symbol("tilelang_index", integer=True, nonnegative=True)
+    ranges = {index: prod(domain)}
+    simplify = V.graph.sizevars.simplify_with_ranges
+    outputs = {name for node in nodes for name in node.get_buffer_names()}
+    reads = {}
+    writes = {}
+    for node in nodes:
+        body = node._body
+        sizes, _ = node.get_ranges()
+        expressions = body.indexing_from_args((loop_indices(sizes, index), []))
+        reads[node] = set()
+        for entry in body.memory_usage[MemoryUsageType.LOAD]:
+            name = entry.buffer_name
+            reads[node].add(name)
+            if name in outputs:
+                if name not in writes:
+                    return None
+                read, write = expressions[entry.index_name], writes[name]
+                if read != write and simplify(read, ranges) != simplify(write, ranges):
+                    return None
+        for entry in body.memory_usage[MemoryUsageType.STORE]:
+            name = entry.buffer_name
+            if entry.mode is not None or name in writes:
+                return None
+            writes[name] = expressions[entry.index_name]
+    return reads if writes.keys() == outputs else None
 
 
 def can_fuse_vertical(node1: BaseSchedulerNode, node2: BaseSchedulerNode) -> bool:
-    """Accept static, same-shape pointwise producer/consumer groups only.
-
-    Compare accesses after replaying each node in a shared flat domain. Merely
-    matching numel, or normalizing away a loop permutation, is insufficient
-    for replacing a producer load with its current iteration's register.
-    Native Scheduler.can_fuse_vertical retains its dependency/cycle checks.
-    """
+    """Require a real producer/consumer edge between the two groups."""
     if not isinstance(node1, (SchedulerNode, FusedSchedulerNode)) or not isinstance(
         node2, (SchedulerNode, FusedSchedulerNode)
     ):
@@ -99,41 +139,20 @@ def can_fuse_vertical(node1: BaseSchedulerNode, node2: BaseSchedulerNode) -> boo
     nodes = [*left, *right]
     if not left or not right or len(set(nodes)) != len(nodes):
         return False
-    domain = _pointwise_domain(nodes[0])
-    if domain is None or any(_pointwise_domain(node) != domain for node in nodes):
+    accesses = _pointwise_accesses(nodes)
+    if accesses is None:
         return False
-    if any(node.get_device() != nodes[0].get_device() for node in nodes):
-        return False
-
-    # Unflatten the same index with each node's ranges, just as kernel replay
-    # does. Do not independently normalize/reorder loops: a permutation must
-    # remain visible when proving same-iteration register reuse.
-    accesses = {node: _flat_read_writes(node, prod(domain)) for node in nodes}
-    outputs = {name for node in nodes for name in node.get_buffer_names()}
     left_outputs = node1.get_buffer_names()
-    if not any(
-        dep.name in left_outputs for node in right for dep in accesses[node].reads
-    ):
-        return False  # No horizontal fusion, including independent siblings.
-    writes = {}
-    for node in nodes:
-        rw = accesses[node]
-        for read in rw.reads:
-            if (
-                read.name in outputs
-                and writes.get(read.name) != read.simplify_with_ranges()
-            ):
-                return False
-        for write in rw.writes:
-            if (
-                not isinstance(write, dependencies.MemoryDep)
-                or write.mode is not None
-                or write.name in writes
-            ):
-                return False
-            writes[write.name] = write.simplify_with_ranges()
+    if not any(left_outputs & accesses[node] for node in right):
+        return False
 
     return node1.scheduler.can_fuse_vertical(node1, node2)
+
+
+def same_pointwise_domain(node1: SchedulerNode, node2: SchedulerNode) -> bool:
+    """Independent outputs need no internal edge proof. The plan checks reads."""
+    domain = _pointwise_domain(node1)
+    return domain is not None and _pointwise_domain(node2) == domain
 
 
 def private_buffers(fused_node: BaseSchedulerNode) -> set[str]:

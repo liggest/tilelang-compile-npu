@@ -7,6 +7,7 @@ The final test compiles/runs an actual fused CPU kernel; no NPU is used.
 import ast
 import sys
 from contextlib import contextmanager, nullcontext
+from functools import partial
 from math import prod
 from pathlib import Path
 from unittest.mock import patch
@@ -31,6 +32,9 @@ from torch._inductor.virtualized import V
 from torch.fx.experimental.proxy_tensor import make_fx
 
 from tilelang_compile_npu.codegen.fusion import can_fuse_vertical, private_buffers
+from tilelang_compile_npu.codegen.row import TileLangRowKernel
+from tilelang_compile_npu.lowering.matmul import matmul_template
+from tilelang_compile_npu.scheduling import TileLangScheduling
 
 
 @contextmanager
@@ -50,7 +54,37 @@ def upstream_cpu_lowering():
 
 
 @contextmanager
-def native_graph(fn, inputs, *, fuse=False, realize=True, lowering_overrides=None):
+def _fusion_policy(scheduling):
+    if scheduling is not None:
+        # Use the complete backend policy on CPU nodes without registering
+        # torch_npu, running a device kernel, or changing the CPU lowerings.
+        with (
+            patch(
+                "torch._inductor.scheduler.get_scheduling_for_device",
+                return_value=scheduling,
+            ),
+            patch("tilelang_compile_npu.scheduling.config", tilelang_options={}),
+            patch.object(scheduling, "_vector_limits", return_value=(4, None)),
+        ):
+            yield
+        return
+
+    # The executable C++ fixtures keep the original vertical-only policy.
+    with (
+        patch.object(
+            CppScheduling,
+            "can_fuse_vertical",
+            lambda self, left, right: can_fuse_vertical(left, right),
+        ),
+        patch.object(CppScheduling, "can_fuse_horizontal", return_value=False),
+    ):
+        yield
+
+
+@contextmanager
+def native_graph(
+    fn, inputs, *, fuse=False, realize=True, lowering_overrides=None, scheduling=None
+):
     """Lower real ATen FX, realizing intermediates before their consumers.
 
     The native realize-to-strides metadata prevents GraphLowering from
@@ -75,17 +109,19 @@ def native_graph(fn, inputs, *, fuse=False, realize=True, lowering_overrides=Non
         V.set_graph_handler(graph),
         DebugContext(),
         config.patch(max_fusion_size=64 if fuse else 1, inplace_buffers=False),
-        patch.object(
-            CppScheduling,
-            "can_fuse_vertical",
-            lambda self, left, right: can_fuse_vertical(left, right),
-        ),
-        patch.object(CppScheduling, "can_fuse_horizontal", return_value=False),
+        _fusion_policy(scheduling),
     ):
         graph.run(*inputs)
         graph.init_wrapper_code()
         scheduler = Scheduler(graph.operations)
         yield graph, scheduler
+
+
+# Let reductions keep their inlined pointwise expressions unless a test
+# explicitly needs separate producer nodes.
+tilelang_graph = partial(
+    native_graph, scheduling=TileLangScheduling, fuse=True, realize=False
+)
 
 
 def chain(left, bias, scale):
@@ -203,15 +239,195 @@ def test_different_replay_ranges_still_require_same_shape_and_iteration(access):
         assert not can_fuse_vertical(first, second)
 
 
-def test_independent_siblings_do_not_enable_horizontal_fusion():
-    def siblings(left, bias, scale):
-        return left + bias, left * scale
+@pytest.mark.parametrize("horizontal", [False, True])
+@pytest.mark.parametrize(
+    "fn",
+    [
+        pytest.param(lambda x, b, s: (x + b, x * s), id="pointwise"),
+        pytest.param(lambda x, b, s: (x + b[0], x * s), id="different-loop-ranges"),
+        pytest.param(lambda x, b, s: (x.sum(-1), x.amax(-1)), id="row"),
+        pytest.param(lambda x, b, s: (x.sum(-1), x.square().sum(-1)), id="square-sum"),
+    ],
+)
+def test_independent_siblings_require_horizontal_fusion(fn, horizontal):
+    with (
+        nullcontext()
+        if horizontal
+        else patch.object(
+            TileLangScheduling, "can_fuse_horizontal", return_value=False
+        ),
+        tilelang_graph(fn, inputs((13, 65))) as (graph, scheduler),
+    ):
+        assert scheduler.num_orig_nodes == 2
+        assert len(scheduler.nodes) == (1 if horizontal else 2)
+        first, second = (n for group in scheduler.nodes for n in group.get_nodes())
+        assert not (first.get_operation_names() & second.ancestors)
+        assert not (second.get_operation_names() & first.ancestors)
+        assert not graph.removed_buffers
+        assert not graph.wrapper_code.lines
+        backend = scheduler.get_backend(first.get_device())
+        assert not backend.can_fuse_vertical(first, second)
+        assert not backend.can_fuse_vertical(second, first)
+        if not first.is_reduction():
+            assert not can_fuse_vertical(first, second)
+        if horizontal:
+            (fused,) = scheduler.nodes
+            assert isinstance(fused, FusedSchedulerNode)
+            assert not private_buffers(fused)
+            assert fused.get_buffer_names() == set(graph.get_output_names())
 
-    with native_graph(siblings, inputs(), fuse=True) as (_, scheduler):
-        first, second = scheduler.nodes
-        assert not can_fuse_vertical(first, second)
-        assert not can_fuse_vertical(second, first)
-        assert len(scheduler.nodes) == 2
+
+def assert_horizontal_rejected(a, b):
+    # Check both orders directly, even when Inductor would skip the pair.
+    backend = a.scheduler.get_backend(a.get_device())
+    assert not backend.can_fuse_horizontal(a, b)
+    assert not backend.can_fuse_horizontal(b, a)
+
+
+def test_scheduler_keeps_compatible_siblings_on_different_streams_separate():
+    def siblings(x, b, s):
+        return x + b, x * s
+
+    with tilelang_graph(siblings, inputs(), fuse=False) as (_, scheduler):
+        a, b = scheduler.nodes
+        with config.patch(max_fusion_size=64):
+            assert scheduler.can_fuse(a, b)
+            scheduler.node_to_stream.update({a: 0, b: 1})
+            scheduler._multi_stream_nodes = True
+            assert not scheduler.can_fuse(a, b)
+
+
+@pytest.mark.parametrize(
+    "fn",
+    [
+        pytest.param(lambda x, b, s: (x + 1, b * 2), id="disjoint"),
+        pytest.param(lambda x, b, s: (x + s[0, 0], b * s[0, 0]), id="scalar-only"),
+        pytest.param(lambda x, b, s: (x + s[0], b * s[0]), id="bias-only"),
+        pytest.param(lambda x, b, s: (x[:4] + b[:4], x[:4] * s[:4]), id="slice-only"),
+        pytest.param(lambda x, b, s: (x + b, x.flatten() * s.flatten()), id="reshape"),
+        pytest.param(lambda x, b, s: (x + b, x.flip((0, 1)) * s), id="reverse"),
+        pytest.param(lambda x, b, s: (x + b, x.t() * s), id="transpose"),
+        pytest.param(
+            lambda x, b, s: (x + b, x * s.flip((0, 1))), id="unsupported-replay"
+        ),
+        pytest.param(lambda x, b, s: (x + b, x.sum(-1)), id="mixed"),
+        pytest.param(
+            lambda x, b, s: ((x + s[:, :1]).sum(-1), (b * s[:, :1]).amax(-1)),
+            id="row-scalar-only",
+        ),
+    ],
+)
+def test_horizontal_guard_requires_compatible_shared_reads(fn):
+    with tilelang_graph(fn, inputs(), fuse=False) as (_, scheduler):
+        assert_horizontal_rejected(*scheduler.nodes)
+
+
+@pytest.mark.parametrize("conflict", [False, True])
+def test_horizontal_row_requires_consistent_tile_per_input(conflict):
+    def model(x, b):
+        scale = b[:, None] if conflict else b
+        return (x + b).sum(-1), (x * scale).amax(-1)
+
+    args = [torch.randn(64, 64), torch.randn(64)]
+    with tilelang_graph(model, args) as (graph, scheduler):
+        assert scheduler.num_orig_nodes == 2
+        assert len(scheduler.nodes) == (2 if conflict else 1)
+        if conflict:
+            a, b = scheduler.nodes
+            assert_horizontal_rejected(a, b)
+            assert not graph.removed_buffers
+            assert not graph.wrapper_code.lines
+            with pytest.raises(NotImplementedError, match="same tile per buffer"):
+                TileLangRowKernel([a, b], max_blocks=1).replay()
+        for group in scheduler.nodes:
+            kernel = TileLangRowKernel(group.get_nodes(), max_blocks=1)
+            kernel.replay()
+            assert set(kernel.inputs) == set(graph.graph_input_names)
+            assert set(kernel.outputs) == group.get_buffer_names()
+
+
+def test_inlined_row_access_conflict_is_not_a_fusion_decision():
+    def model(x, b):
+        return ((x + b) * b[:, None]).sum(-1)
+
+    with tilelang_graph(model, [torch.randn(64, 64), torch.randn(64)]) as (
+        _,
+        scheduler,
+    ):
+        assert scheduler.num_orig_nodes == 1
+        (node,) = scheduler.nodes
+        assert node.is_reduction()
+        with pytest.raises(NotImplementedError, match="same tile per buffer"):
+            TileLangRowKernel([node], max_blocks=1).replay()
+
+
+@pytest.mark.parametrize(
+    "fn",
+    [
+        pytest.param(lambda x, b, s: (x + b, x * s, x - s), id="three-siblings"),
+        pytest.param(
+            lambda x, b, s: (x.sum(-1), x.square().sum(-1)), id="realized-square"
+        ),
+    ],
+)
+def test_horizontal_fusion_cannot_absorb_an_existing_group(fn):
+    with tilelang_graph(fn, inputs((13, 65)), realize=True) as (_, scheduler):
+        assert scheduler.num_orig_nodes == 3
+        assert sorted(len(n.get_nodes()) for n in scheduler.nodes) == [1, 2]
+
+
+def test_vertical_fork_does_not_require_horizontal_fusion():
+    def fork(x, b, s):
+        t = x + b
+        return t * s, t - s
+
+    with (
+        patch.object(TileLangScheduling, "can_fuse_horizontal", return_value=False),
+        tilelang_graph(fork, inputs(), realize=True) as (_, scheduler),
+    ):
+        (fused,) = scheduler.nodes
+        assert len(fused.get_nodes()) == scheduler.num_orig_nodes == 3
+        assert private_buffers(fused) == {"buf0"}
+
+
+def test_horizontal_guard_rejects_dependencies_even_with_a_shared_read():
+    def model(x, b, s):
+        t = x + b
+        return t, (t * x) * x
+
+    with tilelang_graph(model, inputs(), realize=True, fuse=False) as (_, scheduler):
+        producer, direct, indirect = scheduler.nodes
+        for consumer in (direct, indirect):
+            assert producer.get_name() in consumer.ancestors
+            assert_horizontal_rejected(producer, consumer)
+
+
+def test_horizontal_guard_rejects_concat_slice_writers():
+    def concat(x, b, s):
+        return torch.cat((x + b, x * s), dim=-1)
+
+    with (
+        config.patch(comprehensive_padding=False),
+        tilelang_graph(concat, inputs()) as (_, scheduler),
+    ):
+        a, b, _ = scheduler.nodes
+        assert a.has_aliasing_or_mutation() and b.has_aliasing_or_mutation()
+        assert_horizontal_rejected(a, b)
+
+
+def test_horizontal_guard_rejects_matmul_templates():
+    def siblings(x, b, s):
+        return x @ b, x * s
+
+    overrides = {torch.ops.aten.mm.default: matmul_template}
+    with patch.object(torch, "npu", create=True) as npu:
+        npu.get_device_properties.return_value.cube_core_num = 24
+        with tilelang_graph(
+            siblings, inputs((32, 32)), lowering_overrides=overrides
+        ) as (_, scheduler):
+            a, b = scheduler.nodes
+            assert a.is_template() or b.is_template()
+            assert_horizontal_rejected(a, b)
 
 
 def test_reduction_is_rejected():
@@ -247,7 +463,7 @@ def test_mutation_uses_native_scheduler_and_buffer_protocol():
         left.add_(bias)
         return left * scale
 
-    with native_graph(mutate, inputs()) as (_, scheduler):
+    with tilelang_graph(mutate, inputs(), fuse=False, realize=True) as (_, scheduler):
         assert scheduler.mutation_renames
         mutating = [node for node in scheduler.nodes if node.has_aliasing_or_mutation()]
         assert mutating
@@ -255,6 +471,7 @@ def test_mutation_uses_native_scheduler_and_buffer_protocol():
             for second in scheduler.nodes:
                 if first in mutating or second in mutating:
                     assert not can_fuse_vertical(first, second)
+                    assert_horizontal_rejected(first, second)
         fused = FusedSchedulerNode(scheduler, list(scheduler.nodes))
         assert all(
             buffer.get_name() not in private_buffers(fused)

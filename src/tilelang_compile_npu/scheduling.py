@@ -8,9 +8,10 @@ from torch._inductor.utils import sympy_product
 from torch._inductor.virtualized import V
 from torch.utils._ordered_set import OrderedSet
 
-from .codegen.fusion import can_fuse_vertical, private_buffers
+from .codegen import fusion
 from .codegen.kernel import TileLangKernel
 from .codegen.matmul import MatmulKernel
+from .codegen.resources import vector_ub_capacity
 from .codegen.row import TileLangRowKernel
 from .lowering.matmul import TileLangMatmulBuffer
 
@@ -52,6 +53,7 @@ class TileLangScheduling(BaseScheduling):
             "execution_backend": "tvm_ffi",
             **config.tilelang_options,
         }
+        self._device_limits = {}
 
         if scheduler is not None and not any(
             isinstance(backend, TileLangScheduling)
@@ -91,7 +93,7 @@ class TileLangScheduling(BaseScheduling):
         if prologue_nodes or epilogue_nodes or template.addmm_scales:
             device = template.get_device()
             max_blocks = torch.npu.get_device_properties(device.index).cube_core_num
-        eliminated = private_buffers(group)
+        eliminated = fusion.private_buffers(group)
         # Construction replays the optional Vector stages into local buffers.
         # Only an exploratory replay may reject the candidate and continue.
         try:
@@ -121,48 +123,83 @@ class TileLangScheduling(BaseScheduling):
         )
 
     def can_fuse_vertical(self, node1, node2):
+        if not (node1.get_operation_names() & node2.ancestors):
+            return False
+        return self._can_fuse(node1, node2, vertical=True)
+
+    def can_fuse_horizontal(self, node1, node2):
+        return self._can_fuse(node1, node2, vertical=False)
+
+    def _vector_limits(self, device):
+        if device not in self._device_limits:
+            props = torch.npu.get_device_properties(device.index)
+            self._device_limits[device] = (
+                props.vector_core_num,
+                vector_ub_capacity(props.name),
+            )
+        return self._device_limits[device]
+
+    def _vector_kernel(self, group):
+        # The final group can have different external users from a candidate.
+        # Share the planner, but recompute visibility for each group.
+        cores, capacity = self._vector_limits(group.get_device())
+        options = dict(
+            max_blocks=cores,
+            ub_capacity_bytes=capacity,
+            eliminated_buffers=fusion.private_buffers(group),
+        )
+        if group.is_reduction():
+            return TileLangRowKernel(group.get_nodes(), **options)
+        return TileLangKernel(group, **options)
+
+    def _can_fuse(self, node1, node2, *, vertical):
+        nodes = [*node1.get_nodes(), *node2.get_nodes()]
+        why = WhyNoFuse(node1, node2)
         if any(
             isinstance(node.node, ir.Buffer)
             and isinstance(node.node.get_layout(), ir.NonOwningLayout)
-            for node in (*node1.get_nodes(), *node2.get_nodes())
+            for node in nodes
         ):
-            WhyNoFuse(node1, node2)("TileLang concat slice writers are standalone")
+            why("TileLang concat slice writers are standalone")
             return False
-        if any(
-            isinstance(node.get_template_node(), TileLangMatmulBuffer)
-            for node in (node1, node2)
-        ):
-            return self._can_fuse_matmul(node1, node2, WhyNoFuse(node1, node2))
-        if node1.is_reduction() or node2.is_reduction():
-            kernel = TileLangRowKernel(
-                [*node1.get_nodes(), *node2.get_nodes()], max_blocks=1
-            )
-            try:
-                kernel.replay()
-            except NotImplementedError as error:
-                WhyNoFuse(node1, node2)("TileLang row fusion dry run failed: %s", error)
+        if node1.is_template() or node2.is_template():
+            if not vertical or not any(
+                isinstance(node.get_template_node(), TileLangMatmulBuffer)
+                for node in (node1, node2)
+            ):
                 return False
-            return True
-        return can_fuse_vertical(node1, node2)
+            return self._can_fuse_matmul(node1, node2, why)
+        row = node1.is_reduction() or node2.is_reduction()
+        if vertical:
+            if not row and not fusion.can_fuse_vertical(node1, node2):
+                return False
+        else:
+            if not fusion.is_independent_pair(node1, node2):
+                return False
+            if node1.is_reduction() != node2.is_reduction():
+                return False
+            if not row and not fusion.same_pointwise_domain(node1, node2):
+                return False
 
-    def can_fuse_horizontal(self, node1, node2):
-        return False
+        kernel = self._vector_kernel(FusedSchedulerNode.fuse(node1, node2))
+        try:
+            plan = kernel.plan()
+        except NotImplementedError as error:
+            why("TileLang fusion planning failed: %s", error)
+            return False
+        if not vertical:
+            shared = (
+                plan.has_shared_row_input() if row else plan.has_shared_dense_input()
+            )
+            if not shared:
+                why("TileLang siblings need a shared row or dense input")
+                return False
+        return True
 
     def codegen_node(self, node):
-        device = V.graph.get_current_device_or_throw()
-        cores = torch.npu.get_device_properties(device.index).vector_core_num
-        eliminated = private_buffers(node)
         nodes = node.get_nodes()
-        if node.is_reduction():
-            kind = "reduction"
-            kernel = TileLangRowKernel(
-                nodes, max_blocks=cores, eliminated_buffers=eliminated
-            )
-        else:
-            kind = "pointwise"
-            kernel = TileLangKernel(
-                node, max_blocks=cores, eliminated_buffers=eliminated
-            )
+        kind = "reduction" if node.is_reduction() else "pointwise"
+        kernel = self._vector_kernel(node)
         source = kernel.codegen()
         wrapper = V.graph.wrapper_code
         V.graph.removed_buffers.update(kernel.removed_buffers)
