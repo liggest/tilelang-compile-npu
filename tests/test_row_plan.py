@@ -9,6 +9,7 @@ import torch
 from test_fusion import tilelang_graph
 
 from tilelang_compile_npu.codegen.fusion import private_buffers
+from tilelang_compile_npu.codegen.indexing import ROW, RowSlice
 from tilelang_compile_npu.codegen.resources import UBAllocation, UBBudgetExceeded
 from tilelang_compile_npu.codegen.row import TileLangRowKernel
 
@@ -41,7 +42,7 @@ def test_shared_row_plan_is_immutable_and_replayed_only_once():
         assert (plan.rows, plan.width, plan.blocks, plan.rounds) == (13, 65, 8, 2)
         assert plan.has_shared_row_input() and kernel.has_shared_row_input()
         assert len(plan.inputs) == 1
-        assert all(phase.inputs == plan.inputs for phase in plan.phases)
+        assert all(phase.inputs == plan.input_tiles for phase in plan.phases)
         assert plan.outputs == tuple(graph.get_output_names())
         assert not plan.local_values
         assert plan.ub.allocations == (
@@ -70,8 +71,72 @@ def test_shared_row_scalar_does_not_count_as_a_shared_vector():
         plan = TileLangRowKernel(scheduler.nodes, max_blocks=8).plan()
         left, right = plan.phases
         (shared,) = set(left.inputs).intersection(right.inputs)
-        assert dict(plan.buffers)[shared].elements == 1
+        assert shared.elements == 1
         assert not plan.has_shared_row_input()
+
+
+@pytest.mark.parametrize("scalar_first", [False, True])
+def test_inlined_row_reuses_registers_by_slice_in_either_load_order(scalar_first):
+    def model(x, b):
+        first, second = (b[:, None], b) if scalar_first else (b, b[:, None])
+        return ((x + first) * second + first).sum(-1)
+
+    args = [torch.randn(65, 65), torch.randn(65)]
+    with tilelang_graph(model, args) as (graph, scheduler):
+        assert scheduler.num_orig_nodes == 1
+        (node,) = scheduler.nodes
+        kernel = TileLangRowKernel([node], max_blocks=8, ub_capacity_bytes=1536)
+        plan = kernel.plan()
+        (phase,) = plan.phases
+        assert phase.inputs == plan.input_tiles
+        _, first, second = phase.inputs
+        assert first.buffer is second.buffer
+        assert first.name != second.name
+        vector, scalar = (second, first) if scalar_first else (first, second)
+        assert (vector.row_slice, vector.elements) == (RowSlice(0, 1), 65)
+        assert (scalar.row_slice, scalar.elements) == (RowSlice(ROW, 0), 1)
+        assert plan.ub.total_bytes == (128 + 128 + 64 + 64) * 4
+        assert phase.body.count("T.simd.vld(") == 3
+        assert f"T.simd.vld({vector.name}[offset])" in phase.body
+        assert f'T.simd.vld({scalar.name}[0], "BRC_B32")' in phase.body
+        assert kernel.codegen().count("T.copy(in_ptr") == 3
+        assert kernel.call_args == [*graph.graph_input_names, *plan.outputs]
+        with pytest.raises(UBBudgetExceeded, match="1536 UB bytes"):
+            TileLangRowKernel([node], max_blocks=8, ub_capacity_bytes=1535).plan()
+
+
+def test_equal_length_reads_with_different_origins_are_distinct_tiles():
+    def model(x):
+        return x[:, :65].sum(-1), x[:, 65:].amax(-1)
+
+    with tilelang_graph(model, [torch.randn(13, 130)], fuse=False) as (_, scheduler):
+        left, right = scheduler.nodes
+        kernel = TileLangRowKernel([left, right], max_blocks=8)
+        plan = kernel.plan()
+        a, b = plan.input_tiles
+        assert a.buffer is b.buffer and a.elements == b.elements == 65
+        assert {a.row_slice.start, b.row_slice.start} == {130 * ROW, 130 * ROW + 65}
+        assert not plan.has_shared_row_input()
+        assert not scheduler.get_backend(left.get_device()).can_fuse_horizontal(
+            left, right
+        )
+
+
+def test_group_local_row_result_cannot_be_reloaded_as_an_external_input():
+    def model(x):
+        # The consumer needs all rows' sums, but only this row's sum is local.
+        return (x + x.sum(-1)).sum(-1)
+
+    with tilelang_graph(model, [torch.randn(65, 65)], fuse=False) as (graph, scheduler):
+        producer, consumer = scheduler.nodes
+        assert not scheduler.get_backend(producer.get_device()).can_fuse_vertical(
+            producer, consumer
+        )
+        with pytest.raises(NotImplementedError, match="match the producer tile"):
+            TileLangRowKernel([producer, consumer], max_blocks=8).plan()
+        with pytest.raises(NotImplementedError, match="ordered producers"):
+            TileLangRowKernel([consumer, producer], max_blocks=8).plan()
+        assert not graph.removed_buffers and not graph.wrapper_code.lines
 
 
 @pytest.mark.parametrize("visible", [False, True])
@@ -84,8 +149,10 @@ def test_row_intermediate_visibility_only_changes_writeback(visible):
         kernel = make_kernel()
         plan = kernel.plan()
         reduction, consumer = plan.phases
-        assert consumer.inputs == (*plan.inputs, reduction.output)
-        assert plan.local_values == (set() if visible else {reduction.output})
+        assert consumer.inputs == (*plan.input_tiles, reduction.output)
+        assert plan.local_values == (
+            set() if visible else {reduction.output.buffer.name}
+        )
         assert plan.outputs == tuple(graph.get_output_names())
         # Even when kept private, the reduced scalar owns a full SIMD tile.
         assert plan.ub.total_bytes == (128 + 64 + 128) * 4
@@ -121,8 +188,8 @@ def test_multiphase_row_rejects_over_budget_without_publishing_private_values():
             "sum",
             None,
         ]
-        assert plan.local_values == {p.output for p in plan.phases[:-1]}
-        assert plan.outputs == (plan.phases[-1].output,)
+        assert plan.local_values == {p.output.buffer.name for p in plan.phases[:-1]}
+        assert plan.outputs == (plan.phases[-1].output.buffer.name,)
         assert kernel.codegen() == make_kernel().codegen()
 
 

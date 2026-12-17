@@ -98,7 +98,8 @@ def run_observed(fn, inputs, target, tmp_path, *, realize=True):
 
     def emit(kernel):
         source = emitters[type(kernel)](kernel)
-        usage = kernel.plan().ub
+        plan = kernel.plan()
+        usage = plan.ub
         index = len(kernels)
         if source is not None:
             (tmp_path / f"kernel_{index}.py").write_text(source)
@@ -113,10 +114,8 @@ def run_observed(fn, inputs, target, tmp_path, *, realize=True):
             },
         }
         if isinstance(kernel, TileLangRowKernel):
-            details["loaded_inputs"] = {
-                name: kernel.buffers[name] for name in kernel.inputs
-            }
-            details["phases"] = [phase.reduction_kind for phase in kernel.phases]
+            details["loaded_inputs"] = plan.input_tiles
+            details["phases"] = [phase.reduction_kind for phase in plan.phases]
         else:
             details["loaded_inputs"] = [
                 {"name": name, "access": access, "tile": tile, "value": value}
@@ -333,6 +332,22 @@ def test_horizontal_fusion_preserves_independent_row_statistics(target, tmp_path
     assert source.count("T.copy(in_ptr") == 1
 
 
+def check_row_reads(source, width, *, outputs, broadcast):
+    """One parameter per input, one GM copy per distinct row slice."""
+    (main,) = [n for n in ast.parse(source).body if isinstance(n, ast.FunctionDef)]
+    assert len(main.args.args) == 2 + outputs
+    inputs = {
+        ast.literal_eval(arg.annotation.args[0]): arg.arg
+        for arg in main.args.args
+        if arg.arg.startswith("in_ptr")
+    }
+    x, b = inputs[width, width], inputs[width,]
+    assert source.count(f"T.copy({x}_flat[") == 1
+    assert source.count(f"T.copy({b}_flat[") == 1 + broadcast
+    assert source.count('"BRC_B32"') == broadcast
+    assert source.count("T.alloc_shared(") == 2 + broadcast + outputs
+
+
 @pytest.mark.parametrize("target", ["ascend", "pto"])
 @pytest.mark.parametrize("broadcast_row", [False, True])
 def test_horizontal_row_fusion_checks_each_shared_access(
@@ -348,9 +363,66 @@ def test_horizontal_row_fusion_checks_each_shared_access(
         model, inputs, target, tmp_path, realize=False
     )
     assert len(before) == 2 and all(n.is_reduction() for n in before)
-    expected_groups = [1, 1] if broadcast_row else [2]
-    assert [record["nodes"] for record in records] == expected_groups
-    assert len(tilelang_call_sources(wrappers)) == len(expected_groups)
+    (record,) = records
+    assert record["fused"] and record["nodes"] == 2
+    assert record["ub_bytes"] == (4 + broadcast_row) * 64 * 4
+    (source,) = tilelang_call_sources(wrappers)
+    check_row_reads(source, 64, outputs=2, broadcast=broadcast_row)
+
+
+def row_access_inputs(width):
+    # Exact FP32 arithmetic, including an all-negative row for the amax tail.
+    x = torch.randint(
+        -16, 17, (width, width), generator=torch.Generator().manual_seed(8)
+    )
+    x[-1].fill_(-1)
+    b = torch.arange(1, width + 1, dtype=torch.float32)
+    return x.float().npu(), b.npu()
+
+
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+@pytest.mark.parametrize("fits", [True, False])
+def test_horizontal_row_tail_counts_extra_broadcast_tile(target, fits, tmp_path):
+    def model(x, b):
+        return (x + b).sum(-1), (x * b[:, None]).amax(-1)
+
+    # Two 65-element vectors, one broadcast and two outputs, padded to 64 lanes.
+    required = (2 * 128 + 3 * 64) * 4
+    with mock.patch(
+        "tilelang_compile_npu.scheduling.vector_ub_capacity",
+        return_value=required if fits else required - 1,
+    ):
+        before, records, wrappers = run_observed(
+            model, row_access_inputs(65), target, tmp_path, realize=False
+        )
+    assert len(before) == 2
+    sources = tilelang_call_sources(wrappers)
+    if fits:
+        (record,) = records
+        assert record["fused"] and record["ub_bytes"] == required
+        (source,) = sources
+        check_row_reads(source, 65, outputs=2, broadcast=True)
+    else:
+        assert [r["nodes"] for r in records] == [1, 1]
+        assert sorted(r["ub_bytes"] for r in records) == [1024, 1280]
+        assert len(sources) == 2
+
+
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+@pytest.mark.parametrize("width", [63, 65])
+def test_inlined_row_reads_vector_and_broadcast_in_one_phase(target, width, tmp_path):
+    def model(x, b):
+        return ((x + b) * b[:, None]).sum(-1)
+
+    before, records, wrappers = run_observed(
+        model, row_access_inputs(width), target, tmp_path, realize=False
+    )
+    assert len(before) == 1 and before[0].is_reduction()
+    (record,) = records
+    assert not record["fused"] and record["bodies"] == 1
+    (source,) = tilelang_call_sources(wrappers)
+    assert source.count("with T.SimdVF():") == 1
+    check_row_reads(source, width, outputs=1, broadcast=True)
 
 
 @pytest.mark.parametrize("target", ["ascend", "pto"])

@@ -37,9 +37,15 @@ REDUCTIONS = {
 
 @dataclass(frozen=True)
 class RowBuffer:
-    tile: str
+    name: str
     shape: tuple[int, ...]
     dtype: torch.dtype
+
+
+@dataclass(frozen=True)
+class RowTile:
+    buffer: RowBuffer
+    name: str
     elements: int
     row_slice: RowSlice
 
@@ -72,26 +78,27 @@ class RowPhase(WrapperHandler):
         return name
 
     def load(self, name, index):
-        buffer = self.kernel.access(name, index, self.elements)
-        if name not in self.loaded:
-            vector = buffer.elements != 1
+        read = self.kernel.access(name, index, self.elements)
+        # The tile determines the load form, even when one argument supplies
+        # both a row vector and a broadcast scalar in this phase.
+        if read not in self.loaded:
+            vector = read.elements != 1
             index = "offset" if vector else "0"
-            register = self.ops.load_vector(
-                f"{buffer.tile}[{index}]",
-                buffer.dtype,
+            self.loaded[read] = self.ops.load_vector(
+                f"{read.name}[{index}]",
+                read.buffer.dtype,
                 fp32_dist=None if vector else "BRC_B32",
                 broadcast=not vector,
             )
-            self.loaded[name] = register
-        return self.loaded[name]
+        return self.loaded[read]
 
     def store(self, name, index, value, mode=None):
         if mode is not None:
             raise NotImplementedError("TileLang row maps require direct stores")
-        buffer = self.kernel.access(name, index, self.elements, output=True)
-        value = self.ops.to_storage(value, buffer.dtype)
+        self.result = self.kernel.access(name, index, self.elements, output=True)
+        value = self.ops.to_storage(value, self.result.buffer.dtype)
         self.lines.writeline(
-            self.ops.render_vector_store(f"{buffer.tile}[offset]", value)
+            self.ops.render_vector_store(f"{self.result.name}[offset]", value)
         )
 
     def reduction(self, dtype, src_dtype, reduction_type, value):
@@ -114,9 +121,11 @@ class RowPhase(WrapperHandler):
         )
 
     def freeze(self, output):
+        if self.result is None or self.result.buffer.name != output:
+            raise NotImplementedError("TileLang row kernel requires a direct result")
         return RowPhasePlan(
             tuple(self.loaded),
-            output,
+            self.result,
             self.elements,
             self.reduction_kind,
             self.lines.getvalue(),
@@ -125,13 +134,13 @@ class RowPhase(WrapperHandler):
 
 @dataclass(frozen=True)
 class RowPhasePlan:
-    inputs: tuple[str, ...]
-    output: str
+    inputs: tuple[RowTile, ...]
+    output: RowTile
     elements: int
     reduction_kind: str | None
     body: str = field(repr=False)
 
-    def render(self, source, buffers):
+    def render(self, source):
         with source.indent():
             if self.reduction_kind:
                 identity, _, _ = REDUCTIONS[self.reduction_kind]
@@ -153,8 +162,7 @@ class RowPhasePlan:
                 _, _, finish = REDUCTIONS[self.reduction_kind]
                 source.writeline(f"total = T.simd.{finish}(accumulator, full_mask)")
                 source.writeline("out_mask = T.simd.update_mask(1, 32)")
-                tile = buffers[self.output].tile
-                source.writeline(f"T.simd.vsts({tile}[0], total, out_mask)")
+                source.writeline(f"T.simd.vsts({self.output.name}[0], total, out_mask)")
 
 
 @dataclass(frozen=True)
@@ -166,7 +174,7 @@ class RowPlan:
     inputs: tuple[str, ...]
     outputs: tuple[str, ...]
     local_values: frozenset[str]
-    buffers: tuple[tuple[str, RowBuffer], ...]
+    input_tiles: tuple[RowTile, ...]
     phases: tuple[RowPhasePlan, ...]
     ub: UBUsage
 
@@ -175,11 +183,9 @@ class RowPlan:
         if len(self.phases) != 2:
             return False
         left, right = self.phases
-        shared = set(self.inputs).intersection(left.inputs, right.inputs)
-        # access() already proved that repeated uses select the same row slice.
+        shared = set(left.inputs).intersection(right.inputs)
         return any(
-            name in shared and buffer.elements == self.width
-            for name, buffer in self.buffers
+            tile in shared and tile.elements == self.width for tile in self.input_tiles
         )
 
 
@@ -196,10 +202,12 @@ class TileLangRowKernel:
         self.private = set(eliminated_buffers)
         self.removed_buffers = set()
         self.args = KernelArgs()
-        self.buffers = {}
+        self.buffers: dict[str, RowBuffer] = {}
         self.inputs = {}
         self.outputs = {}
-        self.produced = set()
+        self.input_tiles: dict[tuple[RowBuffer, RowSlice, int], RowTile] = {}
+        self.produced: dict[str, RowTile] = {}
+        self.allocations = []
         self.phases = []
         self.call_args = []
         self.next_register = 0
@@ -211,48 +219,61 @@ class TileLangRowKernel:
                 "TileLang row kernels require zero storage offset"
             )
         buffer = self.buffers.get(name)
-        ir_buffer = graph.get_buffer(name)
-        shape = buffer.shape if buffer else static_shape(ir_buffer, dtypes=SIMD_DTYPES)
-        numel = prod(shape)
+        if buffer is None:
+            ir_buffer = graph.get_buffer(name)
+            buffer = self.buffers[name] = RowBuffer(
+                name, static_shape(ir_buffer, dtypes=SIMD_DTYPES), ir_buffer.get_dtype()
+            )
+        numel = prod(buffer.shape)
         row_slice = plan_row_slice(graph.sizevars, index, self.rows, elements, numel)
         if row_slice is None:
             raise NotImplementedError(
                 "TileLang row kernel requires same-row dense accesses"
             )
         size = elements if row_slice.stride else 1
-        if output and (
-            size != elements
-            or numel != self.rows * elements
-            or row_slice.start != self.row * elements
-        ):
-            raise NotImplementedError(
-                "TileLang row kernel requires dense nonoverlapping stores"
-            )
-        if buffer is None:
-            buffer = self.buffers[name] = RowBuffer(
-                f"tile{len(self.buffers)}",
-                shape,
-                ir_buffer.get_dtype(),
-                size,
-                row_slice,
-            )
-        elif (buffer.elements, buffer.row_slice) != (size, row_slice):
-            raise NotImplementedError(
-                "TileLang row kernel requires the same tile per buffer"
-            )
+        key = (buffer, row_slice, size)
         if output:
-            self.produced.add(name)
+            if (
+                name not in self.producer_names
+                or name in self.produced
+                or size != elements
+                or numel != self.rows * elements
+                or row_slice.start != self.row * elements
+            ):
+                raise NotImplementedError(
+                    "TileLang row kernel requires dense nonoverlapping stores"
+                )
+        elif name in self.producer_names:
+            # A group-local value exists only at the slice its producer wrote.
+            # A different read cannot be satisfied by a new GM copy.
+            written = self.produced.get(name)
+            if written is None:
+                raise NotImplementedError(
+                    "TileLang row kernel requires ordered producers"
+                )
+            if (written.row_slice, written.elements) != (row_slice, size):
+                raise NotImplementedError(
+                    "TileLang row read must match the producer tile"
+                )
+            return written
+        elif key in self.input_tiles:
+            return self.input_tiles[key]
+
+        tile = RowTile(buffer, f"tile{len(self.allocations)}", size, row_slice)
+        self.allocations.append(
+            UBAllocation(tile.name, tile.allocation_size, buffer.dtype)
+        )
+        if output:
+            self.produced[name] = tile
             if name in self.private:
                 self.removed_buffers.add(name)
             else:
                 self.outputs[name] = self.args.output(name)
-        elif name not in self.produced:
-            if name in self.producer_names:
-                raise NotImplementedError(
-                    "TileLang row kernel requires ordered producers"
-                )
-            self.inputs[name] = self.args.input(name)
-        return buffer
+        else:
+            self.input_tiles[key] = tile
+            if name not in self.inputs:
+                self.inputs[name] = self.args.input(name)
+        return tile
 
     def replay(self):
         self.plan()
@@ -269,14 +290,9 @@ class TileLangRowKernel:
                 inputs=tuple(self.inputs),
                 outputs=tuple(self.outputs),
                 local_values=frozenset(self.removed_buffers),
-                buffers=tuple(self.buffers.items()),
+                input_tiles=tuple(self.input_tiles.values()),
                 phases=tuple(self.phases),
-                ub=UBUsage(
-                    tuple(
-                        UBAllocation(buffer.tile, buffer.allocation_size, buffer.dtype)
-                        for buffer in self.buffers.values()
-                    )
-                ),
+                ub=UBUsage(tuple(self.allocations)),
             )
         self._plan.ub.check(self.ub_capacity_bytes)
         return self._plan
@@ -345,10 +361,6 @@ class TileLangRowKernel:
                 reduce_indices = []
             with V.set_ops_handler(phase):
                 node._body(indices, reduce_indices)
-            if reduction and phase.result is None:
-                raise NotImplementedError(
-                    "TileLang row kernel requires a direct reduction result"
-                )
             self.phases.append(phase.freeze(node.node.get_name()))
 
     def has_shared_row_input(self):
@@ -356,7 +368,7 @@ class TileLangRowKernel:
 
     def codegen(self):
         plan = self.plan()
-        buffers = dict(plan.buffers)
+        buffers = self.buffers
         argdefs, self.call_args, _, _ = self.args.python_argdefs()
         parameters = ", ".join(
             f'{arg.name}: T.Tensor({buffers[name].shape}, "{SIMD_DTYPES[buffers[name].dtype]}")'
@@ -383,24 +395,23 @@ class TileLangRowKernel:
                     source.writeline(f"row = iteration * {plan.blocks} + bx")
                     source.writeline(f"if row < {plan.rows}:")
                     with source.indent():
-                        self._render_row(source, plan, buffers)
+                        self._render_row(source, plan)
         return source.getvalue()
 
-    def _render_row(self, source, plan, buffers):
-        for name in plan.inputs:
-            param = self.inputs[name]
-            buffer = buffers[name]
+    def _render_row(self, source, plan):
+        for read in plan.input_tiles:
+            param = self.inputs[read.buffer.name]
             source.writeline(
-                f"T.copy({param}_flat[{buffer.start}:{buffer.start} + {buffer.elements}], "
-                f"{buffer.tile}[:{buffer.elements}])"
+                f"T.copy({param}_flat[{read.start}:{read.start} + {read.elements}], "
+                f"{read.name}[:{read.elements}])"
             )
         for phase in plan.phases:
             source.writeline("with T.SimdVF():")
-            phase.render(source, buffers)
+            phase.render(source)
         for name in plan.outputs:
             param = self.outputs[name]
-            buffer = buffers[name]
+            write = self.produced[name]
             source.writeline(
-                f"T.copy({buffer.tile}[:{buffer.elements}], "
-                f"{param}_flat[{buffer.start}:{buffer.start} + {buffer.elements}])"
+                f"T.copy({write.name}[:{write.elements}], "
+                f"{param}_flat[{write.start}:{write.start} + {write.elements}])"
             )

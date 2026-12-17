@@ -322,43 +322,39 @@ def test_horizontal_guard_requires_compatible_shared_reads(fn):
         assert_horizontal_rejected(*scheduler.nodes)
 
 
-@pytest.mark.parametrize("conflict", [False, True])
-def test_horizontal_row_requires_consistent_tile_per_input(conflict):
+@pytest.mark.parametrize("broadcast_row", [False, True])
+def test_horizontal_row_shares_only_matching_tiles(broadcast_row):
     def model(x, b):
-        scale = b[:, None] if conflict else b
+        scale = b[:, None] if broadcast_row else b
         return (x + b).sum(-1), (x * scale).amax(-1)
 
     args = [torch.randn(64, 64), torch.randn(64)]
     with tilelang_graph(model, args) as (graph, scheduler):
         assert scheduler.num_orig_nodes == 2
-        assert len(scheduler.nodes) == (2 if conflict else 1)
-        if conflict:
-            a, b = scheduler.nodes
-            assert_horizontal_rejected(a, b)
-            assert not graph.removed_buffers
-            assert not graph.wrapper_code.lines
-            with pytest.raises(NotImplementedError, match="same tile per buffer"):
-                TileLangRowKernel([a, b], max_blocks=1).replay()
-        for group in scheduler.nodes:
-            kernel = TileLangRowKernel(group.get_nodes(), max_blocks=1)
-            kernel.replay()
-            assert set(kernel.inputs) == set(graph.graph_input_names)
-            assert set(kernel.outputs) == group.get_buffer_names()
+        (group,) = scheduler.nodes
+        assert isinstance(group, FusedSchedulerNode)
+        assert not graph.removed_buffers and not graph.wrapper_code.lines
+        kernel = TileLangRowKernel(group.get_nodes(), max_blocks=1)
+        plan = kernel.plan()
+        assert set(plan.inputs) == set(graph.graph_input_names)
+        assert set(plan.outputs) == group.get_buffer_names()
+        left, right = plan.phases
+        shared = set(left.inputs).intersection(right.inputs)
+        assert len(shared) == (1 if broadcast_row else 2)
+        assert all(tile.elements == 64 for tile in shared)
+        assert len(plan.input_tiles) == (3 if broadcast_row else 2)
 
 
-def test_inlined_row_access_conflict_is_not_a_fusion_decision():
-    def model(x, b):
-        return ((x + b) * b[:, None]).sum(-1)
+def test_different_reads_of_the_same_input_do_not_justify_row_fusion():
+    def model(x, y, b):
+        return (x + b).sum(-1), (y * b[:, None]).amax(-1)
 
-    with tilelang_graph(model, [torch.randn(64, 64), torch.randn(64)]) as (
-        _,
-        scheduler,
-    ):
-        assert scheduler.num_orig_nodes == 1
-        (node,) = scheduler.nodes
-        assert node.is_reduction()
-        with pytest.raises(NotImplementedError, match="same tile per buffer"):
-            TileLangRowKernel([node], max_blocks=1).replay()
+    args = [torch.randn(64, 64), torch.randn(64, 64), torch.randn(64)]
+    with tilelang_graph(model, args, fuse=False) as (_, scheduler):
+        plan = TileLangRowKernel(scheduler.nodes, max_blocks=1).plan()
+        assert len(plan.inputs) == 3 and len(plan.input_tiles) == 4
+        assert not plan.has_shared_row_input()
+        assert_horizontal_rejected(*scheduler.nodes)
 
 
 @pytest.mark.parametrize(
