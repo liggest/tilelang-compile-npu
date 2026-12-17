@@ -24,33 +24,41 @@ from .indexing import (
     static_sizes,
 )
 from .ops import TileLangOpsHandler
-
-GROUP_BROADCASTS = ("group_scale", "block_scale")
-SCALAR_LOADS = ("scalar", "row_scalar", *GROUP_BROADCASTS)
-
-
-def _scalar_load(access):
-    return access.kind in SCALAR_LOADS or (
-        access.row_slice is not None and access.row_slice.stride == 0
-    )
+from .pointwise_plan import (
+    DMA_ALIGNMENT,
+    GROUP_BROADCASTS,
+    LANES,
+    MAX_TILE_SIZE,
+    PointwiseInput,
+    PointwisePlan,
+    plan_pointwise,
+    scalar_load,
+)
 
 
 class TileLangKernel:
     """One kernel owns its arguments, typed UB tiles and 64 FP32 compute lanes."""
 
     # SIMD registers stay 256 bytes; one DMA tile may hold several registers.
-    block_size = 64
-    max_tile_size = 1024
-    dma_alignment = 32
+    block_size = LANES
+    max_tile_size = MAX_TILE_SIZE
+    dma_alignment = DMA_ALIGNMENT
 
-    def __init__(self, node, *, max_blocks, eliminated_buffers=()):
+    def __init__(
+        self, node, *, max_blocks, eliminated_buffers=(), ub_capacity_bytes=None
+    ):
         self.node = node
         self.max_blocks = max_blocks
+        self.ub_capacity_bytes = ub_capacity_bytes
+        self._plan: PointwisePlan | None = None
+        self._replayed = False
+        self._source: str | None = None
+        self._dense_reads: list[set[str]] = []
         self.args = KernelArgs()
         self.call_args: list[str] = []
-        self.removed_buffers = set(eliminated_buffers)
+        self.private = frozenset(eliminated_buffers)
+        self.removed_buffers = set()
         self.tile_size = self.block_size
-        self.pipelined_tiles = []
         self.allocations = IndentedBuffer()
         self.prologue = IndentedBuffer()
         self.initializations = IndentedBuffer()
@@ -65,14 +73,22 @@ class TileLangKernel:
         self.buffers = {}
         self.values = {}
         self.loaded = {}
-        self.has_bias = False
-        self.has_row_scalar = False
-        self.has_group_scale = False
-        self.has_row_slice = False
         self.pack_bias_rows = False
         self.ops = TileLangOpsHandler(
             emit=self.emit_compute, load=self.load, store=self.store
         )
+
+    @property
+    def has_bias(self):
+        return any(access.kind == "bias" for _, access in self.loaded)
+
+    @property
+    def has_row_scalar(self):
+        return any(access.kind == "row_scalar" for _, access in self.loaded)
+
+    @property
+    def has_group_scale(self):
+        return any(access.kind in GROUP_BROADCASTS for _, access in self.loaded)
 
     def _new_register(self):
         name = f"reg{self.num_registers}"
@@ -86,32 +102,11 @@ class TileLangKernel:
 
     def _buffer(self, name, access, *, output=False):
         self.buffers[name] = access
-        self.has_bias |= access.kind == "bias"
-        self.has_row_scalar |= access.kind == "row_scalar"
-        self.has_group_scale |= access.kind in GROUP_BROADCASTS
-        self.has_row_slice |= access.row_slice is not None
         parameter = self.args.output(name) if output else self.args.input(name)
         return f"{parameter}_flat"
 
-    def _allocate_tile(
-        self, name, dtype, *, initialize=False, one_register=False, invariant=False
-    ):
-        size = self.block_size if one_register else self.tile_size
-        self.allocations.writeline(
-            f'{name} = T.alloc_shared(({size},), "{TILE_DTYPES[dtype]}")'
-        )
-        # A byte load unpacks only its own lane and vcmps masks the tail.
-        # Neither target supports T.fill on uint8 buffers.
-        initialize = initialize and dtype != torch.bool
-        if invariant:
-            if initialize:
-                self.prologue.writeline(f"T.fill({name}, 0.0)")
-        else:
-            self.pipelined_tiles.append(name)
-            if initialize:
-                self.initializations.writeline(f"T.fill({name}, 0.0)")
-
     def load(self, name, index):
+        original_name = name
         name, index = resolve_non_owning_access(V.graph, name, index)
         if self.mutation_target is not None:
             scheduler = V.graph.scheduler
@@ -129,6 +124,10 @@ class TileLangKernel:
             if access.kind not in ("dense", "scalar"):
                 raise NotImplementedError(f"TileLang requires same-index reuse: {name}")
             return self.values[name]
+        # Count the second reader even when it reuses a cached register. A
+        # resolved alias of a dense input does not establish a shared read.
+        if name == original_name and access.kind == "dense" and access.numel > 1:
+            self._dense_reads[-1].add(name)
         key = (name, access)
         if key in self.loaded:
             return self.loaded[key][1]
@@ -139,7 +138,7 @@ class TileLangKernel:
         # and x[column]. Each tile must retain its own loaded values.
         if another_access:
             tile = f"{flat}_{len(self.loaded)}_ub"
-        broadcast = _scalar_load(access)
+        broadcast = scalar_load(access)
         offset = "bias_offset" if access.kind == "bias" else "offset"
         if broadcast:
             offset = "0"
@@ -151,7 +150,6 @@ class TileLangKernel:
 
     def _load_packed_bias(self, flat, access, tile):
         width = access.numel
-        self._allocate_tile(tile, access.dtype, one_register=True, invariant=True)
         self.prologue.writeline(f"T.copy({flat}[:{width}], {tile}[:{width}])")
         if width == self.block_size:
             return
@@ -172,24 +170,20 @@ class TileLangKernel:
                     f"{store_dist}, extent={width})"
                 )
 
-    def _load_tile(self, name, access, tile, tile_step):
-        flat = f"{self.args.input(name)}_flat"
+    def _load_tile(self, item: PointwiseInput):
+        access, tile, invariant = item.access, item.tile, item.invariant
+        flat = f"{self.args.input(item.name)}_flat"
         if access.kind == "bias" and self.pack_bias_rows:
             self._load_packed_bias(flat, access, tile)
             return
-        scalar = _scalar_load(access)
-        # A bias that fits in one tile has the same column range on every row.
-        # Load it once per core, outside the pipeline's rotating DMA buffers.
-        invariant = access.kind == "scalar" or (
-            access.kind == "bias" and self.output_shape[-1] <= tile_step
-        )
-        self._allocate_tile(
-            tile,
-            access.dtype,
-            initialize=not invariant or scalar or access.numel < self.tile_size,
-            one_register=scalar,
-            invariant=invariant,
-        )
+        scalar = scalar_load(access)
+        # A byte load unpacks only its own lane and vcmps masks the tail.
+        # Neither target supports T.fill on uint8 buffers.
+        if access.dtype != torch.bool and (
+            not invariant or scalar or access.numel < self.tile_size
+        ):
+            init = self.prologue if invariant else self.initializations
+            init.writeline(f"T.fill({tile}, 0.0)")
         starts = {
             "dense": "base",
             "bias": "column",
@@ -250,7 +244,8 @@ class TileLangKernel:
         # the producer's writeback is eliminated.
         value = self.ops.to_storage(value, access.dtype)
         self.values[name] = value
-        if name in self.removed_buffers:
+        if name in self.private:
+            self.removed_buffers.add(name)
             return
         flat = self._buffer(name, access, output=True)
         tile = f"{self.args.output(name)}_ub"
@@ -259,7 +254,10 @@ class TileLangKernel:
             f"T.copy({tile}[:valid], {flat}[{start}:{start} + valid])"
         )
 
-    def codegen(self) -> str | None:
+    def replay(self) -> None:
+        """Check the LoopBodies and collect their accesses without rendering source."""
+        if self._replayed:
+            return
         if not V.graph.is_inference:
             raise NotImplementedError("TileLang supports inference graphs only")
         nodes = self.node.get_nodes()
@@ -286,10 +284,8 @@ class TileLangKernel:
             self.output_shape = static_shape(output, dtypes=SIMD_DTYPES)
         self.numel = math.prod(self.output_shape)
         if not self.numel:
-            return None
-        # Keep small graphs distributed over the cores; cap DMA size for UB usage.
-        registers_per_core = max(1, self.numel // (self.max_blocks * self.block_size))
-        self.tile_size = min(self.max_tile_size, registers_per_core * self.block_size)
+            self._replayed = True
+            return
         for node in nodes:
             sizes, reduction_sizes = node.get_ranges()
             body = node._body
@@ -303,57 +299,59 @@ class TileLangKernel:
                 )
             if node.node.get_mutation_names() and self.mutation_target is None:
                 raise NotImplementedError("TileLang does not implement mutation")
+            self._dense_reads.append(set())
             with V.set_ops_handler(self.ops):
                 body(loop_indices(sizes, self.index), [])
+        self._replayed = True
 
-        return self._render_source()
-
-    def _render_source(self):
-        row_tiling = (
-            self.has_bias
-            or self.has_row_scalar
-            or self.has_group_scale
-            or self.has_row_slice
-        )
-        width = self.output_shape[-1] if row_tiling else self.numel
-        self.pack_bias_rows = (
-            self.has_bias
-            and not (self.has_row_scalar or self.has_group_scale or self.has_row_slice)
-            and self.mutation_target is None
-            and self.block_size % width == 0
-            and all(
-                width * access.dtype.itemsize % self.dma_alignment == 0
-                for access in self.buffers.values()
-                if access.kind != "scalar"
+    def plan(self) -> PointwisePlan:
+        if self._plan is None:
+            if not self._replayed:
+                self.replay()
+            self._plan = plan_pointwise(
+                self.output_shape,
+                tuple(
+                    (name, access, tile)
+                    for (name, access), (tile, _) in self.loaded.items()
+                ),
+                tuple(
+                    (name, self.buffers[name], f"{self.args.output(name)}_ub")
+                    for name in self.values
+                    if name not in self.removed_buffers
+                ),
+                tuple(name for name in self.values if name in self.removed_buffers),
+                dense_reads=tuple(map(frozenset, self._dense_reads)),
+                max_blocks=self.max_blocks,
+                allow_packing=self.mutation_target is None,
+                ub_capacity_bytes=self.ub_capacity_bytes,
             )
-        )
-        if self.pack_bias_rows:
-            # Every vector starts at the same bias phase. Use one contiguous
-            # DMA tile per core when it fits, including a masked final vector.
-            width = self.numel
-            grid_elements = self.max_blocks * self.block_size
-            registers = (width + grid_elements - 1) // grid_elements
-            self.tile_size = min(self.max_tile_size, registers * self.block_size)
-        # A group tile processes 32 useful lanes in one full-sized register.
-        tile_step = SCALE_GROUP_SIZE if self.has_group_scale else self.tile_size
-        self.tile_size = max(tile_step, self.block_size)
-        for (name, access), (tile, _) in self.loaded.items():
-            self._load_tile(name, access, tile, tile_step)
-        for name in self.values:
-            if name not in self.removed_buffers:
-                self._allocate_tile(
-                    f"{self.args.output(name)}_ub", self.buffers[name].dtype
-                )
+            self.tile_size = self._plan.tile_size
+            self.pack_bias_rows = self._plan.pack_bias_rows
+        return self._plan
+
+    def codegen(self) -> str | None:
+        plan = self.plan()
+        if self._source is None and plan.numel:
+            self._source = self._render_source(plan)
+        return self._source
+
+    def _render_source(self, plan: PointwisePlan):
+        width, tile_step = plan.width, plan.tile_step
+        tiles_per_row, tile_count = plan.tiles_per_row, plan.tile_count
+        grid, rounds = plan.grid, plan.rounds
+        for allocation in plan.ub.allocations:
+            self.allocations.writeline(
+                f"{allocation.name} = T.alloc_shared(({allocation.elements},), "
+                f'"{TILE_DTYPES[allocation.dtype]}")'
+            )
+        for item in plan.inputs:
+            self._load_tile(item)
         argdefs, self.call_args, _, _ = self.args.python_argdefs()
         parameters = ", ".join(
             f"{arg.name}: T.Tensor({self.buffers[name].shape!r}, "
             f'"{SIMD_DTYPES[self.buffers[name].dtype]}")'
             for arg, name in zip(argdefs, self.call_args, strict=True)
         )
-        tiles_per_row = (width + tile_step - 1) // tile_step
-        tile_count = self.numel // width * tiles_per_row
-        grid = min(tile_count, self.max_blocks)
-        rounds = (tile_count + grid - 1) // grid
         source = IndentedBuffer()
         source.writeline("import tilelang.ascend.language as T")
         source.writeline("")
@@ -369,7 +367,11 @@ class TileLangKernel:
                 source.splice(self.allocations)
                 source.splice(self.prologue)
                 if rounds > 1:
-                    versions = ", ".join(f"{name}: 2" for name in self.pipelined_tiles)
+                    versions = ", ".join(
+                        f"{a.name}: {a.versions}"
+                        for a in plan.ub.allocations
+                        if a.versions > 1
+                    )
                     source.writeline(f"T.annotate_buffer_versions({{{versions}}})")
                     loop = f"T.Pipelined({rounds}, num_stages=2)"
                 else:

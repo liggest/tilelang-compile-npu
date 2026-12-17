@@ -31,6 +31,15 @@ wheels = [
 ]
 
 [[package]]
+name = "cann-cann"
+version = "0.2.1"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/22/26/6986f9ad462d3269b89cc0bb56b6ba3d0781d1bc2e385c9c1c208cbaf3b1/cann_cann-0.2.1.tar.gz", hash = "sha256:bec2f305514d39c2dc95ea267426b7846de9174bf034ddc156ca6ee1fec791b3", size = 18112, upload-time = "2026-11-12T06:27:30.964Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/15/2e/dd5cb70d61fc5d5c98510942cc78c33123ec6a27c5ea6c14d7008cc35efd/cann_cann-0.2.1-py3-none-any.whl", hash = "sha256:d6ce8a305ee33b3353e03a854c76ad273c041534a962ea380b81243311343c77", size = 18741, upload-time = "2026-11-12T06:27:30.066Z" },
+]
+
+[[package]]
 name = "cloudpickle"
 version = "3.1.3"
 source = { registry = "https://pypi.org/simple" }
@@ -346,6 +355,7 @@ name = "tilelang-compile-npu"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "cann-cann" },
     { name = "ptoas" },
     { name = "tilelang" },
     { name = "torch" },
@@ -365,6 +375,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "cann-cann", specifier = ">=0.2.1" },
     { name = "ptoas", specifier = "==0.76" },
     { name = "tilelang", specifier = ">=0.1.16" },
     { name = "torch", specifier = "==2.14.0+cpu", index = "https://download.pytorch.org/whl/cpu" },

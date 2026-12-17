@@ -1,6 +1,6 @@
 """Replay pointwise and reduction LoopBodies in order on a single UB row."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from math import prod
 
 import sympy
@@ -24,6 +24,7 @@ from .indexing import (
     static_shape,
 )
 from .ops import TileLangOpsHandler
+from .resources import UBAllocation, UBUsage
 
 LANES = 64  # A 256-byte FP32 SIMD register.
 MAX_WIDTH = 4 * LANES
@@ -112,7 +113,25 @@ class RowPhase(WrapperHandler):
             f"accumulator = T.simd.{combine}(accumulator, {valid}, full_mask)"
         )
 
-    def render(self, source):
+    def freeze(self, output):
+        return RowPhasePlan(
+            tuple(self.loaded),
+            output,
+            self.elements,
+            self.reduction_kind,
+            self.lines.getvalue(),
+        )
+
+
+@dataclass(frozen=True)
+class RowPhasePlan:
+    inputs: tuple[str, ...]
+    output: str
+    elements: int
+    reduction_kind: str | None
+    body: str = field(repr=False)
+
+    def render(self, source, buffers):
         with source.indent():
             if self.reduction_kind:
                 identity, _, _ = REDUCTIONS[self.reduction_kind]
@@ -129,20 +148,51 @@ class RowPhase(WrapperHandler):
                 source.writeline(
                     f"mask = T.simd.update_mask(T.min({LANES}, {self.elements} - offset), 32)"
                 )
-                source.splice(self.lines)
+                source.splice(self.body)
             if self.reduction_kind:
                 _, _, finish = REDUCTIONS[self.reduction_kind]
                 source.writeline(f"total = T.simd.{finish}(accumulator, full_mask)")
                 source.writeline("out_mask = T.simd.update_mask(1, 32)")
-                source.writeline(f"T.simd.vsts({self.result.tile}[0], total, out_mask)")
+                tile = buffers[self.output].tile
+                source.writeline(f"T.simd.vsts({tile}[0], total, out_mask)")
+
+
+@dataclass(frozen=True)
+class RowPlan:
+    rows: int
+    width: int
+    blocks: int
+    rounds: int
+    inputs: tuple[str, ...]
+    outputs: tuple[str, ...]
+    local_values: frozenset[str]
+    buffers: tuple[tuple[str, RowBuffer], ...]
+    phases: tuple[RowPhasePlan, ...]
+    ub: UBUsage
+
+    def has_shared_row_input(self) -> bool:
+        """Check two siblings for a common vector load, excluding scalars."""
+        if len(self.phases) != 2:
+            return False
+        left, right = self.phases
+        shared = set(self.inputs).intersection(left.inputs, right.inputs)
+        # access() already proved that repeated uses select the same row slice.
+        return any(
+            name in shared and buffer.elements == self.width
+            for name, buffer in self.buffers
+        )
 
 
 class TileLangRowKernel:
     """One block at a time owns a row and all intermediate buffers for that row."""
 
-    def __init__(self, nodes, *, max_blocks, eliminated_buffers=()):
+    def __init__(
+        self, nodes, *, max_blocks, eliminated_buffers=(), ub_capacity_bytes=None
+    ):
         self.nodes = nodes
         self.max_blocks = max_blocks
+        self.ub_capacity_bytes = ub_capacity_bytes
+        self._plan: RowPlan | None = None
         self.private = set(eliminated_buffers)
         self.removed_buffers = set()
         self.args = KernelArgs()
@@ -205,6 +255,33 @@ class TileLangRowKernel:
         return buffer
 
     def replay(self):
+        self.plan()
+
+    def plan(self) -> RowPlan:
+        if self._plan is None:
+            self._replay()
+            blocks = min(self.rows, self.max_blocks)
+            self._plan = RowPlan(
+                rows=self.rows,
+                width=self.width,
+                blocks=blocks,
+                rounds=(self.rows + blocks - 1) // blocks,
+                inputs=tuple(self.inputs),
+                outputs=tuple(self.outputs),
+                local_values=frozenset(self.removed_buffers),
+                buffers=tuple(self.buffers.items()),
+                phases=tuple(self.phases),
+                ub=UBUsage(
+                    tuple(
+                        UBAllocation(buffer.tile, buffer.allocation_size, buffer.dtype)
+                        for buffer in self.buffers.values()
+                    )
+                ),
+            )
+        self._plan.ub.check(self.ub_capacity_bytes)
+        return self._plan
+
+    def _replay(self):
         if not V.graph.is_inference:
             raise NotImplementedError("TileLang supports inference graphs only")
         if any(
@@ -272,17 +349,19 @@ class TileLangRowKernel:
                 raise NotImplementedError(
                     "TileLang row kernel requires a direct reduction result"
                 )
-            self.phases.append(phase)
+            self.phases.append(phase.freeze(node.node.get_name()))
+
+    def has_shared_row_input(self):
+        return self.plan().has_shared_row_input()
 
     def codegen(self):
-        self.replay()
+        plan = self.plan()
+        buffers = dict(plan.buffers)
         argdefs, self.call_args, _, _ = self.args.python_argdefs()
         parameters = ", ".join(
-            f'{arg.name}: T.Tensor({self.buffers[name].shape}, "{SIMD_DTYPES[self.buffers[name].dtype]}")'
+            f'{arg.name}: T.Tensor({buffers[name].shape}, "{SIMD_DTYPES[buffers[name].dtype]}")'
             for arg, name in zip(argdefs, self.call_args, strict=True)
         )
-        blocks = min(self.rows, self.max_blocks)
-        rounds = (self.rows + blocks - 1) // blocks
         source = IndentedBuffer()
         source.writeline("import tilelang.ascend.language as T")
         source.writeline("")
@@ -290,35 +369,37 @@ class TileLangRowKernel:
         source.writeline(f"def main({parameters}):")
         with source.indent():
             for arg, name in zip(argdefs, self.call_args, strict=True):
-                buffer = self.buffers[name]
+                buffer = buffers[name]
                 source.writeline(flat_view(arg.name, prod(buffer.shape), buffer.dtype))
-            source.writeline(f"with T.Kernel({blocks}) as bx:")
+            source.writeline(f"with T.Kernel({plan.blocks}) as bx:")
             with source.indent():
-                for buffer in self.buffers.values():
+                for tile in plan.ub.allocations:
                     source.writeline(
-                        f"{buffer.tile} = T.alloc_shared(({buffer.allocation_size},), "
-                        f'"{TILE_DTYPES[buffer.dtype]}")'
+                        f"{tile.name} = T.alloc_shared(({tile.elements},), "
+                        f'"{TILE_DTYPES[tile.dtype]}")'
                     )
-                source.writeline(f"for iteration in T.serial({rounds}):")
+                source.writeline(f"for iteration in T.serial({plan.rounds}):")
                 with source.indent():
-                    source.writeline(f"row = iteration * {blocks} + bx")
-                    source.writeline(f"if row < {self.rows}:")
+                    source.writeline(f"row = iteration * {plan.blocks} + bx")
+                    source.writeline(f"if row < {plan.rows}:")
                     with source.indent():
-                        self._render_row(source)
+                        self._render_row(source, plan, buffers)
         return source.getvalue()
 
-    def _render_row(self, source):
-        for name, param in self.inputs.items():
-            buffer = self.buffers[name]
+    def _render_row(self, source, plan, buffers):
+        for name in plan.inputs:
+            param = self.inputs[name]
+            buffer = buffers[name]
             source.writeline(
                 f"T.copy({param}_flat[{buffer.start}:{buffer.start} + {buffer.elements}], "
                 f"{buffer.tile}[:{buffer.elements}])"
             )
-        for phase in self.phases:
+        for phase in plan.phases:
             source.writeline("with T.SimdVF():")
-            phase.render(source)
-        for name, param in self.outputs.items():
-            buffer = self.buffers[name]
+            phase.render(source, buffers)
+        for name in plan.outputs:
+            param = self.outputs[name]
+            buffer = buffers[name]
             source.writeline(
                 f"T.copy({buffer.tile}[:{buffer.elements}], "
                 f"{param}_flat[{buffer.start}:{buffer.start} + {buffer.elements}])"
