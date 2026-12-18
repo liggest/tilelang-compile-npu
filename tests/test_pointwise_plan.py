@@ -35,6 +35,44 @@ def test_plan_is_read_only_and_replayed_once():
         replay.assert_called_once_with()
 
 
+@pytest.mark.parametrize(
+    "rows,width,size,blocks,rounds",
+    [
+        (225, 64, 320, 45, 1),  # Five packed rows per core.
+        (55, 512, 512, 55, 1),  # A spare core need not force a second round.
+        (2, 1024, 64, 32, 1),  # Split long rows when many cores would sit idle.
+        (168, 1025, 576, 56, 6),  # Balance two copies per row.
+    ],
+)
+def test_bias_tiles_balance_parallelism_and_rounds(rows, width, size, blocks, rounds):
+    args = torch.empty(rows, width), torch.empty(width)
+    with (
+        config.patch(comprehensive_padding=False),
+        native_graph(torch.add, args, realize=False) as (_, scheduler),
+    ):
+        plan = TileLangKernel(scheduler.nodes[0], max_blocks=56).plan()
+        assert (plan.tile_size, plan.grid, plan.rounds) == (size, blocks, rounds)
+
+
+def test_larger_tile_can_fit_by_avoiding_a_second_pipeline_version():
+    kernel, graph = make_kernel((769,), max_blocks=4)
+    with V.set_graph_handler(graph):
+        # 192 elements would need five tiles and two versions (4608 bytes).
+        plan = TileLangKernel(kernel.node, max_blocks=4, ub_capacity_bytes=3072).plan()
+        assert (plan.tile_size, plan.rounds, plan.ub.total_bytes) == (256, 1, 3072)
+
+
+def test_smallest_ub_footprint_can_be_a_larger_tile():
+    args = torch.empty(2, 128), torch.empty(2, 1)
+    with native_graph(torch.mul, args, realize=False) as (_, scheduler):
+        # A 64-element tile doubles the number of padded row scalar buffers.
+        node = scheduler.nodes[0]
+        exact = TileLangKernel(node, max_blocks=2, ub_capacity_bytes=1280).plan()
+        assert (exact.tile_size, exact.ub.total_bytes) == (128, 1280)
+        with pytest.raises(UBBudgetExceeded, match="1280 UB bytes.*1279 bytes"):
+            TileLangKernel(node, max_blocks=2, ub_capacity_bytes=1279).plan()
+
+
 def test_shrinking_recomputes_pipeline_versions_and_checks_minimum():
     kernel, graph = make_kernel((1024,))
     with V.set_graph_handler(graph):
@@ -62,14 +100,16 @@ def test_shrinking_turns_resident_bias_into_a_rotating_input():
         (node,) = scheduler.nodes
         large = TileLangKernel(node, max_blocks=4).plan()
         assert [read.invariant for read in large.inputs] == [False, True, True]
-        assert large.ub.total_bytes == (5 * 512 + 64) * 4
+        assert large.tile_size == 256
+        assert large.ub.total_bytes == (5 * 256 + 64) * 4
         budget = (6 * 192 + 64) * 4
         kernel = TileLangKernel(node, max_blocks=4, ub_capacity_bytes=budget)
         plan = kernel.plan()
-        assert (plan.tile_size, plan.tiles_per_row, plan.rounds) == (192, 2, 4)
+        # Both 192 and 128 fit. The smaller tile avoids a partial second copy.
+        assert (plan.tile_size, plan.tiles_per_row, plan.rounds) == (128, 2, 4)
         assert [read.invariant for read in plan.inputs] == [False, False, True]
         assert [tile.versions for tile in plan.ub.allocations] == [2, 2, 1, 2]
-        assert plan.ub.total_bytes == budget
+        assert plan.ub.total_bytes == (6 * 128 + 64) * 4 < budget
         buffers = dict(zip(graph.graph_inputs, (x, bias, scale), strict=True))
         result = torch.full_like(x, float("nan"))
         buffers[plan.outputs[0]] = result
@@ -87,6 +127,18 @@ def test_packed_bias_uses_one_register_even_with_a_larger_tile():
         assert plan.ub.total_bytes == (2 * 256 + 64) * 4
 
 
+@pytest.mark.parametrize("rows,rounds,budget", [(200, 1, 768), (449, 3, 1280)])
+def test_packed_bias_at_minimum_capacity(rows, rounds, budget):
+    args = torch.empty(rows, 16), torch.empty(16)
+    with native_graph(torch.add, args, realize=False) as (_, scheduler):
+        node = scheduler.nodes[0]
+        plan = TileLangKernel(node, max_blocks=56, ub_capacity_bytes=budget).plan()
+        assert plan.pack_bias_rows and plan.tile_size == 64
+        assert plan.rounds == rounds and plan.ub.total_bytes == budget
+        with pytest.raises(UBBudgetExceeded, match=f"{budget} UB bytes"):
+            TileLangKernel(node, max_blocks=56, ub_capacity_bytes=budget - 1).plan()
+
+
 def test_group_scale_uses_physical_register_size_for_all_tiles():
     def scaled(x, scale):
         return x * scale.repeat_interleave(32, dim=-1)
@@ -99,8 +151,13 @@ def test_group_scale_uses_physical_register_size_for_all_tiles():
         assert plan.ub.total_bytes == 3 * 64 * 4 * 2
 
 
-def test_shared_dense_inputs_are_counted_once_and_bool_uses_one_byte():
-    args = [torch.randn(13, 65, dtype=torch.float16) for _ in range(2)]
+@pytest.mark.parametrize(
+    "shape,size,versions", [((13, 65), 256, 1), ((32, 256), 1024, 2)]
+)
+def test_shared_dense_inputs_are_counted_once_and_bool_uses_one_byte(
+    shape, size, versions
+):
+    args = [torch.randn(shape, dtype=torch.float16) for _ in range(2)]
     with native_graph(lambda x, y: (x + y, x > y), args, realize=False) as (
         _,
         scheduler,
@@ -110,11 +167,14 @@ def test_shared_dense_inputs_are_counted_once_and_bool_uses_one_byte():
         plan = kernel.plan()
         assert plan.has_shared_dense_input()
         assert len(plan.inputs) == len(plan.outputs) == 2
-        assert plan.ub.total_bytes == (3 * 2 + 1) * 192 * 2
+        assert plan.ub.total_bytes == (3 * 2 + 1) * size * versions
         source = kernel.codegen()
         assert source.count("T.alloc_shared(") == 4
-        assert 'T.alloc_shared((192,), "uint8")' in source
-        assert all(f"{tile.name}: 2" in source for tile in plan.ub.allocations)
+        assert f'T.alloc_shared(({size},), "uint8")' in source
+        if versions == 2:
+            assert all(f"{tile.name}: 2" in source for tile in plan.ub.allocations)
+        else:
+            assert "annotate_buffer_versions" not in source
 
 
 def test_same_argument_with_distinct_accesses_has_distinct_allocations():
@@ -125,7 +185,7 @@ def test_same_argument_with_distinct_accesses_has_distinct_allocations():
         plan = TileLangKernel(scheduler.nodes[0], max_blocks=1).plan()
         row, bias = plan.inputs
         assert row.name == bias.name and row.tile != bias.tile
-        assert plan.ub.total_bytes == (64 * 2 + 1024 + 1024 * 2) * 4
+        assert plan.ub.total_bytes == (64 * 2 + 64 + 64 * 2) * 4
 
 
 def test_private_intermediates_use_no_ub():

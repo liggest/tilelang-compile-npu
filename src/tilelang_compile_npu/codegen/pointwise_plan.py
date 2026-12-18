@@ -3,12 +3,12 @@
 from dataclasses import dataclass
 from math import prod
 
-from .indexing import SCALE_GROUP_SIZE, Access
-from .resources import UBAllocation, UBUsage
+from torch._inductor.utils import ceildiv
 
-LANES = 64
+from .indexing import SCALE_GROUP_SIZE, Access
+from .resources import DMA_ALIGNMENT, LANES, UBAllocation, UBUsage
+
 MAX_TILE_SIZE = 1024
-DMA_ALIGNMENT = 32
 GROUP_BROADCASTS = ("group_scale", "block_scale")
 
 
@@ -64,7 +64,7 @@ def plan_pointwise(
     allow_packing: bool,
     ub_capacity_bytes: int | None,
 ) -> PointwisePlan:
-    """Keep the existing tile choice unless the UB budget requires a smaller one."""
+    """Distribute whole DMA tiles across cores without adding a round."""
     numel = prod(output_shape)
     accesses = [access for _, access, _ in (*reads, *writes)]
     kinds = {access.kind for access in accesses}
@@ -73,6 +73,7 @@ def plan_pointwise(
         allow_packing
         and "bias" in kinds
         and kinds <= {"dense", "scalar", "bias"}
+        and width > 0
         and LANES % width == 0
         and all(
             width * access.dtype.itemsize % DMA_ALIGNMENT == 0
@@ -80,22 +81,26 @@ def plan_pointwise(
             if access.kind != "scalar"
         )
     )
-    # Packed rows can span a masked final register. Other inputs use the old
-    # floor rule to keep small grids distributed over the available cores.
-    grid_elements = max_blocks * LANES
-    registers = numel // grid_elements
+    # The repeated bias always fits in one register. At the minimum tile size
+    # packing needs no more storage or pipeline versions than separate rows.
     if packed:
         width = numel
-        registers = (numel + grid_elements - 1) // grid_elements
+    rows = numel // width if width else 0
     grouped = bool(kinds.intersection(GROUP_BROADCASTS))
-    tile_size = LANES if grouped else min(MAX_TILE_SIZE, max(1, registers) * LANES)
-
+    limit = MAX_TILE_SIZE
+    smallest = None
     while True:
+        tile_size = LANES
+        if rows and not grouped:
+            # Use the fewest copies required by the tile limit. Split further
+            # only if all rows still fit in one round, then balance the tail.
+            splits = max(ceildiv(width, limit), max_blocks // rows)
+            tile_size = ceildiv(width, splits * LANES) * LANES
         tile_step = SCALE_GROUP_SIZE if grouped else tile_size
-        tiles_per_row = (width + tile_step - 1) // tile_step
-        count = numel // width * tiles_per_row if width else 0
+        tiles_per_row = ceildiv(width, tile_step)
+        count = rows * tiles_per_row
         grid = min(count, max_blocks)
-        rounds = (count + grid - 1) // grid if grid else 0
+        rounds = ceildiv(count, grid) if grid else 0
         versions = 2 if rounds > 1 else 1
         inputs = []
         allocations = []
@@ -114,28 +119,29 @@ def plan_pointwise(
             for _, access, tile in writes
         )
         ub = UBUsage(tuple(allocations))
-        # Shrinking can add a pipeline round or turn a resident bias into a
-        # rotating buffer. Recompute both before accepting each candidate.
-        if (
-            ub_capacity_bytes is None
-            or ub.total_bytes <= ub_capacity_bytes
-            or tile_size == LANES
-        ):
-            ub.check(ub_capacity_bytes)
-            return PointwisePlan(
-                output_shape=output_shape,
-                inputs=tuple(inputs),
-                outputs=tuple(name for name, _, _ in writes),
-                local_values=local_values,
-                dense_reads=dense_reads,
-                pack_bias_rows=packed,
-                width=width,
-                tile_size=tile_size,
-                tile_step=tile_step,
-                tiles_per_row=tiles_per_row,
-                tile_count=count,
-                grid=grid,
-                rounds=rounds,
-                ub=ub,
-            )
-        tile_size -= LANES
+        if ub_capacity_bytes is None or ub.total_bytes <= ub_capacity_bytes:
+            break
+        # A smaller tile can add a second pipeline version or evict the bias.
+        # Recompute both, retaining the cheapest allocation for diagnostics.
+        if smallest is None or ub.total_bytes < smallest.total_bytes:
+            smallest = ub
+        if tile_size == LANES:
+            smallest.check(ub_capacity_bytes)
+        limit = tile_size - LANES
+
+    return PointwisePlan(
+        output_shape=output_shape,
+        inputs=tuple(inputs),
+        outputs=tuple(name for name, _, _ in writes),
+        local_values=local_values,
+        dense_reads=dense_reads,
+        pack_bias_rows=packed,
+        width=width,
+        tile_size=tile_size,
+        tile_step=tile_step,
+        tiles_per_row=tiles_per_row,
+        tile_count=count,
+        grid=grid,
+        rounds=rounds,
+        ub=ub,
+    )

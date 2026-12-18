@@ -25,15 +25,13 @@ from .indexing import (
 )
 from .ops import TileLangOpsHandler
 from .pointwise_plan import (
-    DMA_ALIGNMENT,
-    GROUP_BROADCASTS,
-    LANES,
     MAX_TILE_SIZE,
     PointwiseInput,
     PointwisePlan,
     plan_pointwise,
     scalar_load,
 )
+from .resources import LANES
 
 
 class TileLangKernel:
@@ -42,7 +40,6 @@ class TileLangKernel:
     # SIMD registers stay 256 bytes; one DMA tile may hold several registers.
     block_size = LANES
     max_tile_size = MAX_TILE_SIZE
-    dma_alignment = DMA_ALIGNMENT
 
     def __init__(
         self, node, *, max_blocks, eliminated_buffers=(), ub_capacity_bytes=None
@@ -58,7 +55,6 @@ class TileLangKernel:
         self.call_args: list[str] = []
         self.private = frozenset(eliminated_buffers)
         self.removed_buffers = set()
-        self.tile_size = self.block_size
         self.allocations = IndentedBuffer()
         self.prologue = IndentedBuffer()
         self.initializations = IndentedBuffer()
@@ -73,7 +69,6 @@ class TileLangKernel:
         self.buffers = {}
         self.values = {}
         self.loaded = {}
-        self.pack_bias_rows = False
         self.ops = TileLangOpsHandler(
             emit=self.emit_compute, load=self.load, store=self.store
         )
@@ -81,14 +76,6 @@ class TileLangKernel:
     @property
     def has_bias(self):
         return any(access.kind == "bias" for _, access in self.loaded)
-
-    @property
-    def has_row_scalar(self):
-        return any(access.kind == "row_scalar" for _, access in self.loaded)
-
-    @property
-    def has_group_scale(self):
-        return any(access.kind in GROUP_BROADCASTS for _, access in self.loaded)
 
     def _new_register(self):
         name = f"reg{self.num_registers}"
@@ -170,17 +157,17 @@ class TileLangKernel:
                     f"{store_dist}, extent={width})"
                 )
 
-    def _load_tile(self, item: PointwiseInput):
+    def _load_tile(self, item: PointwiseInput, plan: PointwisePlan):
         access, tile, invariant = item.access, item.tile, item.invariant
         flat = f"{self.args.input(item.name)}_flat"
-        if access.kind == "bias" and self.pack_bias_rows:
+        if access.kind == "bias" and plan.pack_bias_rows:
             self._load_packed_bias(flat, access, tile)
             return
         scalar = scalar_load(access)
         # A byte load unpacks only its own lane and vcmps masks the tail.
         # Neither target supports T.fill on uint8 buffers.
         if access.dtype != torch.bool and (
-            not invariant or scalar or access.numel < self.tile_size
+            not invariant or scalar or access.numel < plan.tile_size
         ):
             init = self.prologue if invariant else self.initializations
             init.writeline(f"T.fill({tile}, 0.0)")
@@ -325,13 +312,11 @@ class TileLangKernel:
                 allow_packing=self.mutation_target is None,
                 ub_capacity_bytes=self.ub_capacity_bytes,
             )
-            self.tile_size = self._plan.tile_size
-            self.pack_bias_rows = self._plan.pack_bias_rows
         return self._plan
 
     def codegen(self) -> str | None:
         plan = self.plan()
-        if self._source is None and plan.numel:
+        if self._source is None and self.numel:
             self._source = self._render_source(plan)
         return self._source
 
@@ -345,7 +330,7 @@ class TileLangKernel:
                 f'"{TILE_DTYPES[allocation.dtype]}")'
             )
         for item in plan.inputs:
-            self._load_tile(item)
+            self._load_tile(item, plan)
         argdefs, self.call_args, _, _ = self.args.python_argdefs()
         parameters = ", ".join(
             f"{arg.name}: T.Tensor({self.buffers[name].shape!r}, "
@@ -390,9 +375,9 @@ class TileLangKernel:
                             f"valid = T.min({tile_step}, {width} - column)"
                         )
                         if (
-                            width % tile_step or tile_step < self.tile_size
+                            width % tile_step or tile_step < plan.tile_size
                         ) and self.initializations.getvalue():
-                            source.writeline(f"if valid < {self.tile_size}:")
+                            source.writeline(f"if valid < {plan.tile_size}:")
                             with source.indent():
                                 source.splice(self.initializations)
                         source.splice(self.loads)
@@ -404,7 +389,7 @@ class TileLangKernel:
                             with source.indent():
                                 source.writeline(f"offset = vector * {self.block_size}")
                                 if self.has_bias:
-                                    value = "0" if self.pack_bias_rows else "offset"
+                                    value = "0" if plan.pack_bias_rows else "offset"
                                     source.writeline(f"bias_offset = {value}")
                                 source.writeline(
                                     f"mask = T.simd.update_mask(T.min({self.block_size}, valid - offset), 32)"

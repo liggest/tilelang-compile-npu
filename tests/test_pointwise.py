@@ -172,16 +172,20 @@ def test_low_precision_bias_with_explicit_round_trip(target, dtype, tmp_path):
 
 
 @pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("per_core", (BLOCK_SIZE, TileLangKernel.max_tile_size))
 @pytest.mark.parametrize("delta", (-1, 0, 1), ids=("before", "at", "after"))
-def test_add_grid_boundary(target, delta, tmp_path):
+def test_add_grid_boundary(target, per_core, delta, tmp_path):
     cores = torch.npu.get_device_properties(torch.npu.current_device()).vector_core_num
-    numel = cores * BLOCK_SIZE + delta
+    numel = cores * per_core + delta
     _check(OPERATIONS["add"], (_tensor((numel,)), _tensor((numel,))), target, tmp_path)
 
     source = (tmp_path / "kernel_0.py").read_text()
-    assert f"with T.Kernel({cores})" in source
-    # Crossing the device's grid capacity starts a second, pipelined DMA round.
-    loop = "T.Pipelined(2, num_stages=2)" if delta > 0 else "T.serial(1)"
+    # One extra element can use two SIMD registers per tile. Only crossing
+    # the maximum DMA tile size requires a second, pipelined round.
+    grid = cores // 2 + 1 if delta > 0 and per_core == BLOCK_SIZE else cores
+    assert f"with T.Kernel({grid})" in source
+    pipeline = delta > 0 and per_core == TileLangKernel.max_tile_size
+    loop = "T.Pipelined(2, num_stages=2)" if pipeline else "T.serial(1)"
     assert f"for iteration in {loop}" in source
 
 
@@ -313,7 +317,8 @@ def test_composite_bias_and_device_scalar(target, shape, tmp_path):
     _check(fn, inputs, target, tmp_path)
     if pipelined:
         source = (tmp_path / "kernel_0.py").read_text()
-        assert f'T.alloc_shared(({TileLangKernel.max_tile_size},), "float32")' in source
+        # Two register-aligned tiles cover 1025 elements with minimal padding.
+        assert 'T.alloc_shared((576,), "float32")' in source
         assert "T.Pipelined(" in source
 
 

@@ -182,7 +182,9 @@ def test_dense_tiles_and_bounded_grid_cover_every_element(size):
     result = torch.full((size,), float("nan"))
     runtime = execute(kernel, graph, {"left": left, "right": right, "result": result})
     torch.testing.assert_close(result, left + right, rtol=0, atol=0)
-    assert runtime.grid == min(math.ceil(size / kernel.tile_size), kernel.max_blocks)
+    assert runtime.grid == min(
+        math.ceil(size / kernel.plan().tile_size), kernel.max_blocks
+    )
     assert kernel.call_args == ["left", "right", "result"]
 
 
@@ -226,7 +228,7 @@ def test_aligned_narrow_bias_repeats_in_flat_tiles(width, packed):
     execute(kernel, graph, {"x": x, "bias": bias, "result": result})
 
     torch.testing.assert_close(result, x + bias, rtol=0, atol=0)
-    assert kernel.pack_bias_rows == packed
+    assert kernel.plan().pack_bias_rows == packed
 
 
 @pytest.mark.parametrize("width", [24, 129])
@@ -241,7 +243,7 @@ def test_per_row_scalar_broadcast_from_native_loopbody(width):
         buffers[graph.get_output_names()[0]] = actual
         execute(kernel, graph, buffers)
 
-    assert kernel.has_row_scalar
+    assert any(item.access.kind == "row_scalar" for item in kernel.plan().inputs)
     torch.testing.assert_close(actual, x * scale, rtol=0, atol=0)
 
 
@@ -279,7 +281,11 @@ def test_group_scales_and_bias_from_native_repeat_interleave_loopbody():
         buffers[graph.get_output_names()[0]] = actual
         execute(kernel, graph, buffers)
 
-    assert kernel.has_group_scale and kernel.has_bias
+    assert {item.access.kind for item in kernel.plan().inputs} == {
+        "dense",
+        "group_scale",
+        "bias",
+    }
     torch.testing.assert_close(actual, fn(x, scale, bias), rtol=0, atol=0)
 
 
@@ -297,7 +303,7 @@ def test_block_scales_broadcast_in_both_weight_dimensions():
         buffers[graph.get_output_names()[0]] = actual
         execute(kernel, graph, buffers)
 
-    assert kernel.has_group_scale
+    assert any(item.access.kind == "block_scale" for item in kernel.plan().inputs)
     torch.testing.assert_close(actual, fn(x, scale), rtol=0, atol=0)
 
 
@@ -524,19 +530,20 @@ def test_compiled_slice_write_preserves_storage_and_neighbors(
 
 @pytest.mark.npu
 @pytest.mark.parametrize("target", ["ascend", "pto"])
-def test_generated_pipeline_preserves_output_guard(target, tmp_path):
+@pytest.mark.parametrize("tiles,tile_size", [(3, 704), (17, 1024)])
+def test_generated_pipeline_preserves_output_guard(target, tiles, tile_size, tmp_path):
     import tilelang
     import torch
     from torch._inductor.codecache import PyCodeCache
     from torch._inductor.virtualized import V
 
-    # Generate the real codegen template with two full DMA tiles and a tail.
-    size = 2 * TileLangKernel.max_tile_size + 1
+    # Exercise both a rebalanced pipeline and a final DMA of one element.
+    size = (tiles - 1) * TileLangKernel.max_tile_size + 1
     emitter, graph = make_kernel((size,), max_blocks=1)
     with V.set_graph_handler(graph):
         source = emitter.codegen()
-    assert emitter.tile_size == TileLangKernel.max_tile_size
-    assert "T.Pipelined(3, num_stages=2)" in source
+    assert emitter.plan().tile_size == tile_size
+    assert f"T.Pipelined({tiles}, num_stages=2)" in source
     kernel = tilelang.compile(
         PyCodeCache.load(source).main,
         target=target,
