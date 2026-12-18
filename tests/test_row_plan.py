@@ -34,13 +34,12 @@ def row_kernels(fn, *, dtype=torch.float32, realize=False):
 def test_shared_row_plan_is_immutable_and_replayed_only_once():
     with row_kernels(lambda x: (x.sum(-1), x.amax(-1))) as (graph, make_kernel):
         kernel = make_kernel()
-        kernel.replay()
         plan = kernel.plan()
         assert plan == make_kernel().plan()
         with pytest.raises(FrozenInstanceError):
             plan.width = 1
         assert (plan.rows, plan.width, plan.blocks, plan.rounds) == (13, 65, 8, 2)
-        assert plan.has_shared_row_input() and kernel.has_shared_row_input()
+        assert plan.has_shared_row_input()
         assert len(plan.inputs) == 1
         assert all(phase.inputs == plan.input_tiles for phase in plan.phases)
         assert plan.outputs == tuple(graph.get_output_names())
@@ -51,7 +50,6 @@ def test_shared_row_plan_is_immutable_and_replayed_only_once():
             UBAllocation("tile2", 64, torch.float32),
         )
         assert plan.ub.total_bytes == 1024
-        kernel.replay()
         source = kernel.codegen()
         assert kernel.plan() is plan
         assert source == kernel.codegen() == make_kernel().codegen()
@@ -96,10 +94,11 @@ def test_inlined_row_reuses_registers_by_slice_in_either_load_order(scalar_first
         assert (vector.row_slice, vector.elements) == (RowSlice(0, 1), 65)
         assert (scalar.row_slice, scalar.elements) == (RowSlice(ROW, 0), 1)
         assert plan.ub.total_bytes == (128 + 128 + 64 + 64) * 4
-        assert phase.body.count("T.simd.vld(") == 3
-        assert f"T.simd.vld({vector.name}[offset])" in phase.body
-        assert f'T.simd.vld({scalar.name}[0], "BRC_B32")' in phase.body
-        assert kernel.codegen().count("T.copy(in_ptr") == 3
+        source = kernel.codegen()
+        assert source.count("T.simd.vld(") == 3
+        assert f"T.simd.vld({vector.name}[offset])" in source
+        assert f'T.simd.vld({scalar.name}[0], "BRC_B32")' in source
+        assert source.count("T.copy(in_ptr") == 3
         assert kernel.call_args == [*graph.graph_input_names, *plan.outputs]
         with pytest.raises(UBBudgetExceeded, match="1536 UB bytes"):
             TileLangRowKernel([node], max_blocks=8, ub_capacity_bytes=1535).plan()
@@ -250,8 +249,8 @@ def test_unknown_capacity_limits_only_new_wide_rows(monkeypatch):
         assert TileLangRowKernel(scheduler.nodes, max_blocks=8).plan().width == 256
 
 
-@pytest.mark.parametrize("width,chunks,tail", [(257, 5, 1), (4096, 64, 64)])
-def test_wide_row_uses_each_phases_own_loop_extent(width, chunks, tail):
+@pytest.mark.parametrize("width,chunks", [(257, 5), (4096, 64)])
+def test_wide_row_uses_each_phases_own_loop_extent(width, chunks):
     def normalize(x):
         scale = x.sum(-1, keepdim=True).rsqrt()
         return x * scale
@@ -262,10 +261,11 @@ def test_wide_row_uses_each_phases_own_loop_extent(width, chunks, tail):
         kernel = TileLangRowKernel(scheduler.nodes, max_blocks=8)
         reduction, scalar, broadcast = kernel.plan().phases
         for phase in (reduction, broadcast):
-            assert (phase.chunks, phase.tail_elements) == (chunks, tail)
+            assert phase.chunks == chunks
             assert not phase.unroll
-        assert scalar.chunks == scalar.tail_elements == 1
+        assert scalar.chunks == 1
         assert scalar.unroll
         source = kernel.codegen()
         assert source.count(f"for chunk in T.serial({chunks}):") == 2
+        assert source.count(f"T.min(64, {width} - offset)") == 2
         assert source.count("for chunk in T.unroll(1):") == 1

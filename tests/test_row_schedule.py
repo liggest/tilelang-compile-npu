@@ -42,12 +42,10 @@ def test_softmax_keeps_exp_through_writeback(width):
 def test_log_softmax_keeps_the_first_max_for_both_consumers():
     with row_kernels(builtin_log_softmax) as (_, make_kernel):
         plan = make_kernel().plan()
-        assert [p.domain for p in plan.phases] == [
-            "reduction",
-            "reduction",
-            "scalar",
-            "broadcast",
-        ]
+        maximum, total, logarithm, normalize = plan.phases
+        assert maximum.reduction_kind == "max" and total.reduction_kind == "sum"
+        assert logarithm.elements == 1 and normalize.elements == plan.width
+        assert logarithm.output in normalize.inputs
         assert [p.wait_for for p in plan.phases] == [(), (0,), (1,), (0, 2)]
         assert [p.last_use for p in plan.phases] == [3, 2, 3, 4]
         assert plan.output_tiles == (plan.phases[-1].output,)
@@ -58,8 +56,8 @@ def test_exported_inverse_is_broadcast_then_written_back():
         plan = make_kernel().plan()
         total, inverse, normalize = plan.phases
         assert total.reduction_kind == "sum" and total.last_use == 1
-        assert inverse.domain == "scalar" and inverse.wait_for == (0,)
-        assert normalize.domain == "broadcast" and normalize.wait_for == (1,)
+        assert inverse.elements == 1 and inverse.wait_for == (0,)
+        assert inverse.output in normalize.inputs and normalize.wait_for == (1,)
         assert plan.output_tiles == (inverse.output, normalize.output)
 
 
@@ -84,17 +82,14 @@ def test_low_precision_add_rounds_before_accumulation(dtype, realize):
         plan = kernel.plan()
         if realize:
             add, cast, total = plan.phases
-            assert add.domain == "pointwise" and add.output.buffer.dtype == dtype
+            assert add.elements == plan.width and add.output.buffer.dtype == dtype
             assert cast.wait_for == (0,) and total.wait_for == (1,)
         else:
             (total,) = plan.phases
         assert total.reduction_kind == "sum"
-        ((name, storage_type),) = (item for p in plan.phases for item in p.rounding)
-        assert storage_type == dtype
         source = kernel.codegen()
         # The addition rounds once even when it is inlined into the reduction.
         rounded = f'"{str(dtype).removeprefix("torch.")}", mask=mask, sat=False'
         assert source.count(rounded) == 1
-        assert f"{name} = T.simd.vcvt(" in source
         assert source.index("T.simd.vadd(") < source.index(rounded)
         assert source.index(rounded) < source.index("T.simd.vcadd(")

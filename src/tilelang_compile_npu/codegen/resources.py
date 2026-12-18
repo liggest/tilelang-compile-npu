@@ -1,9 +1,17 @@
-"""Per-core unified buffer storage of the Vector kernel's explicit tiles."""
+"""Per-core UB requirements and SIMD register pressure on Ascend Vector cores."""
 
 from dataclasses import dataclass
+from itertools import accumulate
 
 import cann_cann
 import torch
+
+LANES = 64  # One 256-byte SIMD register in FP32.
+DMA_ALIGNMENT = 32  # Bytes.
+# Ascend 950 register counts guide unrolling. Exceeding them can cause
+# spilling, but does not imply any particular VF stack size or a compile error.
+VECTOR_REGISTERS = 32
+MASK_REGISTERS = 8
 
 
 def vector_ub_capacity(soc: str) -> int | None:
@@ -50,3 +58,51 @@ class UBUsage:
                 f"TileLang needs {self.total_bytes} UB bytes per core, "
                 f"capacity is {ub_capacity_bytes} bytes"
             )
+
+
+@dataclass(frozen=True)
+class VFPressure:
+    """Peak live registers for the body of one chunk, including its tail mask."""
+
+    vectors: int
+    masks: int
+
+    def peak(self, copies: int, *, reduction: bool) -> tuple[int, int]:
+        # Assume the compiler may overlap all unrolled copies. The identity,
+        # accumulator and full mask are shared by all chunks of a reduction.
+        return (
+            self.vectors * copies + (2 if reduction else 0),
+            self.masks * copies + (1 if reduction else 0),
+        )
+
+    def allows_unroll(self, chunks: int, *, reduction: bool) -> bool:
+        vectors, masks = self.peak(chunks, reduction=reduction)
+        return vectors <= VECTOR_REGISTERS and masks <= MASK_REGISTERS
+
+
+class VFRegisterTrace:
+    """Track last use of each SIMD result in emission order during replay."""
+
+    def __init__(self):
+        self.last_use: dict[str, int] = {}
+        self.predicates: set[str] = set()
+
+    def record(self, name, operands, *, predicate=False):
+        step = len(self.last_use)
+        for operand in operands:
+            if operand in self.last_use:
+                self.last_use[operand] = step
+        self.last_use[name] = step
+        if predicate:
+            self.predicates.add(name)
+
+    def pressure(self) -> VFPressure:
+        # Count source and destination together at the instruction that
+        # consumes a value. Reuse after the last use contributes no pressure.
+        vectors = [0] * (len(self.last_use) + 1)
+        masks = [0] * len(vectors)
+        for start, (name, end) in enumerate(self.last_use.items()):
+            delta = masks if name in self.predicates else vectors
+            delta[start] += 1
+            delta[end + 1] -= 1
+        return VFPressure(max(accumulate(vectors)), 1 + max(accumulate(masks)))

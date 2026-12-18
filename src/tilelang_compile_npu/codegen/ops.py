@@ -45,10 +45,10 @@ class TileLangOpsHandler(DefaultHandler):
         self._load = load
         self._store = store
 
-    def _emit(self, op, *args, predicate=False, rounding=None):
+    def _emit(self, op, *args, predicate=False):
         name = self._emit_expr(f"{op}({', '.join(args)})")
         if self._record is not None:
-            self._record(name, args, predicate=predicate, rounding=rounding)
+            self._record(name, args, predicate=predicate)
         return name
 
     def _default(self, name, args, kwargs):
@@ -141,7 +141,6 @@ class TileLangOpsHandler(DefaultHandler):
             f'"{FLOAT_DTYPES[dtype]}"',
             "mask=mask",
             "sat=False",
-            rounding=dtype,
         )
         return PackedVector(name, dtype)
 

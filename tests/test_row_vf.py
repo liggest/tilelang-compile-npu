@@ -1,12 +1,14 @@
 """Check per-phase SIMD pressure and the loop selected for short rows."""
 
+import re
+
 import pytest
 import torch
 from test_fusion import tilelang_graph
 from test_row_fusion import check_both_targets
 
+from tilelang_compile_npu.codegen.resources import VFPressure
 from tilelang_compile_npu.codegen.row import TileLangRowKernel
-from tilelang_compile_npu.codegen.vf import VFPressure
 
 
 def emit_phase(fn, *inputs):
@@ -63,11 +65,12 @@ def test_rounding_and_widening_registers_are_tracked(dtype):
         rounded = (x + 0.1).to(dtype)
         return (x * rounded.float()).sum(-1)
 
-    phase, _ = emit_phase(model, torch.empty(13, 256))
-    ((name, storage_type),) = phase.rounding
-    assert storage_type == dtype
-    assert f"{name} = T.simd.vcvt" in phase.body
-    assert f'T.simd.vcvt({name}, "float32")' in phase.body
+    phase, source = emit_phase(model, torch.empty(13, 256))
+    storage = str(dtype).removeprefix("torch.")
+    (name,) = re.findall(
+        rf'(\w+) = T\.simd\.vcvt\(\w+, "{storage}", mask=mask, sat=False\)', source
+    )
+    assert f'T.simd.vcvt({name}, "float32")' in source
     # The original x remains live through both conversions.
     assert phase.pressure == VFPressure(vectors=3, masks=1)
 

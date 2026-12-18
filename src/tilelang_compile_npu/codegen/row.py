@@ -24,10 +24,8 @@ from .indexing import (
     static_shape,
 )
 from .ops import TileLangOpsHandler
-from .resources import UBAllocation, UBUsage
-from .vf import VFPressure, VFRegisterTrace
+from .resources import LANES, UBAllocation, UBUsage, VFPressure, VFRegisterTrace
 
-LANES = 64  # A 256-byte FP32 SIMD register.
 MAX_WIDTH = 4096
 MAX_UNROLL = 4
 OFFLINE_WIDE_UB_BYTES = 128 * 1024
@@ -137,7 +135,6 @@ class RowPhase(WrapperHandler):
             wait_for=wait_for,
             last_use=last_use,
             pressure=self.trace.pressure(),
-            rounding=tuple(self.trace.rounding),
             force_serial=self.kernel.force_serial,
         )
 
@@ -152,27 +149,11 @@ class RowPhasePlan:
     wait_for: tuple[int, ...]  # Producer VF scopes that must have completed.
     last_use: int  # Inclusive. The GM writeback follows the final VF scope.
     pressure: VFPressure
-    rounding: tuple[tuple[str, torch.dtype], ...]
     force_serial: bool = False
-
-    @property
-    def domain(self) -> str:
-        if self.reduction_kind:
-            return "reduction"
-        if self.elements == 1:
-            return "scalar"
-        if any(tile.elements == 1 for tile in self.inputs):
-            return "broadcast"
-        return "pointwise"
 
     @property
     def chunks(self) -> int:
         return (self.elements + LANES - 1) // LANES
-
-    @property
-    def tail_elements(self) -> int:
-        """Valid lanes in the final chunk, including a full last register."""
-        return self.elements - (self.chunks - 1) * LANES
 
     @property
     def unroll(self) -> bool:
@@ -356,9 +337,6 @@ class TileLangRowKernel:
                 self.inputs[name] = self.args.input(name)
         return tile
 
-    def replay(self):
-        self.plan()
-
     def plan(self) -> RowPlan:
         if self._plan is None:
             self._replay()
@@ -453,9 +431,6 @@ class TileLangRowKernel:
                 )
             phases.append(phase)
         self.phases = generate_node_schedule(phases, self.outputs)
-
-    def has_shared_row_input(self):
-        return self.plan().has_shared_row_input()
 
     def codegen(self):
         plan = self.plan()

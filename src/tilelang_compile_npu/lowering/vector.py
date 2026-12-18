@@ -3,7 +3,7 @@
 import sympy
 import torch
 
-from ..codegen.row import LANES
+from ..codegen.resources import LANES
 
 
 def _last_axis_width(x, dim):
