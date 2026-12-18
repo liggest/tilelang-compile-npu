@@ -12,10 +12,12 @@ from torch._inductor.utils import IndentedBuffer
 from torch._inductor.virtualized import V
 
 from .indexing import (
+    FLOAT_DTYPES,
     ROW,
     SCALE_GROUP_SIZE,
     SIMD_DTYPES,
     TILE_DTYPES,
+    dense_view,
     flat_view,
     loop_indices,
     plan_access,
@@ -28,7 +30,9 @@ from .pointwise_plan import (
     MAX_TILE_SIZE,
     PointwiseInput,
     PointwisePlan,
+    TransposePlan,
     plan_pointwise,
+    plan_transpose,
     scalar_load,
 )
 from .resources import LANES
@@ -47,7 +51,7 @@ class TileLangKernel:
         self.node = node
         self.max_blocks = max_blocks
         self.ub_capacity_bytes = ub_capacity_bytes
-        self._plan: PointwisePlan | None = None
+        self._plan: PointwisePlan | TransposePlan | None = None
         self._replayed = False
         self._source: str | None = None
         self._dense_reads: list[set[str]] = []
@@ -66,6 +70,7 @@ class TileLangKernel:
         self.numel = 0
         self.output_shape = ()
         self.mutation_target = None
+        self.has_aliased_input = False
         self.buffers = {}
         self.values = {}
         self.loaded = {}
@@ -95,6 +100,7 @@ class TileLangKernel:
     def load(self, name, index):
         original_name = name
         name, index = resolve_non_owning_access(V.graph, name, index)
+        self.has_aliased_input |= name != original_name
         if self.mutation_target is not None:
             scheduler = V.graph.scheduler
             storage = (
@@ -291,11 +297,46 @@ class TileLangKernel:
                 body(loop_indices(sizes, self.index), [])
         self._replayed = True
 
-    def plan(self) -> PointwisePlan:
+    def _plan_direct_copy(self) -> TransposePlan | None:
+        # Replay proves the store uses the loaded register unchanged. Check
+        # original ownership too, since store() can rebase a concat view.
+        if (
+            len(self.loaded) != 1
+            or len(self.values) != 1
+            or self.removed_buffers
+            or self.has_aliased_input
+            or self.mutation_target is not None
+        ):
+            return None
+        (src, read), (tile, register) = next(iter(self.loaded.items()))
+        dst, result = next(iter(self.values.items()))
+        nodes = self.node.get_nodes()
+        if (
+            result is not register
+            or src == dst
+            or len(nodes) != 1
+            or not isinstance(
+                nodes[0].node.get_layout(), (ir.FixedLayout, ir.FlexibleLayout)
+            )
+            or tuple(self.args.input_buffers) != (src,)
+            or tuple(self.args.output_buffers) != (dst,)
+            or self.args.inplace_buffers
+        ):
+            return None
+        return plan_transpose(
+            read,
+            self.buffers[dst],
+            tile,
+            sizevars=V.graph.sizevars,
+            max_blocks=self.max_blocks,
+            ub_capacity_bytes=self.ub_capacity_bytes,
+        )
+
+    def plan(self) -> PointwisePlan | TransposePlan:
         if self._plan is None:
             if not self._replayed:
                 self.replay()
-            self._plan = plan_pointwise(
+            self._plan = self._plan_direct_copy() or plan_pointwise(
                 self.output_shape,
                 tuple(
                     (name, access, tile)
@@ -317,10 +358,39 @@ class TileLangKernel:
     def codegen(self) -> str | None:
         plan = self.plan()
         if self._source is None and self.numel:
-            self._source = self._render_source(plan)
+            if isinstance(plan, TransposePlan):
+                self._source = self._render_transpose(plan)
+            else:
+                self._source = self._render_pointwise(plan)
         return self._source
 
-    def _render_source(self, plan: PointwisePlan):
+    def _render_transpose(self, plan: TransposePlan) -> str:
+        _, self.call_args, _, _ = self.args.python_argdefs()
+        *prefix, m, n, d = plan.shape
+        (strip,) = plan.ub.allocations
+        dtype = FLOAT_DTYPES[strip.dtype]
+        count = plan.tile_count
+        source = IndentedBuffer()
+        source.splice(f"""
+            import tilelang.ascend.language as T
+
+            @T.prim_func
+            def main(src: T.Tensor({plan.shape}, "{dtype}"), dst: T.Tensor({(*prefix, n, m, d)}, "{dtype}")):
+                x = {dense_view("src", (count // n * m, n * d), strip.dtype)}
+                y = {dense_view("dst", (count * m, d), strip.dtype)}
+                with T.Kernel({plan.grid}) as bx:
+                    {strip.name} = T.alloc_shared(({m}, {d}), "{dtype}")
+                    for iteration in T.serial({plan.rounds}):
+                        index = iteration * {plan.grid} + bx
+                        if index < {count}:
+                            start = index // {n} * {m}
+                            column = index % {n} * {d}
+                            T.copy(x[start:start + {m}, column:column + {d}], {strip.name})
+                            T.copy({strip.name}, y[index * {m}:index * {m} + {m}, :])
+        """)
+        return source.getvalue()
+
+    def _render_pointwise(self, plan: PointwisePlan):
         width, tile_step = plan.width, plan.tile_step
         tiles_per_row, tile_count = plan.tiles_per_row, plan.tile_count
         grid, rounds = plan.grid, plan.rounds

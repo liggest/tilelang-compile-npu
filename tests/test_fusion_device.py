@@ -2,6 +2,7 @@
 
 import ast
 import json
+import math
 from unittest import mock
 
 import pytest
@@ -44,7 +45,7 @@ def check_ub_usage(source, usage):
         if ast.unparse(call.func) == "T.alloc_shared":
             name = stmt.targets[0].id
             assert name not in tiles
-            (elements,) = ast.literal_eval(call.args[0])
+            elements = math.prod(ast.literal_eval(call.args[0]))
             tiles[name] = elements, getattr(torch, ast.literal_eval(call.args[1]))
         elif ast.unparse(call.func) == "T.annotate_buffer_versions":
             (mapping,) = call.args

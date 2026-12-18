@@ -1,14 +1,16 @@
-"""Plan pointwise DMA tiles and their per-core UB allocations."""
+"""Plan SIMD tiles or a direct DMA transpose from pointwise accesses."""
 
 from dataclasses import dataclass
 from math import prod
 
+import torch
 from torch._inductor.utils import ceildiv
 
-from .indexing import SCALE_GROUP_SIZE, Access
+from .indexing import FLOAT_DTYPES, ROW, SCALE_GROUP_SIZE, Access, loop_indices
 from .resources import DMA_ALIGNMENT, LANES, UBAllocation, UBUsage
 
 MAX_TILE_SIZE = 1024
+MAX_TRANSPOSE_BYTES = 16 * 1024
 GROUP_BROADCASTS = ("group_scale", "block_scale")
 
 
@@ -145,3 +147,56 @@ def plan_pointwise(
         rounds=rounds,
         ub=ub,
     )
+
+
+@dataclass(frozen=True)
+class TransposePlan:
+    """One synchronous DMA strip for [..., M, N, D] → [..., N, M, D]."""
+
+    shape: tuple[int, ...]
+    tile_count: int
+    grid: int
+    ub: UBUsage
+
+    @property
+    def rounds(self) -> int:
+        return ceildiv(self.tile_count, self.grid)
+
+
+def plan_transpose(
+    read: Access,
+    write: Access,
+    tile: str,
+    *,
+    sizevars,
+    max_blocks: int,
+    ub_capacity_bytes: int | None,
+) -> TransposePlan | None:
+    """Try a 2D DMA strip for a direct copy, falling back to SIMD if needed."""
+    if (
+        read.row_slice is None
+        or read.row_slice.stride != 1
+        or read.dtype != write.dtype
+        or read.dtype not in FLOAT_DTYPES
+        or len(read.shape) < 3
+        or read.numel > torch.iinfo(torch.int32).max
+        or write.kind != "dense"
+    ):
+        return None
+    *prefix, m, n, d = read.shape
+    if write.shape != (*prefix, n, m, d) or d * read.dtype.itemsize % DMA_ALIGNMENT:
+        return None
+    strip = UBAllocation(tile, m * d, read.dtype)
+    if strip.bytes > MAX_TRANSPOSE_BYTES or (
+        ub_capacity_bytes is not None and strip.bytes > ub_capacity_bytes
+    ):
+        return None
+    # Shapes alone would also admit reversed rows and shuffled batches.
+    batches = prod(prefix)
+    count = batches * n
+    batch, col, row = loop_indices((batches, n, m), ROW)
+    expected = ((batch * m + row) * n + col) * d
+    delta = expected - read.row_slice.start
+    if sizevars.simplify_with_ranges(delta, {ROW: count * m}) != 0:
+        return None
+    return TransposePlan(read.shape, count, min(count, max_blocks), UBUsage((strip,)))
