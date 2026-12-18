@@ -1,6 +1,5 @@
 """Time standalone TileLang candidates with Inductor's device-event benchmarker."""
 
-import logging
 import math
 import re
 from types import ModuleType
@@ -9,12 +8,11 @@ import torch
 from torch._inductor import config
 from torch._inductor.codecache import PyCodeCache
 from torch._inductor.runtime.benchmarking import InductorBenchmarker
-from torch._inductor.scheduler import FusionResult
+from torch._inductor.scheduler import FusionResult, WhyNoFuse
 from torch._subclasses.fake_tensor import unset_fake_temporarily
 
 from .candidate import candidate_group
 
-log = logging.getLogger(__name__)
 _VF_OVERFLOW = re.compile(
     r"The total stack object size \(\d+\) exceeded vf stack size \(\d+\)"
 )
@@ -53,7 +51,6 @@ def benchmark_codegened_module(module: ModuleType) -> tuple[float, str]:
     try:
         ms = _measure(module)
     except RuntimeError:
-        log.debug("Cannot time TileLang candidate %s", path, exc_info=True)
         return math.inf, path
     if not math.isfinite(ms) or ms <= 0:
         return math.inf, path
@@ -66,10 +63,8 @@ def _compile_candidate(source):
     try:
         return PyCodeCache.load_by_key_path(key, path), path
     except RuntimeError as error:
-        overflow = _VF_OVERFLOW.search(str(error))
-        if not overflow:
+        if not _VF_OVERFLOW.search(str(error)):
             raise
-        log.debug("Rejected TileLang candidate %s: %s", path, overflow.group())
         return None, path
 
 
@@ -78,7 +73,6 @@ def benchmark_fused_nodes(backend, nodes) -> tuple[float, str]:
     try:
         source = backend.generate_kernel_code_from_nodes(nodes, benchmark_kernel=True)
     except NotImplementedError:
-        log.debug("No benchmarkable TileLang candidate", exc_info=True)
         return math.inf, ""
     module, path = _compile_candidate(source)
     if module is None:
@@ -103,16 +97,26 @@ def _is_faster(scheduler, first, second) -> bool:
     if scheduler._any_atomic_add(combined):
         return True
     timings = []
-    for nodes in (left, right, combined):
-        ms, _ = scheduler.benchmark_fused_nodes(nodes)
+    for role, nodes in (("first", left), ("second", right), ("fused", combined)):
+        ms, path = scheduler.benchmark_fused_nodes(nodes)
         if not math.isfinite(ms):
+            WhyNoFuse(first, second)(
+                "TileLang could not time the %s candidate (%s)",
+                role,
+                path or "no source",
+            )
             return False
         timings.append(ms)
     separate1, separate2, fused = timings
     # Experimental benchmark_fusion policy for ordinary Vector pairs. We compare
     # the chosen tilings on synthetic inputs with no margin for timing noise.
     # A lower device time here does not guarantee an end-to-end speedup.
-    return fused < separate1 + separate2
+    if fused < separate1 + separate2:
+        return True
+    WhyNoFuse(first, second)(
+        "TileLang fused %.6f ms vs separate %.6f + %.6f ms", fused, separate1, separate2
+    )
+    return False
 
 
 def install_fusion_benchmark(scheduler) -> None:
