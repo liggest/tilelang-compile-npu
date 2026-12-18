@@ -20,32 +20,13 @@ def _format_fx_origin(node):
     return node.name
 
 
-class _TileLangCalls:
-    def generate_tilelang_call(self, source, compile_options, nodes, operations, args):
-        name = self.define_tilelang_kernel(
-            source, compile_options, "_".join(operations)
-        )
-        self.writeline(f"# TileLang compute: {', '.join(operations)}")
-        details = ", ".join(
-            _format_fx_origin(node)
-            for node in aggregate_origins(nodes)
-            if node.op == "call_function"
-        )
-        if details:
-            self.writeline(f"# TileLang FX origins: {details}")
-        self.writeline(f"{name}({', '.join(args)})")
+class TileLangPartitionWrapperCodeGen(NPUSubgraphPythonWrapperCodegen):
+    def generate_tilelang_call(self, *args, **kwargs):
+        # The root module owns shared kernels. Only the call belongs here.
+        self.get_root_graph().generate_tilelang_call(*args, writer=self, **kwargs)
 
 
-class TileLangPartitionWrapperCodeGen(_TileLangCalls, NPUSubgraphPythonWrapperCodegen):
-    def define_tilelang_kernel(self, source, compile_options, label):
-        # A partition owns its call sites. The module owns the imports and
-        # compiled kernels, including kernels shared by multiple partitions.
-        return self.get_root_graph().define_tilelang_kernel(
-            source, compile_options, label
-        )
-
-
-class TileLangWrapperCodeGen(_TileLangCalls, NPUPythonWrapperCodeGen):
+class TileLangWrapperCodeGen(NPUPythonWrapperCodeGen):
     @classmethod
     def create(
         cls, is_subgraph, subgraph_name, parent_wrapper, partition_signatures=None
@@ -71,6 +52,24 @@ class TileLangWrapperCodeGen(_TileLangCalls, NPUPythonWrapperCodeGen):
                 "from tilelang_compile_npu.debug import dump_sources as _tlcn_dump_sources"
             )
             result.writeline(f"_tlcn_dump_sources({dump_dir!r}, __file__, globals())")
+
+    def generate_tilelang_call(
+        self, source, compile_options, nodes, operations, args, *, writer=None
+    ):
+        if writer is None:
+            writer = self
+        name = self.define_tilelang_kernel(
+            source, compile_options, "_".join(operations)
+        )
+        writer.writeline(f"# TileLang compute: {', '.join(operations)}")
+        details = ", ".join(
+            _format_fx_origin(node)
+            for node in aggregate_origins(nodes)
+            if node.op == "call_function"
+        )
+        if details:
+            writer.writeline(f"# TileLang FX origins: {details}")
+        writer.writeline(f"{name}({', '.join(args)})")
 
     def define_tilelang_kernel(self, source, compile_options, label):
         key, name, expression = kernel_definition(source, compile_options, label)

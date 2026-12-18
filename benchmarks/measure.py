@@ -75,7 +75,9 @@ def inductor_options(backend, compile_options=None, *, aclgraph=False):
             "tilelang_options": {"target": backend, "execution_backend": "tvm_ffi"},
         }
     if aclgraph:
-        options["triton.cudagraphs" if backend == "triton" else "npugraph_ex"] = True
+        options[
+            "triton.cudagraphs" if backend == "triton" else "tilelang_npugraph_ex"
+        ] = True
     # Keep the worker's backend and target authoritative.
     return {**(compile_options or {}), **options}
 

@@ -259,5 +259,10 @@ SUITE = Suite(
             (2e-5, 2e-6),
         ),
         "fp8-linear": Case("examples.linear:fp8_linear", fp8_linear_inputs, (0, 0)),
+        "custom-op": Case(
+            "examples.aclgraph:sine_relu",
+            normal_inputs((4096,), (4096,)),
+            FP32_TOLERANCE,
+        ),
     },
 )

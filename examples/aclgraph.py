@@ -8,6 +8,20 @@ import torch
 import tilelang_compile_npu as tlcn
 
 
+@torch.library.custom_op("tlcn_example::sine", mutates_args=())
+def _sine(x: torch.Tensor) -> torch.Tensor:
+    return x.sin()
+
+
+@_sine.register_fake
+def _(x):
+    return torch.empty_like(x)
+
+
+def sine_relu(x, bias):
+    return torch.relu(_sine(x * 0.5 + bias) + bias)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--target", choices=("ascend", "pto"), default="ascend")
@@ -17,30 +31,18 @@ def main():
     args = parser.parse_args()
     tlcn.install()
 
-    @torch.library.custom_op(
-        "tlcn_example::sine",
-        mutates_args=(),
-        device_types="npu",
-        tags=(torch.Tag.cudagraph_unsafe,) if args.split else (),
-    )
-    def sine(x: torch.Tensor) -> torch.Tensor:
-        return x.sin()
-
-    @sine.register_fake
-    def _(x):
-        return torch.empty_like(x)
-
-    def model(x, bias):
-        return torch.relu(sine(x * 0.5 + bias) + bias)
+    options = {
+        "npu_backend": "tilelang",
+        "tilelang_options": {"target": args.target},
+        "tilelang_npugraph_ex": True,
+    }
+    if args.split:
+        options["custom_should_partition_ops"] = ["tlcn_example::sine"]
 
     compiled = torch.compile(
-        model,
+        sine_relu,
         backend="inductor",
-        options={
-            "npu_backend": "tilelang",
-            "tilelang_options": {"target": args.target},
-            "npugraph_ex": True,
-        },
+        options=options,
         dynamic=False,
         fullgraph=True,
     )
@@ -61,13 +63,13 @@ def main():
             compiled(torch.randn_like(bias), bias)
         x = torch.randn_like(bias)
         saved = compiled(x, bias).clone()
-        expected = model(x, bias)
+        expected = sine_relu(x, bias)
         bias.add_(0.5)
         x = torch.randn_like(bias)
         with patch.object(torch.npu.NPUGraph, "replay", count_replay):
             result = compiled(x, bias)
         torch.testing.assert_close(saved, expected)
-        torch.testing.assert_close(result, model(x, bias))
+        torch.testing.assert_close(result, sine_relu(x, bias))
         assert calls == (2 if args.split else 1), calls
 
     print(f"PASS: target={args.target}, replays={calls}")

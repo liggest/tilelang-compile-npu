@@ -1,6 +1,6 @@
 # 样例模型基准
 
-[cases.py](cases.py) 复用 [examples/](../../examples/README.md) 中的 30 个模型函数，共 39 个测例。每个测例在四个后端使用相同的输入。
+[cases.py](cases.py) 复用 [examples/](../../examples/README.md) 中的 31 个模型函数，共 40 个测例。每个测例在各后端使用相同的输入。
 
 | 样例 | 测量内容 |
 | --- | --- |
@@ -13,6 +13,7 @@
 | [matmul](../../examples/matmul.py) | BF16 矩阵乘（K 为 64 或 257）、BF16 和 FP32 批量矩阵乘（K 为 63） |
 | [matmul_fusion](../../examples/matmul_fusion.py) | 矩阵乘与偏置、缩放、残差和激活的融合，含 addmm |
 | [linear](../../examples/linear.py) | RMS 缩放线性层和 FP8 权重线性层 |
+| [aclgraph](../../examples/aclgraph.py) | `custom-op` 在逐元素计算中调用自定义正弦算子 |
 
 从仓库根目录加载 [环境](../README.md) 后运行。
 

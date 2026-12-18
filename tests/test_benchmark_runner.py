@@ -326,6 +326,20 @@ def test_example_model_has_independent_benchmark_inputs_and_reproducible_seeds()
     assert not torch.equal(first, different)
 
 
+def test_custom_op_case_uses_the_aclgraph_example():
+    from examples.aclgraph import sine_relu
+
+    cases = load_cases(select_suites(("examples",), discover_suites()))
+    model, (x, bias) = cases["examples/custom-op"].build(
+        generator=torch.Generator().manual_seed(42), device="cpu"
+    )
+    assert model is sine_relu
+    assert x.shape == bias.shape == (4096,)
+    torch.testing.assert_close(
+        model(x, bias), torch.relu((x * 0.5 + bias).sin() + bias)
+    )
+
+
 def test_dlrm_cases_share_reproducible_inputs_and_preserve_cpu_rng():
     state = torch.random.get_rng_state()
     cases = load_cases(select_suites(("dlrm",), discover_suites()))

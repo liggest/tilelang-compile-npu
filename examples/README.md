@@ -13,17 +13,6 @@ python examples/minimal_add.py --target pto --numel 1025
 
 `--target` 默认为 `ascend`，也可选 `pto`。`--numel` 是输入长度，也支持不足一个 tile 的尾块。
 
-## ACLGraph 和 custom op
-
-[aclgraph.py](aclgraph.py) 在两个 TileLang 计算段之间调用一个自定义的 NPU 正弦算子。默认整段回放一次。`--split` 将自定义算子标为 `torch.Tag.cudagraph_unsafe`，由外层 wrapper 调用，两侧各回放一次。样例还演示了更新固定地址的 bias、替换普通输入、跨轮保存输出和在计时外检查回放次数。
-
-```bash
-python examples/aclgraph.py --target ascend
-python examples/aclgraph.py --target pto --split
-```
-
-[开关与使用限制](../README.md#aclgraph-回放)
-
 ## 逐元素计算、广播和掩码
 
 [pointwise.py](pointwise.py) 的 `affine` 用例计算 `relu((a - b) * scale + bias + 0.125)`，将标量 `scale` 和长度为 `width` 的偏置广播到形状为 `[2, 3, width]` 的输入上。`silu` 演示 SiLU 激活函数，`quick-gelu` 计算 `x * sigmoid(1.702 * x)`，`masked-sqrt` 对掩码选中的非负有限值求平方根，并返回有效位置的掩码。
@@ -137,3 +126,16 @@ python examples/embedding_bag.py --target pto --mode sum --dtype bfloat16 --widt
 python examples/linear.py --op rms-scaled-linear --target pto
 python examples/linear.py --op fp8-linear --target pto
 ```
+
+## ACLGraph 和 custom op
+
+在 `torch.compile` 的 `options` 中加入 `"tilelang_npugraph_ex": True`，或设置 `TLCN_NPUGRAPH_EX=1`，即可为 TileLang 后端开启 ACLGraph 回放。
+
+[aclgraph.py](aclgraph.py) 默认将自定义正弦算子与前后的计算一起回放。加上 `--split` 后，正弦算子在图外执行，前后两段分别回放。
+
+```bash
+python examples/aclgraph.py --target ascend
+python examples/aclgraph.py --target pto --split
+```
+
+回放可能复用输出存储。如需保留上一轮结果，请在下次调用前执行 `saved = output.clone()`。

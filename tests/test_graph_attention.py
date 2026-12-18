@@ -58,7 +58,7 @@ def test_sdpa_replays_on_new_inputs(monkeypatch):
         dynamic=False,
         options={
             "npu_backend": "tilelang",
-            "npugraph_ex": True,
+            "tilelang_npugraph_ex": True,
             "fx_graph_cache": False,
         },
     )

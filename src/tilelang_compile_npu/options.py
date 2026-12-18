@@ -1,7 +1,24 @@
-"""Resolve the TileLang ACLGraph shorthand before Inductor validates options."""
+"""Register TileLang options with TorchInductor."""
 
 import os
 from functools import wraps
+
+
+def register_options():
+    from torch._inductor import config
+    from torch.utils._config_module import Config, _ConfigEntry
+
+    # Store the dump default in Inductor's cache key as well as the explicit
+    # options so a cached wrapper honors a request to export sources.
+    defaults = {
+        "tilelang_options": {},
+        "tilelang_dump_dir": os.environ.get("TLCN_DUMP_DIR", ""),
+    }
+    for name, default in defaults.items():
+        config._config.setdefault(
+            name, _ConfigEntry(Config(default=default), name=name)
+        )
+    _register_graph_alias()
 
 
 def _graph_options(options):
@@ -13,13 +30,13 @@ def _graph_options(options):
         return options
 
     native = "triton.cudagraphs"
-    if "npugraph_ex" in options:
+    if "tilelang_npugraph_ex" in options:
         options = options.copy()
-        enabled = options.pop("npugraph_ex")
+        enabled = options.pop("tilelang_npugraph_ex")
         if not isinstance(enabled, bool):
-            raise TypeError("npugraph_ex must be a bool")
+            raise TypeError("tilelang_npugraph_ex must be a bool")
         if native in options and options[native] is not enabled:
-            raise ValueError("npugraph_ex and triton.cudagraphs must agree")
+            raise ValueError("tilelang_npugraph_ex and triton.cudagraphs must agree")
         options[native] = enabled
     elif native not in options and "TLCN_NPUGRAPH_EX" in os.environ:
         default = os.environ["TLCN_NPUGRAPH_EX"]
@@ -29,7 +46,7 @@ def _graph_options(options):
     return options
 
 
-def install_graph_options():
+def _register_graph_alias():
     """Keep the native option in compiler identity, cache keys and config scopes."""
     from torch import _TorchCompileInductorWrapper
 
@@ -40,7 +57,8 @@ def install_graph_options():
     @wraps(init)
     def init_with_graph_options(self, mode, options, *args, **kwargs):
         if mode in (None, "default") and (
-            (options and "npugraph_ex" in options) or "TLCN_NPUGRAPH_EX" in os.environ
+            (options and "tilelang_npugraph_ex" in options)
+            or "TLCN_NPUGRAPH_EX" in os.environ
         ):
             options = _graph_options(options or {})
         init(self, mode, options, *args, **kwargs)

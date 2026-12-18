@@ -337,6 +337,7 @@ def main(argv=None):
     )
     parser.add_argument(
         "--aclgraph",
+        "--npugraph_ex",
         action="store_true",
         help="Compare eager, npugraph_ex and three Inductor backends with ACLGraph replay",
     )

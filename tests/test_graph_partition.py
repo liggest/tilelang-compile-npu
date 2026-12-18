@@ -43,7 +43,7 @@ def test_graph_partition(target, unsafe, partition, graphs, tmp_path, monkeypatc
     # Exercise the public option with the default partition policy. Keep the
     # native, whole-graph path as a control for the unsafe operator.
     graph_options = (
-        {"npugraph_ex": True}
+        {"tilelang_npugraph_ex": True}
         if partition
         else {"triton.cudagraphs": True, "graph_partition": False}
     )
@@ -170,7 +170,7 @@ def test_partition_multi_output_custom_op(target, tmp_path):
             "npu_backend": "tilelang",
             "tilelang_options": {"target": target},
             "tilelang_dump_dir": str(tmp_path),
-            "npugraph_ex": True,
+            "tilelang_npugraph_ex": True,
             "custom_should_partition_ops": [name],
         },
     )

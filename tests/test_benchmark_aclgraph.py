@@ -22,10 +22,10 @@ def test_aclgraph_compile_options_keep_distinct_backends(monkeypatch):
         }
     for name in ("ascend", "pto", "triton"):
         options = measure.inductor_options(name)
-        assert "npugraph_ex" not in options
+        assert "tilelang_npugraph_ex" not in options
         assert "triton.cudagraphs" not in options
         kwargs = measure.compile_model(None, name, aclgraph=True)
-        key = "triton.cudagraphs" if name == "triton" else "npugraph_ex"
+        key = "triton.cudagraphs" if name == "triton" else "tilelang_npugraph_ex"
         assert kwargs["backend"] == "inductor"
         assert kwargs["options"] == {**options, key: True}
 
@@ -88,8 +88,9 @@ def test_graph_mode_rejects_kernel_profiler_flags(flag, capsys):
     assert "--aclgraph does not support" in capsys.readouterr().err
 
 
+@pytest.mark.parametrize("flag", ["--aclgraph", "--npugraph_ex"])
 def test_aclgraph_runner_checks_replay_without_profiling_or_overwriting(
-    monkeypatch, tmp_path
+    monkeypatch, tmp_path, flag
 ):
     monkeypatch.setenv("TLCN_NPUGRAPH_EX", "1")
     monkeypatch.setenv("TORCHINDUCTOR_NPU_BACKEND", "tilelang")
@@ -135,7 +136,7 @@ def test_aclgraph_runner_checks_replay_without_profiling_or_overwriting(
     monkeypatch.setattr(measure, "compile_model", compile_model)
     monkeypatch.setattr(run.subprocess, "run", worker)
     argv = [
-        "--aclgraph",
+        flag,
         "--suite",
         str(script),
         "--output-dir",
