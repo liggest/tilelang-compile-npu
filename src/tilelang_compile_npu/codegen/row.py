@@ -1,6 +1,6 @@
-"""Replay pointwise and reduction LoopBodies in order on a single UB row."""
+"""Replay pointwise and reduction LoopBodies on independent rows in UB."""
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from math import prod
 
 import sympy
@@ -9,7 +9,7 @@ from torch._inductor import ir
 from torch._inductor.codegen.common import KernelArgs
 from torch._inductor.ops_handler import WrapperHandler
 from torch._inductor.scheduler import SchedulerNode
-from torch._inductor.utils import IndentedBuffer
+from torch._inductor.utils import IndentedBuffer, ceildiv
 from torch._inductor.virtualized import V
 
 from .indexing import (
@@ -26,6 +26,7 @@ from .indexing import (
 from .ops import TileLangOpsHandler
 from .resources import LANES, UBAllocation, UBUsage, VFPressure, VFRegisterTrace
 
+MAX_BATCH_WIDTH = 256
 MAX_WIDTH = 4096
 MAX_UNROLL = 4
 OFFLINE_WIDE_UB_BYTES = 128 * 1024
@@ -58,6 +59,21 @@ class RowTile:
     def start(self):
         return self.row_slice.render_start()
 
+    @property
+    def invariant(self) -> bool:
+        # One logical input can supply both a fixed weight and a varying scalar.
+        return ROW not in self.row_slice.start.free_symbols
+
+    def address(self, *, batched=False, bindings=None) -> str:
+        """Bind a logical tile to its SIMD address after selecting the row batch."""
+        name = self.name if bindings is None else bindings.get(self.name, self.name)
+        index = "offset" if self.elements != 1 else "0"
+        if batched and not self.invariant:
+            # Private statistics occupy one padded register per row.
+            base = f"local_row * {self.allocation_size}"
+            index = f"{base} + offset" if self.elements != 1 else base
+        return f"{name}[{index}]"
+
 
 class RowPhase(WrapperHandler):
     """Add reduction protocol to the shared arithmetic handler for one LoopBody."""
@@ -87,9 +103,8 @@ class RowPhase(WrapperHandler):
         # both a row vector and a broadcast scalar in this phase.
         if read not in self.loaded:
             vector = read.elements != 1
-            index = "offset" if vector else "0"
             self.loaded[read] = self.ops.load_vector(
-                f"{read.name}[{index}]",
+                f"{{{read.name}}}",
                 read.buffer.dtype,
                 fp32_dist=None if vector else "BRC_B32",
                 broadcast=not vector,
@@ -102,7 +117,7 @@ class RowPhase(WrapperHandler):
         self.result = self.kernel.access(name, index, self.elements, output=True)
         value = self.ops.to_storage(value, self.result.buffer.dtype)
         self.lines.writeline(
-            self.ops.render_vector_store(f"{self.result.name}[offset]", value)
+            self.ops.render_vector_store(f"{{{self.result.name}}}", value)
         )
 
     def reduction(self, dtype, src_dtype, reduction_type, value):
@@ -131,7 +146,7 @@ class RowPhase(WrapperHandler):
             output=self.result,
             elements=self.elements,
             reduction_kind=self.reduction_kind,
-            body=self.lines.getvalue(),
+            body_template=self.lines.getvalue(),
             wait_for=wait_for,
             last_use=last_use,
             pressure=self.trace.pressure(),
@@ -145,7 +160,7 @@ class RowPhasePlan:
     output: RowTile
     elements: int
     reduction_kind: str | None
-    body: str = field(repr=False)
+    body_template: str = field(repr=False)
     wait_for: tuple[int, ...]  # Producer VF scopes that must have completed.
     last_use: int  # Inclusive. The GM writeback follows the final VF scope.
     pressure: VFPressure
@@ -164,10 +179,22 @@ class RowPhasePlan:
             self.chunks, reduction=self.reduction_kind is not None
         )
 
-    def render(self, source):
-        with source.indent():
+    @property
+    def reduction_ops(self):
+        return REDUCTIONS[self.reduction_kind]
+
+    def render(self, source, *, batched=False, bindings=None):
+        addresses = {
+            tile.name: tile.address(batched=batched, bindings=bindings)
+            for tile in (*self.inputs, self.output)
+        }
+        source.writeline("with T.SimdVF():")
+        if batched:
+            with source.indent():
+                source.writeline("for local_row in T.serial(valid_rows):")
+        with source.indent(2 if batched else 1):
             if self.reduction_kind:
-                identity, _, _ = REDUCTIONS[self.reduction_kind]
+                identity, _, finish = self.reduction_ops
                 source.writeline("full_mask = T.simd.pset(32)")
                 source.writeline(
                     f'identity = T.simd.vdup({identity}, "float32", full_mask)'
@@ -181,12 +208,12 @@ class RowPhasePlan:
                 source.writeline(
                     f"mask = T.simd.update_mask(T.min({LANES}, {self.elements} - offset), 32)"
                 )
-                source.splice(self.body)
+                source.splice(self.body_template.format_map(addresses))
             if self.reduction_kind:
-                _, _, finish = REDUCTIONS[self.reduction_kind]
+                dest = addresses[self.output.name]
                 source.writeline(f"total = T.simd.{finish}(accumulator, full_mask)")
                 source.writeline("out_mask = T.simd.update_mask(1, 32)")
-                source.writeline(f"T.simd.vsts({self.output.name}[0], total, out_mask)")
+                source.writeline(f"T.simd.vsts({dest}, total, out_mask)")
 
 
 def generate_node_schedule(phases: list[RowPhase], outputs) -> tuple[RowPhasePlan, ...]:
@@ -224,6 +251,8 @@ class RowPlan:
     input_tiles: tuple[RowTile, ...]
     phases: tuple[RowPhasePlan, ...]
     ub: UBUsage
+    tile_rows: int = 1
+    bindings: tuple[tuple[str, str], ...] = ()
 
     @property
     def output_tiles(self) -> tuple[RowTile, ...]:
@@ -243,9 +272,82 @@ class RowPlan:
             tile in shared and tile.elements == self.width for tile in self.input_tiles
         )
 
+    def fit(self, capacity: int | None) -> "RowPlan":
+        """Prefer whole rows, reusing disjoint private tiles only under pressure."""
+        if capacity is None:
+            if self.width <= MAX_BATCH_WIDTH:
+                return self
+            capacity = OFFLINE_WIDE_UB_BYTES
+
+        whole = self
+        if self.ub.total_bytes > capacity:
+            whole = self._reuse_private_tiles()
+            whole.ub.check(capacity)
+        return whole._batch_rows(capacity)
+
+    def _reuse_private_tiles(self) -> "RowPlan":
+        """Share a physical allocation only across disjoint private VF lifetimes."""
+        slots = {}
+        bindings = {}
+        for index, phase in enumerate(self.phases):
+            tile = phase.output
+            if tile.buffer.name not in self.local_values:
+                continue
+            key = tile.buffer.dtype, tile.allocation_size
+            pool = slots.setdefault(key, {})
+            # Inputs and results of the same VF overlap, including the last read.
+            name = next((n for n, last in pool.items() if last < index), tile.name)
+            if name != tile.name:
+                bindings[tile.name] = name
+            pool[name] = phase.last_use
+        if not bindings:
+            return self
+        ub = UBUsage(tuple(a for a in self.ub.allocations if a.name not in bindings))
+        return replace(self, ub=ub, bindings=tuple(bindings.items()))
+
+    def _batch_rows(self, capacity: int) -> "RowPlan":
+        if (
+            self.rows < 2 * self.blocks
+            or self.width > MAX_BATCH_WIDTH
+            or self.width % LANES
+        ):
+            return self
+        # Each GM copy must cover consecutive, unpadded rows. A fixed weight
+        # and a varying scalar may come from different slices of one input.
+        resident = {t.name for t in self.input_tiles if t.invariant}
+        for tile in (*self.input_tiles, *self.output_tiles):
+            if tile.name not in resident and (
+                tile.elements != self.width or tile.row_slice.start != ROW * self.width
+            ):
+                return self
+
+        allocations = self.ub.allocations
+        fixed = sum(a.bytes for a in allocations if a.name in resident)
+        per_row = self.ub.total_bytes - fixed
+        limit = (capacity - fixed) // per_row
+        if limit < 2:
+            return self
+
+        # Minimize DMA rounds, then use the smallest batch with that round count.
+        rounds = ceildiv(self.rounds, limit)
+        rows = ceildiv(self.rounds, rounds)
+        ub = UBUsage(
+            tuple(
+                a if a.name in resident else replace(a, elements=a.elements * rows)
+                for a in allocations
+            )
+        )
+        return replace(
+            self,
+            tile_rows=rows,
+            blocks=min(self.blocks, ceildiv(self.rows, rows)),
+            rounds=rounds,
+            ub=ub,
+        )
+
 
 class TileLangRowKernel:
-    """One block at a time owns a row and all intermediate buffers for that row."""
+    """Keep all phases of each row on one core."""
 
     def __init__(
         self,
@@ -339,25 +441,22 @@ class TileLangRowKernel:
 
     def plan(self) -> RowPlan:
         if self._plan is None:
-            self._replay()
+            # A rejected selection may be queried again on the same kernel.
+            if not self.phases:
+                self._replay()
             blocks = min(self.rows, self.max_blocks)
-            self._plan = RowPlan(
+            base = RowPlan(
                 rows=self.rows,
                 width=self.width,
                 blocks=blocks,
-                rounds=(self.rows + blocks - 1) // blocks,
+                rounds=ceildiv(self.rows, blocks),
                 inputs=tuple(self.inputs),
                 local_values=frozenset(self.removed_buffers),
                 input_tiles=tuple(self.input_tiles.values()),
                 phases=self.phases,
                 ub=UBUsage(tuple(self.allocations)),
             )
-        capacity = self.ub_capacity_bytes
-        # Keep the established short-row path unchanged for offline codegen.
-        # A reported capacity already accounts for the device reservations.
-        if capacity is None and self._plan.width > 256:
-            capacity = OFFLINE_WIDE_UB_BYTES
-        self._plan.ub.check(capacity)
+            self._plan = base.fit(self.ub_capacity_bytes)
         return self._plan
 
     def _replay(self):
@@ -456,27 +555,48 @@ class TileLangRowKernel:
                         f"{tile.name} = T.alloc_shared(({tile.elements},), "
                         f'"{TILE_DTYPES[tile.dtype]}")'
                     )
+                self._load_inputs(source, plan, invariant=True)
                 source.writeline(f"for iteration in T.serial({plan.rounds}):")
                 with source.indent():
-                    source.writeline(f"row = iteration * {plan.blocks} + bx")
+                    first = f"iteration * {plan.blocks} + bx"
+                    if plan.tile_rows > 1:
+                        first = f"({first}) * {plan.tile_rows}"
+                    source.writeline(f"row = {first}")
                     source.writeline(f"if row < {plan.rows}:")
                     with source.indent():
                         self._render_row(source, plan)
         return source.getvalue()
 
-    def _render_row(self, source, plan):
+    def _load_inputs(self, source, plan, *, invariant):
         for read in plan.input_tiles:
+            if read.invariant != invariant:
+                continue
             param = self.inputs[read.buffer.name]
+            size = read.elements
+            if not invariant and plan.tile_rows > 1:
+                size = f"{size} * valid_rows"
             source.writeline(
-                f"T.copy({param}_flat[{read.start}:{read.start} + {read.elements}], "
-                f"{read.name}[:{read.elements}])"
+                f"T.copy({param}_flat[{read.start}:{read.start} + {size}], "
+                f"{read.name}[:{size}])"
             )
+
+    def _render_row(self, source, plan):
+        bindings = dict(plan.bindings)
+        batched = plan.tile_rows > 1
+        if batched:
+            if plan.rows % plan.tile_rows:
+                source.writeline(
+                    f"valid_rows = T.min({plan.tile_rows}, {plan.rows} - row)"
+                )
+            else:
+                source.writeline(f"valid_rows = {plan.tile_rows}")
+        self._load_inputs(source, plan, invariant=False)
         for phase in plan.phases:
-            source.writeline("with T.SimdVF():")
-            phase.render(source)
+            phase.render(source, batched=batched, bindings=bindings)
         for write in plan.output_tiles:
             param = self.outputs[write.buffer.name]
+            size = f"{write.elements} * valid_rows" if batched else write.elements
             source.writeline(
-                f"T.copy({write.name}[:{write.elements}], "
-                f"{param}_flat[{write.start}:{write.start} + {write.elements}])"
+                f"T.copy({write.name}[:{size}], "
+                f"{param}_flat[{write.start}:{write.start} + {size}])"
             )

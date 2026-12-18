@@ -168,7 +168,8 @@ def test_multiphase_row_rejects_over_budget_without_publishing_private_values():
 
     with row_kernels(softmax, realize=True) as (graph, make_kernel):
         expected = (4 * 128 + 2 * 64) * 4
-        for budget in (1, expected - 1):
+        minimum = expected - 64 * 4  # Reuse one private statistic.
+        for budget in (1, minimum - 1):
             rejected = make_kernel(ub_capacity_bytes=budget)
             with pytest.raises(UBBudgetExceeded):
                 rejected.plan()
@@ -190,6 +191,18 @@ def test_multiphase_row_rejects_over_budget_without_publishing_private_values():
         assert plan.local_values == {p.output.buffer.name for p in plan.phases[:-1]}
         assert plan.outputs == (plan.phases[-1].output.buffer.name,)
         assert kernel.codegen() == make_kernel().codegen()
+
+        # The private maximum dies before the sum. The two vector producers
+        # overlap within a VF, and the final GM output stays live to writeback.
+        tight = make_kernel(ub_capacity_bytes=expected - 1)
+        reused = tight.plan()
+        maximum, _, _, total, _ = reused.phases
+        assert reused.bindings == ((total.output.name, maximum.output.name),)
+        assert reused.ub.total_bytes == expected - 64 * 4
+        source = tight.codegen()
+        assert source.count("T.alloc_shared(") == 5
+        assert total.output.name not in source
+        assert source.count(f"T.simd.vsts({maximum.output.name}[0], total,") == 2
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
