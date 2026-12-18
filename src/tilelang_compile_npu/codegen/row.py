@@ -25,9 +25,10 @@ from .indexing import (
 )
 from .ops import TileLangOpsHandler
 from .resources import LANES, UBAllocation, UBUsage, VFPressure, VFRegisterTrace
+from .row_segments import RowSegments, plan_segments, reduction_scans, render_segments
 
 MAX_BATCH_WIDTH = 256
-MAX_WIDTH = 4096
+MAX_WIDTH = 4096  # Wider rows require the single-input FP32 scan contract.
 MAX_UNROLL = 4
 OFFLINE_WIDE_UB_BYTES = 128 * 1024
 REDUCTIONS = {
@@ -183,7 +184,7 @@ class RowPhasePlan:
     def reduction_ops(self):
         return REDUCTIONS[self.reduction_kind]
 
-    def render(self, source, *, batched=False, bindings=None):
+    def render(self, source, *, batched=False, bindings=None, segmented=False):
         addresses = {
             tile.name: tile.address(batched=batched, bindings=bindings)
             for tile in (*self.inputs, self.output)
@@ -200,17 +201,27 @@ class RowPhasePlan:
                     f'identity = T.simd.vdup({identity}, "float32", full_mask)'
                 )
                 source.writeline('accumulator = T.simd.alloc_var("float32")')
-                source.writeline("accumulator = identity")
-            loop = "unroll" if self.unroll else "serial"
-            source.writeline(f"for chunk in T.{loop}({self.chunks}):")
+                # Segment scans carry all lanes between VFs. Horizontally
+                # reducing each segment here would reorder the additions.
+                initial = (
+                    f"T.simd.vld({self.output.name}[0])" if segmented else "identity"
+                )
+                source.writeline(f"accumulator = {initial}")
+            loop = "unroll" if not segmented and self.unroll else "serial"
+            chunks = f"T.ceildiv(valid, {LANES})" if segmented else self.chunks
+            extent = "valid" if segmented else self.elements
+            source.writeline(f"for chunk in T.{loop}({chunks}):")
             with source.indent():
                 source.writeline(f"offset = chunk * {LANES}")
                 source.writeline(
-                    f"mask = T.simd.update_mask(T.min({LANES}, {self.elements} - offset), 32)"
+                    f"mask = T.simd.update_mask(T.min({LANES}, {extent} - offset), 32)"
                 )
                 source.splice(self.body_template.format_map(addresses))
             if self.reduction_kind:
                 dest = addresses[self.output.name]
+                if segmented:
+                    source.writeline(f"T.simd.vsts({dest}, accumulator, full_mask)")
+                    return
                 source.writeline(f"total = T.simd.{finish}(accumulator, full_mask)")
                 source.writeline("out_mask = T.simd.update_mask(1, 32)")
                 source.writeline(f"T.simd.vsts({dest}, total, out_mask)")
@@ -253,6 +264,7 @@ class RowPlan:
     ub: UBUsage
     tile_rows: int = 1
     bindings: tuple[tuple[str, str], ...] = ()
+    segments: RowSegments | None = None
 
     @property
     def output_tiles(self) -> tuple[RowTile, ...]:
@@ -280,8 +292,22 @@ class RowPlan:
             capacity = OFFLINE_WIDE_UB_BYTES
 
         whole = self
-        if self.ub.total_bytes > capacity:
+        over = self.ub.total_bytes > capacity
+        if over:
             whole = self._reuse_private_tiles()
+            over = whole.ub.total_bytes > capacity
+        # Beyond the original general-purpose range, retain the same input,
+        # precision and dependency requirements for both execution paths.
+        if self.width > MAX_WIDTH or over:
+            scans = reduction_scans(self)
+            if self.width > MAX_WIDTH and not scans:
+                raise NotImplementedError(
+                    "TileLang wide reductions require a single dense FP32 row "
+                    "and at most two dependent reductions"
+                )
+            if over and scans and self.width > LANES:
+                # Each scan has its own lifetimes. Use the original logical tiles.
+                return plan_segments(self, scans, capacity)
             whole.ub.check(capacity)
         return whole._batch_rows(capacity)
 
@@ -347,7 +373,7 @@ class RowPlan:
 
 
 class TileLangRowKernel:
-    """Keep all phases of each row on one core."""
+    """Keep all phases of each row on one core, including any segment scans."""
 
     def __init__(
         self,
@@ -389,6 +415,8 @@ class TileLangRowKernel:
                 name, static_shape(ir_buffer, dtypes=SIMD_DTYPES), ir_buffer.get_dtype()
             )
         numel = prod(buffer.shape)
+        if numel > torch.iinfo(torch.int32).max:
+            raise NotImplementedError("TileLang row views require int32 indices")
         row_slice = plan_row_slice(graph.sizevars, index, self.rows, elements, numel)
         if row_slice is None:
             raise NotImplementedError(
@@ -484,10 +512,11 @@ class TileLangRowKernel:
             not isinstance(rows, (int, sympy.Integer))
             or not isinstance(width, (int, sympy.Integer))
             or rows < 1
-            or not 2 <= width <= MAX_WIDTH
+            or width < 2
+            or rows * width > torch.iinfo(torch.int32).max
         ):
             raise NotImplementedError(
-                f"TileLang row reduction requires static rows and width 2..{MAX_WIDTH}"
+                "TileLang row reduction requires static rows, width >= 2 and int32 indices"
             )
         self.rows, self.width = int(rows), int(width)
         self.row = ROW if rows > 1 else 0
@@ -555,7 +584,8 @@ class TileLangRowKernel:
                         f"{tile.name} = T.alloc_shared(({tile.elements},), "
                         f'"{TILE_DTYPES[tile.dtype]}")'
                     )
-                self._load_inputs(source, plan, invariant=True)
+                if plan.segments is None:
+                    self._load_inputs(source, plan, invariant=True)
                 source.writeline(f"for iteration in T.serial({plan.rounds}):")
                 with source.indent():
                     first = f"iteration * {plan.blocks} + bx"
@@ -581,6 +611,9 @@ class TileLangRowKernel:
             )
 
     def _render_row(self, source, plan):
+        if plan.segments is not None:
+            render_segments(source, plan, self.inputs, self.outputs)
+            return
         bindings = dict(plan.bindings)
         batched = plan.tile_rows > 1
         if batched:

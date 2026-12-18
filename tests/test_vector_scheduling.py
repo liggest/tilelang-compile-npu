@@ -81,7 +81,7 @@ def test_limits_are_per_device_and_per_compile():
     "fn, shape, required",
     [
         pytest.param(lambda x, y, z: (x + y) * z, (64,), 1024, id="pointwise"),
-        pytest.param(lambda x, y, z: (x * x).sum(-1), (13, 65), 1280, id="row"),
+        pytest.param(lambda x, y, z: (x * x).sum(-1), (13, 65), 768, id="row"),
     ],
 )
 def test_vertical_candidate_and_emission_use_the_same_budget(fn, shape, required):

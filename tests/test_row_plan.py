@@ -168,7 +168,7 @@ def test_multiphase_row_rejects_over_budget_without_publishing_private_values():
 
     with row_kernels(softmax, realize=True) as (graph, make_kernel):
         expected = (4 * 128 + 2 * 64) * 4
-        minimum = expected - 64 * 4  # Reuse one private statistic.
+        minimum = 6 * 64 * 4  # One register per logical tile in a segment scan.
         for budget in (1, minimum - 1):
             rejected = make_kernel(ub_capacity_bytes=budget)
             with pytest.raises(UBBudgetExceeded):
@@ -198,11 +198,13 @@ def test_multiphase_row_rejects_over_budget_without_publishing_private_values():
         reused = tight.plan()
         maximum, _, _, total, _ = reused.phases
         assert reused.bindings == ((total.output.name, maximum.output.name),)
+        assert reused.segments is None
         assert reused.ub.total_bytes == expected - 64 * 4
         source = tight.codegen()
         assert source.count("T.alloc_shared(") == 5
         assert total.output.name not in source
         assert source.count(f"T.simd.vsts({maximum.output.name}[0], total,") == 2
+        assert make_kernel(ub_capacity_bytes=minimum).plan().segments.width == 64
 
 
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
@@ -238,10 +240,14 @@ def test_wide_row_charges_aligned_input_and_scalar_output():
         source = kernel.codegen()
         assert 'tile0 = T.alloc_shared((320,), "float32")' in source
         assert 'tile1 = T.alloc_shared((64,), "float32")' in source
+        assert plan.segments is None
         with pytest.raises(UBBudgetExceeded, match="1536 UB bytes.*1535 bytes"):
-            TileLangRowKernel(
-                scheduler.nodes, max_blocks=8, ub_capacity_bytes=1535
-            ).plan()
+            plan.ub.check(1535)
+        segmented = TileLangRowKernel(
+            scheduler.nodes, max_blocks=8, ub_capacity_bytes=1535
+        ).plan()
+        assert segmented.segments.width == 256
+        assert segmented.ub.total_bytes == 1280
 
 
 def test_unknown_capacity_limits_only_new_wide_rows(monkeypatch):

@@ -19,7 +19,7 @@ import tilelang_compile_npu as tlcn
 from tilelang_compile_npu.codegen.row import TileLangRowKernel
 
 
-def emit(fn, x, *, max_blocks=8):
+def emit(fn, x, *, max_blocks=8, capacity=None):
     gm = make_fx(fn, tracing_mode="fake", decomposition_table=select_decomp_table())(x)
     graph = GraphLowering(gm, [x], is_inference=True)
     with (
@@ -32,7 +32,9 @@ def emit(fn, x, *, max_blocks=8):
         graph._update_scheduler()
         (node,) = graph.scheduler.nodes
         assert isinstance(node, SchedulerNode)
-        kernel = TileLangRowKernel([node], max_blocks=max_blocks)
+        kernel = TileLangRowKernel(
+            [node], max_blocks=max_blocks, ub_capacity_bytes=capacity
+        )
         return kernel.codegen(), kernel.call_args, graph
 
 
@@ -177,7 +179,11 @@ def test_rank_four_abs_amax_replays_contiguous_rows(input_shape):
         (lambda x: x.sum(0), torch.empty((13, 129)), "same-row dense accesses"),
         (lambda x: x.prod(-1), torch.empty((13, 129)), "sum, max or min by row"),
         (sum_rows, torch.empty((13, 129), dtype=torch.float16), "requires an FP32 sum"),
-        (sum_rows, torch.empty((13, 4097)), "width 2..4096"),
+        (
+            lambda x: x.float().sum(-1),
+            torch.empty((13, 4097), dtype=torch.float16),
+            "single dense FP32 row",
+        ),
     ],
 )
 def test_unsupported_reduction_layout_or_kind_is_rejected(fn, x, message):
