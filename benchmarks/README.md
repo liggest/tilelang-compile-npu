@@ -37,7 +37,7 @@ python -m benchmarks.run --suite pointwise --suite residual --device 0
 
 **Kernel 耗时总和（µs/次）。** 再预热 3 次，然后打开 profiler，默认记录 10 次模型调用。`kernel_details.csv` 中每条计算任务都贡献一次自己的 `Duration(us)`。同名 kernel 发射多次时，每条记录都会加进去。比如一次 forward 运行两次 A、一次 B，采集 10 次 forward 就会统计 20 次 A 和 10 次 B 的设备耗时，最后把总和除以 10，得到单次 forward 的平均 kernel 耗时总和。统计覆盖 AI Core、Vector Core、AI CPU 和 MIX 计算任务。时间上发生重叠的任务也分别计入。端到端耗时另行反映 Host 开销、同步等待和设备空档。
 
-脚本校验 trace 中的模型调用次数，并在有 CANN Runtime kernel 提交事件时核对设备任务数。采集不完整会单独重采 profiler，最多重采两次。端到端的原始样本始终保留。
+脚本校验 trace 中的模型调用次数。常规模式核对 CANN Runtime 的 kernel 提交数和设备任务数，图回放则逐次核对回放次数和计算任务。采集不完整会单独重采 profiler，最多重采两次。端到端的原始样本始终保留。
 
 可用 `--warmup-ms`、`--samples` 和 `--profile-calls` 调整测量参数。同一组性能对比使用同一张卡和相同的参数。
 
@@ -75,10 +75,10 @@ python -m benchmarks.run --suite pointwise --case add_relu_n1024 \
 使用 `--aclgraph`（别名 `--npugraph_ex`）比较 eager、独立的 `npugraph_ex` 后端，以及开启回放的 Triton-Ascend、TileLang Ascend 和 TileLang PTO。
 
 ```bash
-python -m benchmarks.run --aclgraph --case custom-op
+python -m benchmarks.run --npugraph_ex --case custom-op --op-analysis
 ```
 
-报告列出调用返回前的 Host 耗时、同步后的端到端耗时和每次调用的回放次数。此模式不采集 profiler 数据。
+除端到端耗时和 Kernel 耗时总和外，报告还列出调用返回前的 Host 耗时和每次调用的回放次数。支持同样的 `--profile-calls`、`--trace` 和 `--op-analysis`。图输入拷贝占用的计算核计入总耗时，在算子分析中单列。
 
 ## 新增测例和套件
 

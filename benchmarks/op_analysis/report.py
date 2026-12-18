@@ -10,7 +10,13 @@ from benchmarks.run import write_json
 from .correlate import load_profile
 from .metrics import UNITS, compare
 
-LABELS = {"eager": "Eager", "triton": "Triton", "ascend": "Ascend", "pto": "PTO"}
+LABELS = {
+    "eager": "Eager",
+    "npugraph_ex": "npugraph_ex",
+    "triton": "Triton",
+    "ascend": "Ascend",
+    "pto": "PTO",
+}
 
 
 def analyze(directory):
@@ -23,7 +29,10 @@ def analyze(directory):
         for backend in report["runs"]:
             path = directory / "artifacts" / case / backend / "op_analysis"
             worker_error = report["op_analysis"]["worker_errors"].get(backend)
-            runs[backend] = load_profile(path, report["profile_calls"], worker_error)
+            replays = report["runs"][backend]["cases"][case].get("replays_per_call")
+            runs[backend] = load_profile(
+                path, report["profile_calls"], worker_error, replays=replays
+            )
         data = analysis["cases"][case] = compare(runs)
         data["totals"] = totals(report, case, runs)
     write_json(directory / "op_analysis.json", analysis)
@@ -181,6 +190,11 @@ def coverage_table(case, data, *, include_artifacts):
             links = " · ".join(f"[{labels[f]}]({path}/{f})" for f in run["artifacts"])
             row += f" {links or '—'} |"
         lines.append(row)
+        staging = run["sites"].get("graph_input")
+        if staging and staging["task_ids"]:
+            issues.append(
+                f"- {LABELS[b]} · 图输入拷贝 {staging['us']:.3f} µs/次，计入总耗时，单独统计。"
+            )
         if c["unmatched_ids"]:
             issues.append(
                 f"- {LABELS[b]} · 未匹配 {len(c['unmatched_ids'])} 条任务，合计 {c['unmatched_us']:.3f} µs（全部采集轮次）"

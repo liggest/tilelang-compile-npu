@@ -2,6 +2,7 @@
 
 import json
 import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -79,22 +80,103 @@ def test_graph_samples_split_host_and_synchronization(monkeypatch):
     assert result["end_to_end_us"] == {"median": 6.5, "samples": [4, 9]}
 
 
-@pytest.mark.parametrize(
-    "flag", [["--trace"], ["--op-analysis"], ["--profile-calls", "5"]]
-)
-def test_graph_mode_rejects_kernel_profiler_flags(flag, capsys):
-    with pytest.raises(SystemExit, match="2"):
-        run.main(["--aclgraph", *flag])
-    assert "--aclgraph does not support" in capsys.readouterr().err
+def test_replay_profile_checks_each_synchronized_forward(tmp_path):
+    trace = tmp_path / "trace_view.json"
+    csv = tmp_path / "kernel_details.csv"
+
+    def event(name, ts, **args):
+        return {"ph": "X", "name": name, "ts": ts, "args": args}
+
+    events = [
+        event("benchmark.boundary", ts, **{"Task Id": i})
+        for i, ts in enumerate((0, 100, 200))
+    ]
+    for start in (0, 100):
+        # The CPU and device tracks need not be synchronized.
+        events.append(event("benchmark.forward", start + 500))
+        events.append(event("Runtime@LaunchKernelV2", start + 501))
+        for i in (1, 2):
+            events.append(event("MODEL_EXECUTE", start + 10 * i, **{"Model Id": i}))
+        for offset, model in ((5, 4294967295), (11, 1), (21, 2)):
+            events.append(
+                event(
+                    "kernel",
+                    start + offset,
+                    **{"Task Type": "AI_VECTOR_CORE", "Model Id": model},
+                )
+            )
+    trace.write_text(json.dumps(events))
+    rows = "Name,Accelerator Core,Start Time(us),Duration(us)\n" + "".join(
+        f"{name},AI_VECTOR_CORE,{start + offset},1\n"
+        for start in (0, 100)
+        for offset, name in [(5, "copy"), (11, "first"), (21, "second")]
+    )
+    csv.write_text(rows)
+
+    def validate():
+        return measure.validate_trace(trace, 2, 6, replays=2, csv_path=csv)
+
+    assert validate() == 2
+    csv.write_text(rows.replace("121,1", "22,1"))
+    with pytest.raises(measure.IncompleteProfileError, match="device events"):
+        validate()
+    csv.write_text(rows)
+    events[-1]["args"]["Model Id"] = 4294967295
+    trace.write_text(json.dumps(events))
+    with pytest.raises(measure.IncompleteProfileError, match="Missing device kernels"):
+        validate()
+    events.pop(-4)
+    trace.write_text(json.dumps(events))
+    with pytest.raises(measure.IncompleteProfileError, match="MODEL_EXECUTE"):
+        validate()
+
+
+def test_profile_retry_recaptures_and_excludes_warmup(monkeypatch, tmp_path):
+    attempts = []
+
+    def capture(compiled, inputs, calls, directory, metrics, *, replay, capture_warmup):
+        attempts.append((compiled, capture_warmup))
+        assert replay
+        if not capture_warmup:
+            raise measure.IncompleteProfileError("graph tasks missing")
+        path = Path(directory) / "session/ASCEND_PROFILER_OUTPUT"
+        path.mkdir(parents=True)
+        events = [
+            ("Runtime@LaunchKernel", 2, {}),
+            ("benchmark.boundary", 10, {"Task Id": 1}),
+            ("benchmark.forward", 11, {}),
+            ("MODEL_EXECUTE", 12, {"Model Id": 1}),
+            ("add", 13, {"Task Type": "AI_VECTOR_CORE", "Model Id": 1}),
+            ("benchmark.boundary", 20, {"Task Id": 2}),
+        ]
+        (path / "trace_view.json").write_text(
+            json.dumps(
+                [dict(ph="X", name=name, ts=ts, args=args) for name, ts, args in events]
+            )
+        )
+        (path / "kernel_details.csv").write_text(
+            "Name,Accelerator Core,Start Time(us),Duration(us)\n"
+            "warmup,AI_VECTOR_CORE,3,100\n"
+            "add,AI_VECTOR_CORE,13,2\n"
+        )
+
+    monkeypatch.setattr(measure, "capture_profile", capture)
+    monkeypatch.setattr(torch._dynamo, "reset", lambda: None)
+    artifacts = tmp_path / "artifacts"
+    result = measure.profile_kernels("old", (), 1, artifacts, True, 1, lambda: "fresh")
+    assert attempts == [("old", False), ("fresh", True)]
+    assert result["recaptured"] and result["sum_per_call_us"] == 2
+    assert result["runtime_launches"] == 0
+    assert "warmup" not in (artifacts / "kernel_details.csv").read_text()
 
 
 @pytest.mark.parametrize("flag", ["--aclgraph", "--npugraph_ex"])
-def test_aclgraph_runner_checks_replay_without_profiling_or_overwriting(
+def test_aclgraph_runner_profiles_replay_without_overwriting(
     monkeypatch, tmp_path, flag
 ):
     monkeypatch.setenv("TLCN_NPUGRAPH_EX", "1")
     monkeypatch.setenv("TORCHINDUCTOR_NPU_BACKEND", "tilelang")
-    monkeypatch.setattr(run.shutil, "which", lambda _: None)
+    monkeypatch.setattr(run.shutil, "which", lambda _: "/bin/msprof")
     monkeypatch.setattr(torch, "set_num_threads", lambda _: None)
     monkeypatch.setattr(torch, "set_num_interop_threads", lambda _: None)
     monkeypatch.setattr(torch.npu, "set_device", lambda _: None)
@@ -104,7 +186,14 @@ def test_aclgraph_runner_checks_replay_without_profiling_or_overwriting(
     monkeypatch.setattr(measure, "prepare_triton", lambda: False)
     monkeypatch.setattr(measure, "package_versions", lambda _: {})
     monkeypatch.setattr(tlcn, "install", lambda: None)
-    monkeypatch.setattr(measure, "profile_kernels", lambda *_: pytest.fail("profile"))
+
+    def profile(compiled, inputs, calls, artifacts, trace, replays, rebuild):
+        assert bool(rebuild) == bool(replays)
+        assert trace and calls == 5
+        assert replays == (0 if artifacts.name == "eager" else 2)
+        return {"sum_per_call_us": 2.0 if replays else 4.0}
+
+    monkeypatch.setattr(measure, "profile_kernels", profile)
     script = tmp_path / "case.py"
     script.write_text(
         "import torch\n"
@@ -143,6 +232,9 @@ def test_aclgraph_runner_checks_replay_without_profiling_or_overwriting(
         str(tmp_path),
         "--samples",
         "2",
+        "--profile-calls",
+        "5",
+        "--trace",
         "--warmup-ms",
         "1",
     ]
@@ -157,9 +249,11 @@ def test_aclgraph_runner_checks_replay_without_profiling_or_overwriting(
         assert len(result["host_us"]["samples"]) == 2
         assert len(result["end_to_end_us"]["samples"]) == 2
         assert result["replays_per_call"] == (0 if name == "eager" else 2)
-        assert "kernel_csv" not in result
+        assert result["kernel_csv"].endswith(f"{name}/kernel_details.csv")
+        assert result["trace"].endswith(f"{name}/trace_view.json")
     markdown = (tmp_path / "report.md").read_text()
-    assert "Kernel sum" not in markdown
+    assert report["profile_calls"] == 5
+    assert "Kernel sum" in markdown and "2.000 | 2.00×" in markdown
     assert "Host median" in markdown
     assert "Replays/call" in markdown
     assert "torch.compile / npugraph_ex" in markdown

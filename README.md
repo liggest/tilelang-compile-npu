@@ -121,7 +121,7 @@ python -m pytest -q -m npu
 - 支持在静态推理中使用 [ACLGraph 回放](examples/README.md#aclgraph-和-custom-op)。
 - 使用 TileLang 0.1.16 的 `pto` target 时，部分 `mm` 和 `bmm` 在以 FP32 累加并直接输出 FP16 时会编译失败。BF16 输出不受此限制。见 [TileLang #4132](https://github.com/tile-ai/tilelang/issues/4132)。
 - 当前范围限于静态推理。任意广播、通用非连续布局、其它 dtype 和更通用的归约在编译时可能报告不支持。
-- 跨设备输入和其它 TileLang 调用方式尚未验证。接入使用了 PyTorch/torch_npu 的内部接口，升级这些依赖后需要重新验证。
+- 真机测试使用单张 NPU 和 `execution_backend="tvm_ffi"`。后端注册和代码生成依赖 PyTorch 与 torch_npu 的内部接口，升级后需复测。
 
 性能数据和测试命令见 [benchmarks/README.md](benchmarks/README.md)。
 

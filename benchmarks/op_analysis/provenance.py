@@ -104,9 +104,10 @@ def instrument(method, sites, nodes):
         members = V.graph.scheduler.current_node.get_nodes()
         site = str(len(sites))
         sites[site] = {"kind": method.__name__, **call_metadata(members, nodes)}
-        wrapper.writeline(Scope(site))
+        writer = kwargs.get("writer", wrapper)
+        writer.writeline(Scope(site))
         result = method(wrapper, *args, **kwargs)
-        wrapper.writeline(Scope())
+        writer.writeline(Scope())
         return result
 
     return emit
@@ -114,7 +115,10 @@ def instrument(method, sites, nodes):
 
 @contextmanager
 def marked_calls(backend, metadata):
-    from torch_npu._inductor.codegen.wrapper import NPUPythonWrapperCodeGen
+    from torch_npu._inductor.codegen.wrapper import (
+        NPUPythonWrapperCodeGen,
+        NPUSubgraphPythonWrapperCodegen,
+    )
 
     with ExitStack() as stack:
 
@@ -136,6 +140,7 @@ def marked_calls(backend, metadata):
             "generate_extern_kernel_multi_out",
         ):
             mark(NPUPythonWrapperCodeGen, name)
+            mark(NPUSubgraphPythonWrapperCodegen, name)
         yield
 
 
@@ -147,12 +152,75 @@ class ScopedInterpreter(torch.fx.Interpreter):
         return super().run_node(node)
 
 
+def mark_npugraph_forward(codegen, metadata):
+    """Annotate the final npugraph_ex FX assignments, after vendor rewrites."""
+
+    @wraps(codegen)
+    def emit(graph, gm, *args, **kwargs):
+        code = codegen(graph, gm, *args, **kwargs)
+        nodes = {n.name: n for n in gm.graph.nodes if n.op in CALL_OPS}
+        lines = []
+        for line in code.splitlines(keepends=True):
+            body = line.lstrip()
+            name, sep, _ = body.partition(" = ")
+            if sep and name in nodes:
+                node = nodes[name]
+                sources = sorted(set(source_names(node.meta.get("from_node", ()))))
+                site = f"fx:{name}"
+                metadata["sites"][site] = {"kind": "npugraph_ex", "sources": sources}
+                indent = line[: len(line) - len(body)]
+                lines.append(
+                    f"{indent}with torch.profiler.record_function('benchmark.site:{site}'):\n"
+                )
+                line = "    " + line
+            lines.append(line)
+        return "".join(lines)
+
+    return emit
+
+
+@contextmanager
+def graph_markers(backend, metadata):
+    """Include graph input copies in device totals without assigning them to FX."""
+    with ExitStack() as stack:
+        if backend == "npugraph_ex":
+            from npugraph_ex._acl_concrete_graph.acl_graph import AclGraph
+            from npugraph_ex._acl_concrete_graph.fx2acl_converter import (
+                AclConcreteGraph,
+            )
+
+            emit = mark_npugraph_forward(AclConcreteGraph._codegen_fx_forward, metadata)
+            stack.enter_context(
+                patch.object(AclConcreteGraph, "_codegen_fx_forward", emit)
+            )
+            cls, method = AclGraph, "process_input"
+        else:
+            from torch_npu.npu._graph_tree import NPUGraphNode
+
+            cls, method = NPUGraphNode, "_copy_inputs_and_remove_from_src"
+        copy = getattr(cls, method)
+
+        @wraps(copy)
+        def marked_copy(*args, **kwargs):
+            with torch.profiler.record_function("benchmark.site:graph_input"):
+                return copy(*args, **kwargs)
+
+        stack.enter_context(patch.object(cls, method, marked_copy))
+        yield
+
+
 def diagnostic_model(model, backend, metadata, compile_options=None):
     from benchmarks.measure import inductor_options
 
-    if backend != "eager":
+    if backend == "npugraph_ex":
+        compiler = torch._dynamo.lookup_backend(backend)
+    elif backend != "eager":
         compiler = torch._TorchCompileInductorWrapper(
-            None, inductor_options(backend, compile_options), False
+            None,
+            inductor_options(
+                backend, compile_options, aclgraph=metadata.get("aclgraph", False)
+            ),
+            False,
         )
 
     def capture(gm, inputs):
@@ -160,6 +228,10 @@ def diagnostic_model(model, backend, metadata, compile_options=None):
             raise RuntimeError("Expected a single Dynamo graph")
         metadata["nodes"] = list(graph_nodes(gm))
         metadata["sites"] = {}
+        if metadata.get("aclgraph"):
+            metadata["sites"]["graph_input"] = {"kind": "graph_input", "sources": []}
+        if backend == "npugraph_ex":
+            return compiler(gm, inputs)
         if backend == "eager":
             for node in metadata["nodes"]:
                 name = node["id"]

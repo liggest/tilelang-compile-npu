@@ -81,32 +81,33 @@ def render_report(report, *, include_artifacts=True):
         f"Seed {report['seed']} · Warmup ≥ {report['warmup_ms']} ms · "
         f"{report['samples']} end-to-end samples"
     )
+    if report.get("profile_calls"):
+        settings += f" · {report['profile_calls']} profiled forwards"
+    lines.extend(
+        [
+            f"{settings} per case and backend.",
+            "",
+            "Speedup is eager time / backend time. End-to-end includes NPU synchronization.",
+            "",
+        ]
+    )
     if aclgraph:
         lines.extend(
             [
-                f"{settings} per case and backend.",
+                "Host measures time until the call returns. Replays per call are checked separately on two inputs.",
                 "",
-                "Host measures time until the call returns. End-to-end includes NPU "
-                "synchronization. Replays per call are checked separately on two inputs.",
-                "",
-                "| Case | Backend | End-to-end median (µs) | E2E speedup | Host median (µs) | Replays/call |",
-                "| --- | --- | ---: | ---: | ---: | ---: |",
             ]
         )
-    else:
-        lines.extend(
-            [
-                f"{settings} · {report['profile_calls']} profiled forwards per case and backend.",
-                "",
-                "Both metrics are in µs per model call. Speedup is eager time / backend time.",
-                "",
-                "| Case | Backend | End-to-end median (µs) | E2E speedup |"
-                " Kernel sum (µs) | Kernel speedup |"
-                + (" Trace |" if include_artifacts else ""),
-                "| --- | --- | ---: | ---: | ---: | ---: |"
-                + (" --- |" if include_artifacts else ""),
-            ]
-        )
+    lines.extend(
+        [
+            "| Case | Backend | End-to-end median (µs) | E2E speedup | Kernel sum (µs) | Kernel speedup |"
+            + (" Host median (µs) | Replays/call |" if aclgraph else "")
+            + (" Trace |" if include_artifacts else ""),
+            "| --- | --- | ---: | ---: | ---: | ---: |"
+            + (" ---: | ---: |" if aclgraph else "")
+            + (" --- |" if include_artifacts else ""),
+        ]
+    )
     errors = []
     for case in report["cases"]:
         baseline = report["runs"]["eager"]["cases"][case]
@@ -115,7 +116,8 @@ def render_report(report, *, include_artifacts=True):
             if result["status"] == "error":
                 lines.append(
                     f"| {case} | {label} | error | — | — | — |"
-                    + (" — |" if include_artifacts and not aclgraph else "")
+                    + (" — | — |" if aclgraph else "")
+                    + (" — |" if include_artifacts else "")
                 )
                 errors.append(
                     f"- {case} / {backend} — {result['error'].splitlines()[0]}"
@@ -126,13 +128,7 @@ def render_report(report, *, include_artifacts=True):
             e2e_speedup = "—"
             if e2e > 0 and "end_to_end_us" in baseline:
                 e2e_speedup = f"{baseline['end_to_end_us']['median'] / e2e:.2f}×"
-            if aclgraph:
-                lines.append(
-                    f"| {case} | {label} | {e2e:.3f} | {e2e_speedup} | "
-                    f"{result['host_us']['median']:.3f} | {result['replays_per_call']} |"
-                )
-                continue
-            kernel = result["kernel"]
+            kernel = result.get("kernel")
             baseline_kernel = baseline.get("kernel")
             kernel_time = "—" if kernel is None else f"{kernel['sum_per_call_us']:.3f}"
             kernel_speedup = "—"
@@ -152,6 +148,11 @@ def render_report(report, *, include_artifacts=True):
             lines.append(
                 f"| {case} | {label} | {e2e:.3f} | {e2e_speedup} | "
                 f"{kernel_time} | {kernel_speedup} |"
+                + (
+                    f" {result['host_us']['median']:.3f} | {result['replays_per_call']} |"
+                    if aclgraph
+                    else ""
+                )
                 + (f" {trace} |" if include_artifacts else "")
             )
     for backend, run in report["runs"].items():
@@ -194,8 +195,7 @@ def run_benchmarks(args, case_names):
     backends = ACLGRAPH_BACKENDS if args.aclgraph else BACKENDS
     if args.aclgraph:
         report["aclgraph"] = True
-    else:
-        report["profile_calls"] = args.profile_calls
+    report["profile_calls"] = args.profile_calls
     # Keep comparison groups independent of an interactive TileLang default.
     worker_env = os.environ.copy()
     worker_env.pop("TLCN_NPUGRAPH_EX", None)
@@ -222,8 +222,7 @@ def run_benchmarks(args, case_names):
         ]
         if args.aclgraph:
             command.append("--aclgraph")
-        else:
-            command.extend(("--profile-calls", str(args.profile_calls)))
+        command.extend(("--profile-calls", str(args.profile_calls)))
         for script in args.suites.values():
             command.extend(("--suite", str(script)))
         for case in case_names:
@@ -325,7 +324,8 @@ def main(argv=None):
     parser.add_argument(
         "--profile-calls",
         type=positive_int,
-        help="Profiled forwards per case (default: 10 in regular mode)",
+        default=10,
+        help="Profiled forwards per case",
     )
     parser.add_argument(
         "--trace", action="store_true", help="Keep each trace_view.json"
@@ -343,16 +343,8 @@ def main(argv=None):
     )
     parser.add_argument("--worker", choices=ACLGRAPH_BACKENDS, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
-    if args.aclgraph:
-        if args.op_analysis or args.trace or args.profile_calls is not None:
-            parser.error(
-                "--aclgraph does not support --op-analysis, --trace or --profile-calls"
-            )
-    else:
-        if args.worker == "npugraph_ex":
-            parser.error("The npugraph_ex worker requires --aclgraph")
-        if args.profile_calls is None:
-            args.profile_calls = 10
+    if args.worker == "npugraph_ex" and not args.aclgraph:
+        parser.error("The npugraph_ex worker requires --aclgraph")
     try:
         args.suites = select_suites(
             args.suite or ("all" if args.list else "examples",), discover_suites()
@@ -388,7 +380,7 @@ def main(argv=None):
         return 0
     if args.device < 0:
         parser.error("--device must be nonnegative")
-    if not args.aclgraph and not shutil.which("msprof"):
+    if not shutil.which("msprof"):
         parser.error("msprof was not found on PATH; load the CANN environment first")
 
     if args.output_dir is None:

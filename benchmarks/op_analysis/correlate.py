@@ -4,12 +4,7 @@ import json
 from collections import Counter, defaultdict
 from decimal import Decimal, InvalidOperation
 
-from benchmarks.kernels import kernel_rows
-
-
-def ns(value):
-    # Epoch microseconds have more significant digits than a double can store.
-    return int(Decimal(str(value).strip()) * 1000)
+from benchmarks.kernels import kernel_rows, ns, replay_windows, validate_replays
 
 
 def read_tasks(path):
@@ -48,7 +43,7 @@ def contains(span, event):
     )
 
 
-def correlate(events, tasks, sites):
+def correlate(events, tasks, sites, windows=()):
     """Match explicitly linked events only. Never zip by launch order or name."""
     starts = defaultdict(list)
     ends = defaultdict(list)
@@ -56,7 +51,7 @@ def correlate(events, tasks, sites):
     submissions = defaultdict(list)
     enqueue = defaultdict(list)
     dequeue = defaultdict(list)
-    forwards, markers = [], []
+    forwards, markers, captures = [], [], []
     device_ids = {t["device"] for t in tasks}
     single_device = next(iter(device_ids)) if len(device_ids) == 1 else None
     for event in events:
@@ -73,6 +68,8 @@ def correlate(events, tasks, sites):
             continue
         if name == "benchmark.forward":
             forwards.append(event)
+        elif name == "benchmark.capture":
+            captures.append(event)
         elif name.startswith("benchmark.site:"):
             markers.append(event)
         elif cat == "enqueue" and "correlation_id" in args:
@@ -100,6 +97,12 @@ def correlate(events, tasks, sites):
                     sites[site]["marker_counts"][i] += 1
                     scopes[marker["tid"]].append((marker, i, site))
                     break
+            else:
+                if any(contains(span, marker) for span in captures):
+                    # Recording happens once. Each linked replay gets its own
+                    # forward index from the synchronized device timestamp.
+                    sites[site]["captured"] = True
+                    scopes[marker["tid"]].append((marker, None, site))
 
     def owners(host):
         # The CANN and Python tracks have different synthetic pids. On a
@@ -143,13 +146,28 @@ def correlate(events, tasks, sites):
             )
             continue
         (forward, site), evidence = next(iter(candidates.items()))
+        if forward is None:
+            forward = next(
+                (
+                    i
+                    for i, (start, end) in enumerate(windows)
+                    if start <= task["start_ns"] < end
+                ),
+                None,
+            )
+            if forward is None:
+                task["unmatched"] = "outside synchronized forward"
+                continue
+            evidence.add("graph_capture")
         task.update(forward=forward, site=site, evidence=sorted(evidence))
+        if sites[site].get("kind") == "graph_input":
+            continue
         if not sites[site]["sources"] or sites[site].get("unknown_origins"):
             task["unmatched"] = "unknown FX origin"
     return len(forwards)
 
 
-def load_profile(path, calls, worker_error=None):
+def load_profile(path, calls, worker_error=None, *, replays=None):
     """Keep available data when an individual export or trace link is missing."""
     run = {"calls": calls, "errors": [], "sites": {}, "nodes": [], "tasks": []}
     files = ("compile_metadata.json", "trace_view.json", "kernel_details.csv")
@@ -172,7 +190,21 @@ def load_profile(path, calls, worker_error=None):
         events = json.loads((path / "trace_view.json").read_text(), parse_float=Decimal)
         if isinstance(events, dict):
             events = events["traceEvents"]
-        count = correlate(events, tasks, run["sites"])
+        windows = ()
+        if run.get("aclgraph"):
+            windows = replay_windows(events, calls)
+            if any(t["start_ns"] is None for t in tasks):
+                raise ValueError("Missing device timestamps")
+            # Keep the original recording in the raw profile for host links.
+            # Only steady-state forwards contribute to timings and PMU metrics.
+            tasks[:] = [t for t in tasks if t["start_ns"] >= windows[0][0]]
+            for index, task in enumerate(tasks):
+                task["id"] = index
+            kernels = [(t["start_ns"], t["name"], t["core"]) for t in tasks]
+            run["model_executions"] = validate_replays(
+                events, kernels, windows, replays
+            )
+        count = correlate(events, tasks, run["sites"], windows)
         run["captured_calls"] = count
         run["timing_valid"] = bool(count == calls and tasks and len(tasks) % count == 0)
         if not run["timing_valid"]:
@@ -185,13 +217,18 @@ def load_profile(path, calls, worker_error=None):
             e.get("ph") == "X" and e["name"].startswith("Runtime@LaunchKernel")
             for e in events
         )
-        if launches and launches != len(tasks):
+        if not run.get("aclgraph") and launches and launches != len(tasks):
             run["timing_valid"] = False
             errors.append(f"Captured {len(tasks)} tasks for {launches} kernel launches")
         for site, info in run["sites"].items():
-            if not all(info["marker_counts"]):
+            if (
+                not info.get("captured")
+                and info.get("kind") != "graph_input"
+                and not all(info["marker_counts"])
+            ):
                 errors.append(f"Missing forward marker for call site {site}")
     except (OSError, ValueError, TypeError, KeyError, InvalidOperation) as error:
+        run["timing_valid"] = False
         errors.append(f"Trace association failed: {error}")
         for task in tasks:
             task["unmatched"] = "trace unavailable"

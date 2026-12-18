@@ -1,5 +1,6 @@
 """Measure one torch.compile backend in its own process."""
 
+import csv
 import importlib.metadata
 import json
 import math
@@ -8,6 +9,7 @@ import tempfile
 import traceback
 from collections import Counter, defaultdict
 from contextlib import suppress
+from decimal import Decimal
 from functools import partial
 from inspect import signature
 from pathlib import Path
@@ -22,7 +24,7 @@ from torch._inductor import config
 from torch.utils._pytree import tree_flatten
 
 from benchmarks.kernels import KERNEL_CORES as KERNEL_CORES
-from benchmarks.kernels import kernel_rows
+from benchmarks.kernels import kernel_rows, ns, replay_windows, validate_replays
 
 # Inductor's persisted graph can outlive changes to this repo's lowerings
 # and wrappers. Build both profiles from the current implementation while
@@ -39,6 +41,14 @@ MAX_PROFILE_ATTEMPTS = 3
 
 class IncompleteProfileError(RuntimeError):
     """The export did not capture all the expected device work."""
+
+
+def benchmark_config(aclgraph):
+    settings = BENCHMARK_CONFIG.copy()
+    if aclgraph:
+        # Graph workers enable replay via their own explicit compile options.
+        del settings["triton.cudagraphs"]
+    return settings
 
 
 def prepare_triton():
@@ -133,32 +143,62 @@ def kernel_summary(csv_path, calls):
     }
 
 
-def validate_trace(path, calls, tasks):
+def read_trace(path):
     if not path.is_file():
         raise IncompleteProfileError("Missing profiler trace_view.json")
-    events = json.loads(path.read_text())
-    if isinstance(events, dict):
-        events = events["traceEvents"]
-    counts = Counter(event["name"] for event in events if event.get("ph") == "X")
-    forwards = counts["benchmark.forward"]
-    if forwards != calls:
-        raise IncompleteProfileError(f"Captured {forwards} of {calls} forward markers")
+    events = json.loads(path.read_text(), parse_float=Decimal)
+    return events["traceEvents"] if isinstance(events, dict) else events
+
+
+def validate_trace(path, calls, tasks, *, replays=0, csv_path=None):
+    events = read_trace(path)
+    spans = [e for e in events if e.get("ph") == "X"]
+    forwards = [e for e in spans if e["name"] == "benchmark.forward"]
+    if len(forwards) != calls:
+        raise IncompleteProfileError(
+            f"Captured {len(forwards)} of {calls} forward markers"
+        )
+    # A retry trace may also contain launches from compilation and capture.
+    first = min(ns(e["ts"]) for e in forwards) if replays else None
     launches = sum(
-        count
-        for name, count in counts.items()
-        if name.startswith("Runtime@LaunchKernel")
+        e["name"].startswith("Runtime@LaunchKernel")
+        and (first is None or ns(e["ts"]) >= first)
+        for e in spans
     )
-    if launches and launches != tasks:
+    if replays:
+        # Replayed kernels do not issue individual Runtime@LaunchKernel calls.
+        try:
+            kernels = [
+                (ns(row["Start Time(us)"]), row["Name"], core)
+                for row, core, _ in kernel_rows(csv_path)
+            ]
+            validate_replays(events, kernels, replay_windows(events, calls), replays)
+        except (KeyError, ValueError, ArithmeticError) as error:
+            raise IncompleteProfileError(str(error)) from error
+    elif launches and launches != tasks:
         raise IncompleteProfileError(
             f"Captured {tasks} device kernel tasks for {launches} runtime kernel launches"
         )
     return launches
 
 
-def capture_profile(compiled, inputs, calls, profile_dir, metrics):
+def capture_profile(
+    compiled, inputs, calls, profile_dir, metrics, *, replay=False, capture_warmup=False
+):
     profiler_api = torch_npu.profiler
-    for _ in range(PROFILE_WARMUP_CALLS):
-        output = synchronized_call(compiled, inputs)
+
+    def warmup():
+        for _ in range(PROFILE_WARMUP_CALLS):
+            synchronized_call(compiled, inputs)
+
+    def boundary():
+        if replay:
+            # Device markers are outside the model and the latency measurements.
+            torch.npu.mstx.mark("benchmark.boundary", stream=torch.npu.current_stream())
+            torch.npu.synchronize()
+
+    if not capture_warmup:
+        warmup()
     with profiler_api.profile(
         activities=[
             profiler_api.ProfilerActivity.CPU,
@@ -168,18 +208,43 @@ def capture_profile(compiled, inputs, calls, profile_dir, metrics):
         experimental_config=profiler_api._ExperimentalConfig(
             profiler_level=profiler_api.ProfilerLevel.Level2,
             aic_metrics=metrics,
+            mstx=replay,
         ),
         on_trace_ready=profiler_api.tensorboard_trace_handler(profile_dir),
     ) as profiler:
+        if capture_warmup:
+            with torch.profiler.record_function("benchmark.capture"):
+                warmup()
+        boundary()
         for _ in range(calls):
             with torch.profiler.record_function("benchmark.forward"):
-                output = compiled(*inputs)
-            torch.npu.synchronize()
+                output = synchronized_call(compiled, inputs)
+            del output
+            boundary()
         profiler.step()
-    del output
 
 
-def profile_once(compiled, inputs, calls, artifacts, keep_trace):
+def steady_state_csv(csv_path, trace_path, calls):
+    """Drop compilation and recording work from a fresh graph profile."""
+    events = read_trace(trace_path)
+    output = csv_path.with_name("steady.csv")
+    try:
+        first = replay_windows(events, calls)[0][0]
+        with csv_path.open(newline="") as src, output.open("w", newline="") as dst:
+            reader = csv.DictReader(src)
+            writer = csv.DictWriter(dst, fieldnames=reader.fieldnames)
+            writer.writeheader()
+            writer.writerows(
+                row for row in reader if ns(row["Start Time(us)"]) >= first
+            )
+    except (KeyError, ValueError, ArithmeticError) as error:
+        raise IncompleteProfileError(str(error)) from error
+    return output
+
+
+def profile_once(
+    compiled, inputs, calls, artifacts, keep_trace, replays=0, *, recapture=False
+):
     with tempfile.TemporaryDirectory(prefix="benchprof_") as profile_dir:
         capture_profile(
             compiled,
@@ -187,6 +252,8 @@ def profile_once(compiled, inputs, calls, artifacts, keep_trace):
             calls,
             profile_dir,
             torch_npu.profiler.AiCMetrics.AiCoreNone,
+            replay=bool(replays),
+            capture_warmup=recapture,
         )
         csv_paths = list(
             Path(profile_dir).glob("*/ASCEND_PROFILER_OUTPUT/kernel_details.csv")
@@ -197,9 +264,11 @@ def profile_once(compiled, inputs, calls, artifacts, keep_trace):
             )
         csv_path = csv_paths[0]
         trace_path = csv_path.with_name("trace_view.json")
+        if recapture:
+            csv_path = steady_state_csv(csv_path, trace_path, calls)
         summary = kernel_summary(csv_path, calls)
         summary["runtime_launches"] = validate_trace(
-            trace_path, calls, summary["task_count"]
+            trace_path, calls, summary["task_count"], replays=replays, csv_path=csv_path
         )
         artifacts.mkdir(parents=True)
         shutil.copyfile(csv_path, artifacts / "kernel_details.csv")
@@ -208,11 +277,32 @@ def profile_once(compiled, inputs, calls, artifacts, keep_trace):
         return summary
 
 
-def profile_kernels(compiled, inputs, calls, artifacts, keep_trace):
+def profile_kernels(
+    compiled, inputs, calls, artifacts, keep_trace, replays=0, rebuild=None
+):
     errors = []
     for _ in range(MAX_PROFILE_ATTEMPTS):
         try:
-            summary = profile_once(compiled, inputs, calls, artifacts, keep_trace)
+            if errors and rebuild is not None:
+                # CANN can omit all kernels of an already recorded graph in
+                # every export. Profile its recording as well on a fresh compile.
+                with torch.compiler.set_stance("default"):
+                    torch._dynamo.reset()
+                    compiled = rebuild()
+                    summary = profile_once(
+                        compiled,
+                        inputs,
+                        calls,
+                        artifacts,
+                        keep_trace,
+                        replays,
+                        recapture=True,
+                    )
+                    summary["recaptured"] = True
+            else:
+                summary = profile_once(
+                    compiled, inputs, calls, artifacts, keep_trace, replays
+                )
         except IncompleteProfileError as error:
             errors.append(str(error))
             print(
@@ -325,7 +415,10 @@ def measure_case(case, args, artifacts, checkpoint):
     torch._dynamo.reset()
     reference = synchronized_call(model, inputs)
     aclgraph = getattr(args, "aclgraph", False)
-    compiled = compile_model(model, args.worker, case.compile_options, aclgraph=aclgraph)
+    build_compiled = partial(
+        compile_model, model, args.worker, case.compile_options, aclgraph=aclgraph
+    )
+    compiled = build_compiled()
     output = synchronized_call(compiled, inputs)
     tolerance = (
         dict(zip(("rtol", "atol"), case.tolerance, strict=True))
@@ -346,8 +439,15 @@ def measure_case(case, args, artifacts, checkpoint):
             output = synchronized_call(compiled, inputs)
             warmup_calls += 1
 
+        del output
+        result = {
+            "status": "partial",
+            "inputs": metadata,
+            "warmup_calls": warmup_calls,
+            "kernel": None,
+        }
+        replays = 0
         if aclgraph:
-            del output
             fresh_inputs = case.make_inputs(
                 generator=generator, device=f"npu:{args.device}"
             )
@@ -359,30 +459,25 @@ def measure_case(case, args, artifacts, checkpoint):
                 tolerance,
                 require_replay=args.worker != "eager",
             )
-            return {
-                "status": "ok",
-                "inputs": metadata,
-                "warmup_calls": warmup_calls,
-                "replays_per_call": replays,
-                **measure_graph_samples(compiled, inputs, args.samples),
-            }
-
-        samples = []
-        for _ in range(args.samples):
-            started = perf_counter_ns()
-            output = synchronized_call(compiled, inputs)
-            samples.append((perf_counter_ns() - started) / 1_000)
-        del output
-        result = {
-            "status": "partial",
-            "inputs": metadata,
-            "warmup_calls": warmup_calls,
-            "end_to_end_us": {"median": median(samples), "samples": samples},
-            "kernel": None,
-        }
+            result["replays_per_call"] = replays
+            result.update(measure_graph_samples(compiled, inputs, args.samples))
+        else:
+            samples = []
+            for _ in range(args.samples):
+                started = perf_counter_ns()
+                output = synchronized_call(compiled, inputs)
+                samples.append((perf_counter_ns() - started) / 1_000)
+                del output
+            result["end_to_end_us"] = {"median": median(samples), "samples": samples}
         checkpoint(result)
         kernel = profile_kernels(
-            compiled, inputs, args.profile_calls, artifacts, args.trace
+            compiled,
+            inputs,
+            args.profile_calls,
+            artifacts,
+            args.trace,
+            replays,
+            build_compiled if replays else None,
         )
     return {**result, "status": "ok", "kernel": kernel}
 
@@ -411,10 +506,7 @@ def measure_backend(args, cases, save_report):
     torch.set_num_interop_threads(1)
     torch.npu.set_device(args.device)
     aclgraph = getattr(args, "aclgraph", False)
-    inductor_config = BENCHMARK_CONFIG.copy()
-    if aclgraph:
-        # Each graph worker enables replay via its own explicit compile options.
-        del inductor_config["triton.cudagraphs"]
+    inductor_config = benchmark_config(aclgraph)
     report = {
         "device": torch.npu.get_device_name(),
         "versions": package_versions(args.worker),
@@ -424,11 +516,9 @@ def measure_backend(args, cases, save_report):
         "min_warmup_calls": MIN_WARMUP_CALLS,
         "cases": {},
     }
-    if aclgraph:
-        if args.worker not in ("eager", "npugraph_ex"):
-            report["compile_options"] = inductor_options(args.worker, aclgraph=True)
-    else:
-        report["profile_warmup_calls"] = PROFILE_WARMUP_CALLS
+    if aclgraph and args.worker not in ("eager", "npugraph_ex"):
+        report["compile_options"] = inductor_options(args.worker, aclgraph=True)
+    report["profile_warmup_calls"] = PROFILE_WARMUP_CALLS
     with suppress(cann_cann.CannCannError, OSError):
         report["cann"] = str(cann_cann.ascend_home())
         report["cann_version"] = cann_cann.cann_version()
@@ -445,7 +535,7 @@ def measure_backend(args, cases, save_report):
             artifacts = args.output_dir / "artifacts" / name / args.worker
             try:
                 result = measure_case(case, args, artifacts, partial(save_case, name))
-                if result["status"] == "ok" and not aclgraph:
+                if result["status"] == "ok":
                     result["kernel_csv"] = str(
                         (artifacts / "kernel_details.csv").relative_to(args.output_dir)
                     )

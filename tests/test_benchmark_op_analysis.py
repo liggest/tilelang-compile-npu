@@ -25,6 +25,7 @@ def device(task, ts, connection):
         tid=61,
         args={
             "Task Id": task,
+            "Task Type": "AI_VECTOR_CORE",
             "Physic Stream Id": 61,
             "connection_id": connection,
         },
@@ -237,6 +238,51 @@ def save_run(root):
     return path
 
 
+def test_graph_analysis_links_recording_to_replays_and_separates_input_copy(tmp_path):
+    path = save_run(tmp_path)
+    meta = path / "compile_metadata.json"
+    metadata = json.loads(meta.read_text())
+    metadata["aclgraph"] = True
+    metadata["sites"]["graph_input"] = {"kind": "graph_input", "sources": []}
+    meta.write_text(json.dumps(metadata))
+    trace = [
+        event("benchmark.capture", 0, dur=50),
+        event("benchmark.site:x", 5, dur=10),
+        event("AscendCL@launch", 6, args={"connection_id": 1}),
+        device(8, 25, 1),
+        event("benchmark.boundary", 70, args={"Task Id": 20}),
+        event("benchmark.boundary", 120, args={"Task Id": 21}),
+        event("benchmark.forward", 80, dur=50),
+        event("benchmark.site:graph_input", 81, dur=8),
+        event("Runtime@LaunchKernelV2", 85, args={"connection_id": 2}),
+        device(9, 90, 2),
+        event("MODEL_EXECUTE", 95, args={"Model Id": 17}),
+        device(8, 110, 1),
+    ]
+    trace[-1]["args"]["Model Id"] = 17
+    (path / "trace_view.json").write_text(json.dumps(trace))
+    csv = path / "kernel_details.csv"
+    header, row = csv.read_text().splitlines(keepends=True)
+    copy = row.replace("8,61,4,same", "9,61,4,copy").replace(",110,2,", ",90,1,")
+    csv.write_text(header + row.replace(",110,2,", ",25,99,") + copy + row)
+    (path.parent / "kernel_details.csv").write_text(header + copy + row)
+    result = analyze(tmp_path)["cases"]["suite/case"]
+    run = result["runs"]["pto"]
+    assert run["status"] == "ok"
+    assert run["coverage"]["total_us"] == 3
+    assert run["sites"]["graph_input"]["us"] == 1
+    assert run["sequence"]["matches"]
+    assert result["groups"][0]["backends"]["pto"]["us"] == 2
+    assert "graph_capture" in run["tasks"][1]["evidence"]
+    assert "图输入拷贝" in (tmp_path / "op_analysis.md").read_text()
+
+    trace[-1]["args"]["connection_id"] = 404
+    (path / "trace_view.json").write_text(json.dumps(trace))
+    result = analyze(tmp_path)["cases"]["suite/case"]
+    assert result["runs"]["pto"]["status"] == "partial"
+    assert "speedup" not in result["groups"][0]["backends"]["pto"]
+
+
 def test_offline_cli_no_torch_or_npu_and_deterministic_replay(tmp_path):
     save_run(tmp_path)
     before = (tmp_path / "report.json").read_bytes()
@@ -396,7 +442,8 @@ def test_both_workers_bypass_persisted_graphs(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("backend", ["eager", "triton", "ascend", "pto"])
-def test_case_options_reach_both_inductor_compilers(monkeypatch, backend):
+@pytest.mark.parametrize("aclgraph", [False, True])
+def test_case_options_reach_both_inductor_compilers(monkeypatch, backend, aclgraph):
     import torch
 
     from benchmarks.measure import compile_model
@@ -419,8 +466,8 @@ def test_case_options_reach_both_inductor_compilers(monkeypatch, backend):
     )
     strict = {"emulate_precision_casts": True}
     for options in (strict, {}):
-        compile_model(torch.relu, backend, options)
-        diagnostic_model(torch.relu, backend, {}, options)
+        compile_model(torch.relu, backend, options, aclgraph=aclgraph)
+        diagnostic_model(torch.relu, backend, {"aclgraph": aclgraph}, options)
 
     assert strict == {"emulate_precision_casts": True}
     assert len(regular) == 2
@@ -429,6 +476,10 @@ def test_case_options_reach_both_inductor_compilers(monkeypatch, backend):
         assert all("options" not in call for call in regular)
     else:
         assert [call["options"] for call in regular] == diagnostic
+        graph_option = (
+            "triton.cudagraphs" if backend == "triton" else "tilelang_npugraph_ex"
+        )
+        assert diagnostic[0].get(graph_option, False) is aclgraph
         assert diagnostic[0] == {**diagnostic[1], **strict}
         assert "emulate_precision_casts" not in diagnostic[1]
         if backend != "triton":

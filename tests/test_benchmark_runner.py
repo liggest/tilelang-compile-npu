@@ -210,7 +210,8 @@ def test_report_preserves_measurements_when_profiler_fails(
     monkeypatch.setattr(measure, "synchronized_call", lambda fn, args: fn(*args))
     failures = []
 
-    def profile_once(_model, _inputs, _calls, artifacts, _keep_trace):
+    def profile_once(_model, _inputs, _calls, artifacts, _keep_trace, replays):
+        assert replays == 0
         case = artifacts.parent.name
         backend = artifacts.name
         worker = output_dir / "workers" / f"{backend}.json"
