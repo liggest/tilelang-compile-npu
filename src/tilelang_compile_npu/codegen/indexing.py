@@ -137,9 +137,15 @@ def static_shape(buffer, *, dtypes=None) -> tuple[int, ...]:
     return shape
 
 
+def dense_view(name, shape, dtype):
+    # Callers have proved contiguous, zero-offset storage and equal element
+    # counts. Bind the same pointer directly: TileLang 0.1.16 checks T.view's
+    # bit count with an int32 literal, which overflows at 256 MiB.
+    return f'T.Tensor({shape}, "{TILE_DTYPES[dtype]}", {name}.data)'
+
+
 def flat_view(name, size, dtype):
-    option = ', dtype="uint8"' if dtype == torch.bool else ""
-    return f"{name}_flat = T.view({name}, ({size},){option})"
+    return f"{name}_flat = {dense_view(name, (size,), dtype)}"
 
 
 def resolve_non_owning_access(graph, name, index):

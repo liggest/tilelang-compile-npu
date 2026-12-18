@@ -138,6 +138,21 @@ def test_amin_ignores_inactive_lanes_and_keeps_the_last_value(width):
     )
 
 
+@pytest.mark.parametrize(
+    "dtype", [torch.float32, torch.float16, torch.bfloat16, torch.bool]
+)
+def test_row_view_at_int32_bit_count_boundary(dtype):
+    from torch._inductor.codecache import PyCodeCache
+    from torch._subclasses.fake_tensor import FakeTensorMode
+
+    # Exactly 256 MiB. Parsing the generated PrimFunc used to overflow even
+    # though the element offsets fit int32. No large CPU allocation is needed.
+    with FakeTensorMode():
+        x = torch.empty((2**28 // (4096 * dtype.itemsize), 4096), dtype=dtype)
+    source, _, _ = emit(lambda t: t.float().sum(-1), x)
+    assert PyCodeCache.load(source).main is not None
+
+
 @pytest.mark.parametrize("input_shape", [(1, 13, 2, 32), (1, 13, 64)])
 def test_rank_four_abs_amax_replays_contiguous_rows(input_shape):
     def abs_amax(x):
@@ -145,7 +160,7 @@ def test_rank_four_abs_amax_replays_contiguous_rows(input_shape):
 
     x = -torch.arange(1, 833, dtype=torch.float32).view(input_shape)
     source, _, _ = emit(abs_amax, x)
-    assert "T.view(in_ptr0, (832,))" in source
+    assert 'T.Tensor((832,), "float32", in_ptr0.data)' in source
     assert "T.simd.vabs" in source and "T.simd.vcmax" in source
     expected = abs_amax(x)
     assert expected.shape == (1, 13, 2, 1)

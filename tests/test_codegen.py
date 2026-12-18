@@ -123,7 +123,9 @@ class CpuTileLang:
         pointer[:extent][mask[:extent]] = value[:extent][mask[:extent]]
 
     @staticmethod
-    def Tensor(shape, dtype):
+    def Tensor(shape, dtype, data=None):
+        if data is not None:
+            return data.view(getattr(torch, dtype)).view(shape)
         return shape, dtype
 
     @staticmethod
@@ -139,7 +141,6 @@ class CpuTileLang:
     annotate_buffer_versions = staticmethod(lambda versions: None)
     ceildiv = staticmethod(lambda value, divisor: (value + divisor - 1) // divisor)
     min = staticmethod(min)
-    view = staticmethod(lambda tensor, shape: tensor.reshape(shape))
     alloc_shared = SharedTile
     fill = staticmethod(lambda tile, value: tile.data.fill_(value))
     SimdVF = staticmethod(nullcontext)
