@@ -19,7 +19,7 @@ python -m benchmarks.run --suite pointwise --suite residual --device 0
 
 | 套件 | 测例 | 最新实测 |
 | --- | --- | --- |
-| [examples](examples/README.md) | 31 个测例，复用 [examples/](../examples/README.md) 的模型函数 | [报告](examples/report.md) |
+| [examples](examples/README.md) | 39 个测例，复用 [examples/](../examples/README.md) 的模型函数 | [报告](examples/report.md) |
 | [pointwise](pointwise/README.md) | 20 个逐元素、广播和融合测例 | [报告](pointwise/report.md) |
 | [residual](residual/README.md) | 六步融合模型 | [报告](residual/report.md) · [算子分析](residual/op_analysis.md) |
 | [dlrm](dlrm/README.md) | 预测用户是否会点击推荐内容的深度学习模型 | [报告](dlrm/report.md) · [算子分析](dlrm/op_analysis.md) |

@@ -1,5 +1,7 @@
+import ast
 import importlib.metadata
 import json
+from pathlib import Path
 from types import SimpleNamespace
 
 import cann_cann
@@ -287,6 +289,21 @@ def test_pointwise_example_input_types(op, dtype):
         assert args[1].dtype == torch.bool
         args = args[:1]
     assert all(t.dtype == dtype for t in args)
+
+
+def test_examples_suite_covers_all_example_models():
+    cases = load_cases(select_suites(("examples",), discover_suites()))
+    examples = Path(__file__).resolve().parents[1] / "examples"
+    # Public functions other than the CLI and input builders are example models.
+    models = {
+        f"examples.{path.stem}:{node.name}"
+        for path in examples.glob("*.py")
+        for node in ast.parse(path.read_text()).body
+        if isinstance(node, ast.FunctionDef)
+        and not node.name.startswith("_")
+        and node.name not in {"main", "make_case", "make_inputs"}
+    }
+    assert models <= {case.model_name for case in cases.values()}
 
 
 def test_example_model_has_independent_benchmark_inputs_and_reproducible_seeds():

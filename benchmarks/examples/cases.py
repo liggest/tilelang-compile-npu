@@ -25,6 +25,19 @@ def masked_sqrt_inputs(*, generator, device):
     return x.to(device), enabled.to(device)
 
 
+def binary_fraction_inputs(*shapes):
+    # Match the examples and keep sums exact across different reduction orders.
+    def make_inputs(*, generator, device):
+        import torch
+
+        return tuple(
+            (torch.randint(-32, 33, shape, generator=generator).float() / 16).to(device)
+            for shape in shapes
+        )
+
+    return make_inputs
+
+
 def embedding_bag_inputs(width, dtype, *, generator, device):
     import torch
 
@@ -140,6 +153,16 @@ SUITE = Suite(
         "masked-sqrt": Case(
             "examples.pointwise:masked_sqrt", masked_sqrt_inputs, FP32_TOLERANCE
         ),
+        "flatten": Case(
+            "examples.pointwise:flatten_with_features",
+            binary_fraction_inputs((1024, 129), (129,), (1024 * 129,)),
+            (0, 0),
+        ),
+        "flatten-only": Case(
+            "examples.pointwise:flatten_only",
+            binary_fraction_inputs((1024, 129), (129,), (1024 * 129,)),
+            (0, 0),
+        ),
         "row-amin": Case(
             "examples.rowwise:row_min", partial(row_inputs, 13, "float32", width=3)
         ),
@@ -158,8 +181,37 @@ SUITE = Suite(
         "softmax": Case(
             "examples.rowwise:stable_softmax", partial(row_inputs, 13, "float16")
         ),
+        "softmax-stats": Case(
+            "examples.rowwise:softmax_with_stats",
+            partial(row_inputs, 13, "float32", width=32769),
+        ),
         "log-softmax": Case(
             "examples.rowwise:log_softmax", partial(row_inputs, 13, "float32")
+        ),
+        "transpose": Case(
+            "examples.transpose:transpose",
+            normal_inputs((8, 128, 64), dtype="bfloat16"),
+            (0, 0),
+        ),
+        "merge-heads": Case(
+            "examples.transpose:merge_heads",
+            normal_inputs((2, 8, 128, 64), dtype="bfloat16"),
+            (0, 0),
+        ),
+        "horizontal-affine": Case(
+            "examples.horizontal_fusion:affine_branches",
+            binary_fraction_inputs((1024, 128), (128,), (128,)),
+            (0, 0),
+        ),
+        "horizontal-row-stats": Case(
+            "examples.horizontal_fusion:row_stats",
+            binary_fraction_inputs((129, 129), (129,)),
+            (0, 0),
+        ),
+        "horizontal-weighted-stats": Case(
+            "examples.horizontal_fusion:weighted_stats",
+            binary_fraction_inputs((1024, 128), (128,), (128,)),
+            (0, 0),
         ),
         **{
             f"embedding-bag-{mode}-{label}": Case(
