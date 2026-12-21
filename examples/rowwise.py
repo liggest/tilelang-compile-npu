@@ -1,4 +1,4 @@
-"""Compile a last-axis reduction, RMSNorm, softmax or log-softmax on NPU."""
+"""Compile independent rows of last-axis reductions, RMSNorm or softmax on NPU."""
 
 import argparse
 
@@ -15,6 +15,10 @@ def row_min(x):
     return x.float().amin(dim=-1)
 
 
+def group_amax(x, weight, token_scale):
+    return (x * weight * token_scale).abs().amax(dim=-1, keepdim=True)
+
+
 def log_softmax(x):
     return torch.log_softmax(x.float(), dim=-1).to(x.dtype)
 
@@ -25,18 +29,46 @@ def rmsnorm(x, weight):
     return (wide * inverse_rms * weight.float()).to(x.dtype)
 
 
-def stable_softmax(x):
+def softmax_with_stats(x):
     wide = x.float()
-    numerators = (wide - wide.amax(dim=-1, keepdim=True)).exp()
-    return (numerators / numerators.sum(dim=-1, keepdim=True)).to(x.dtype)
+    maximum = wide.amax(dim=-1, keepdim=True)
+    numerators = (wide - maximum).exp()
+    denominator = numerators.sum(dim=-1, keepdim=True)
+    return (numerators / denominator).to(x.dtype), maximum, denominator
+
+
+def stable_softmax(x):
+    return softmax_with_stats(x)[0]
+
+
+def make_inputs(op, rows, width, dtype):
+    if op == "group-amax":
+        # Each token shares one scale across two independently reduced rows.
+        x = torch.arange(rows * 2 * width, dtype=dtype).view(rows, 2, width) - 57
+        weight = torch.arange(1, 2 * width + 1, dtype=dtype).view(2, width) / 32
+        token_scale = torch.arange(1, rows + 1, dtype=dtype).view(rows, 1, 1) / 16
+        return x, weight, token_scale
+
+    generator = torch.Generator().manual_seed(42)
+    shape = (rows, width)
+    if op == "sum":
+        # Exact binary fractions avoid cancellation noise on very wide rows.
+        x = torch.randint(-32, 33, shape, generator=generator).to(dtype) / 16
+    else:
+        x = torch.randn(shape, generator=generator, dtype=dtype)
+    if op == "rmsnorm":
+        return x, torch.linspace(0.5, 1.5, width, dtype=dtype)
+    return (x,)
 
 
 def main():
     models = {
         "sum": row_sum,
         "amin": row_min,
+        "group-amax": group_amax,
         "rmsnorm": rmsnorm,
         "softmax": stable_softmax,
+        "softmax-stats": softmax_with_stats,
         "log-softmax": log_softmax,
     }
     parser = argparse.ArgumentParser(description=__doc__)
@@ -45,11 +77,26 @@ def main():
     parser.add_argument(
         "--dtype", choices=("float32", "float16", "bfloat16"), default="float32"
     )
-    parser.add_argument("--rows", type=int, default=13)
-    parser.add_argument("--width", type=int, default=129)
+    parser.add_argument(
+        "--rows",
+        type=int,
+        default=13,
+        help="Token count for group-amax, row count otherwise",
+    )
+    parser.add_argument(
+        "--width", type=int, help="Default: 32 for group-amax, 129 otherwise"
+    )
     args = parser.parse_args()
-    if args.rows < 1 or not 2 <= args.width <= 256:
-        parser.error("use positive --rows and --width between 2 and 256")
+    if args.width is None:
+        args.width = 32 if args.op == "group-amax" else 129
+    if args.op == "group-amax" and args.dtype != "float32":
+        parser.error("group-amax requires --dtype float32")
+    if args.rows < 1 or args.width < 2:
+        parser.error("use positive --rows and --width of at least 2")
+    if args.width > 4096 and (
+        args.dtype != "float32" or args.op in ("group-amax", "rmsnorm", "log-softmax")
+    ):
+        parser.error("above 4096 columns use FP32 sum, amin, softmax or softmax-stats")
 
     tlcn.install()
     model = models[args.op]
@@ -65,17 +112,18 @@ def main():
     )
 
     dtype = getattr(torch, args.dtype)
-    generator = torch.Generator().manual_seed(42)
-    x = torch.randn(args.rows, args.width, generator=generator, dtype=dtype)
-    inputs = (x,)
-    if args.op == "rmsnorm":
-        inputs += (torch.linspace(0.5, 1.5, args.width, dtype=dtype),)
+    inputs = make_inputs(args.op, args.rows, args.width, dtype)
     with torch.inference_mode():
         expected = model(*inputs)
         output = compiled(*(value.npu() for value in inputs))
-        torch.testing.assert_close(output.cpu(), expected)
+        if args.op == "group-amax":
+            torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
+        else:
+            torch.testing.assert_close(output, expected, check_device=False)
 
-    print(f"PASS {args.op} target={args.target} shape={tuple(x.shape)} dtype={dtype}")
+    print(
+        f"PASS {args.op} target={args.target} shape={tuple(inputs[0].shape)} dtype={dtype}"
+    )
 
 
 if __name__ == "__main__":

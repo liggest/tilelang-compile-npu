@@ -69,6 +69,7 @@ TileLang 的编译参数统一放在 `tilelang_options` 中，例如 `target`、
 ```bash
 python examples/minimal_add.py --target ascend
 python examples/pointwise.py --target pto --width 65
+python examples/horizontal_fusion.py --op row-stats --width 129 --target ascend
 python examples/rowwise.py --op rmsnorm --target pto --dtype bfloat16
 python examples/matmul.py --target ascend
 python examples/matmul_fusion.py --op addmm --target pto
@@ -97,7 +98,7 @@ python -m pytest -q -m npu
 | 目录 | 用途 |
 | --- | --- |
 | [src/tilelang_compile_npu/](src/tilelang_compile_npu/) | 后端注册、Inductor 调度、TileLang 代码生成和调用代码生成 |
-| [examples/](examples/README.md) | 逐元素计算、按行归约、EmbeddingBag 和矩阵乘 |
+| [examples/](examples/README.md) | 逐元素与按行计算、水平融合、转置、EmbeddingBag、矩阵乘和线性层 |
 | [tests/](tests/) | 代码生成、后端集成和 NPU 测试 |
 | [benchmarks/](benchmarks/README.md) | 样例模型、逐元素、残差融合和 DLRM 的四后端性能对照与算子分析 |
 | [scripts/](scripts/README.md) | 环境准备、依赖与工具链检查、编译产物导出和编译器适配 |

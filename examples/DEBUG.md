@@ -82,7 +82,7 @@ TORCH_LOGS="graph_code,aot_graphs,post_grad_graphs" \
 TORCH_COMPILE_DEBUG=1 \
 TORCH_COMPILE_DEBUG_DIR="$raw_output_dir" \
 TORCHINDUCTOR_FORCE_DISABLE_CACHES=1 \
-python examples/reductions_and_linear.py --op rms-scaled-linear --target ascend \
+python examples/linear.py --op rms-scaled-linear --target ascend \
   > "$raw_output_dir/graphs.log" 2>&1
 ```
 

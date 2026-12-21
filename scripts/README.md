@@ -97,7 +97,7 @@ bash scripts/with_triton_compiler.sh python scripts/check_kernels.py \
 
 ```bash
 python scripts/dump_graphs.py --output-dir tmp/inductor-graphs -- \
-  python examples/reductions_and_linear.py --op rms-scaled-linear --target ascend
+  python examples/linear.py --op rms-scaled-linear --target ascend
 ```
 
 从脚本打印的 `tmp/inductor-graphs/index.md` 开始看。脚本自动收集 TileLang 源码，并把能唯一配对的 wrapper 放进对应的 `graph-NN/codegen/`。显式设置 `TLCN_DUMP_DIR` 或 `options["tilelang_dump_dir"]` 可以将源码单独导出到指定目录。空的 `TLCN_DUMP_DIR` 可以关闭脚本默认开启的源码导出。目标目录已有报告时，换一个 `--output-dir` 即可保留两次结果。

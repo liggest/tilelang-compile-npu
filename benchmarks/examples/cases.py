@@ -192,16 +192,12 @@ SUITE = Suite(
         "addmm": Case(
             "examples.matmul_fusion:addmm", partial(matmul_bias_inputs, 13, 64, 64)
         ),
-        "group-amax": Case(
-            "examples.reductions_and_linear:group_amax", group_amax_inputs, (0, 0)
-        ),
+        "group-amax": Case("examples.rowwise:group_amax", group_amax_inputs, (0, 0)),
         "rms-scaled-linear": Case(
-            "examples.reductions_and_linear:rms_scaled_linear",
+            "examples.linear:rms_scaled_linear",
             rms_linear_inputs,
             (2e-5, 2e-6),
         ),
-        "fp8-linear": Case(
-            "examples.reductions_and_linear:fp8_linear", fp8_linear_inputs, (0, 0)
-        ),
+        "fp8-linear": Case("examples.linear:fp8_linear", fp8_linear_inputs, (0, 0)),
     },
 )
