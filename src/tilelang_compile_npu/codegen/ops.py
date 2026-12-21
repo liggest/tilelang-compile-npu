@@ -206,7 +206,8 @@ class TileLangOpsHandler(DefaultHandler):
         return self._unary("vneg", value)
 
     def exp(self, value):
-        return self._unary("vexp", value, precision="ftz_false")
+        # NPU eager Exp flushes subnormal results to zero.
+        return self._unary("vexp", value, precision="ftz_true")
 
     def log(self, value):
         # NPU eager log flushes positive FP32 subnormals to zero.
@@ -216,10 +217,16 @@ class TileLangOpsHandler(DefaultHandler):
         return self.reciprocal(self.add(self.exp(self.sub(0.0, value)), 1.0))
 
     def sqrt(self, value):
-        return self._unary("vsqrt", value, precision="ftz_false")
+        # CANN Sqrt0ULP selects the corrected path only for FP32 inputs.
+        precision = "ftz_true" if isinstance(value, PackedVector) else "ftz_false"
+        return self._unary("vsqrt", value, precision=precision)
 
     def rsqrt(self, value):
-        return self.reciprocal(self.sqrt(value))
+        # NPU rsqrt uses the hardware square root (including flush-to-zero)
+        # followed by correctly rounded division. Standalone sqrt differs.
+        root = self._unary("vsqrt", value, precision="ftz_true")
+        one = self.as_fp32(1.0)
+        return self._emit("T.simd.vdiv", one, root, "mask", 'precision="exact"')
 
     def abs(self, value):
         return self._unary("vabs", value)

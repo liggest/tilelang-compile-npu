@@ -58,6 +58,7 @@ def _check(
     signed_zero=False,
     exact=False,
     tilelang_options=None,
+    inductor_options=None,
 ):
     from torch._inductor.utils import run_and_get_code
 
@@ -70,6 +71,7 @@ def _check(
         options={
             "npu_backend": "tilelang",
             "tilelang_options": {"target": target, **(tilelang_options or {})},
+            **(inductor_options or {}),
         },
         dynamic=False,
         fullgraph=True,
@@ -169,6 +171,94 @@ def test_low_precision_bias_with_explicit_round_trip(target, dtype, tmp_path):
     _check(fn, (x, bias), target, tmp_path, exact=True)
     source = (tmp_path / "kernel_0.py").read_text()
     assert source.count("sat=False") == 2
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16))
+@pytest.mark.parametrize("fn", (torch.sqrt, torch.exp))
+def test_low_precision_unary_all_bit_patterns(target, dtype, fn, tmp_path):
+    x = torch.arange(65536, dtype=torch.int32).short().view(dtype)
+    _check(fn, (x.npu(),), target, tmp_path, exact=True, signed_zero=True)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("strict", (False, True))
+def test_fused_sqrt_distinguishes_bfloat16_from_explicit_fp32(target, strict, tmp_path):
+    def fn(x):
+        value = x.abs()
+        return value.sqrt().float() - value.float().sqrt()
+
+    # BF16 sqrt flushes these subnormal inputs, FP32 sqrt preserves them.
+    x = torch.arange(1, 128, dtype=torch.int16).view(torch.bfloat16)
+    x = torch.cat((x, -x, torch.tensor([2.0], dtype=x.dtype))).npu()
+    _check(
+        fn,
+        (x,),
+        target,
+        tmp_path,
+        exact=True,
+        inductor_options={"emulate_precision_casts": strict},
+    )
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_fp32_exp_underflow_matches_npu(target, tmp_path):
+    x = torch.linspace(-105.0, -80.0, 4097)
+    _check(torch.exp, (x.npu(),), target, tmp_path, exact=True)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_rsqrt_matches_npu_rounding_and_subnormals(target, tmp_path):
+    x = torch.rand(4097, generator=torch.Generator().manual_seed(17))
+    x[:7] = torch.tensor([0.0, -0.0, 1e-40, -1.0, torch.inf, -torch.inf, torch.nan])
+    _check(torch.rsqrt, (x.npu(),), target, tmp_path, exact=True, signed_zero=True)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16))
+def test_fused_residual_preserves_eager_precision(target, dtype, tmp_path):
+    def fn(x, delta):
+        return (x + delta) - x
+
+    x = torch.ones(129, dtype=dtype, device="npu")
+    delta = torch.full_like(x, torch.finfo(dtype).eps / 4)
+    # Rounding the intermediate sum erases delta in every lane. The same
+    # expression evaluated entirely in FP32 would return delta instead.
+    assert torch.count_nonzero(fn(x, delta)) == 0
+    assert torch.equal(fn(x.float(), delta.float()).to(dtype), delta)
+    _check(
+        fn,
+        (x, delta),
+        target,
+        tmp_path,
+        exact=True,
+        inductor_options={"emulate_precision_casts": True},
+    )
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16))
+@pytest.mark.parametrize(
+    "wide", (False, True), ids=("eager-boundaries", "explicit-fp32")
+)
+def test_fused_quick_gelu_respects_compute_dtype(target, dtype, wide, tmp_path):
+    def fn(x):
+        value = x.float() if wide else x
+        return (value * torch.sigmoid(1.702 * value)).to(x.dtype)
+
+    x = torch.linspace(-4, 4, 129).to(device="npu", dtype=dtype)
+    _check(
+        fn,
+        (x,),
+        target,
+        tmp_path,
+        exact=True,
+        inductor_options={"emulate_precision_casts": True},
+    )
+    source = (tmp_path / "kernel_0.py").read_text()
+    # All stages still run in one kernel. An explicit FP32 region needs
+    # only the final downcast, while eager low-precision math needs three.
+    assert source.count("sat=False") == (1 if wide else 3)
 
 
 @pytest.mark.parametrize("target", TARGETS)

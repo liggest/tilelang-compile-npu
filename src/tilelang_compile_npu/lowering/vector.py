@@ -18,6 +18,7 @@ def _last_axis_width(x, dim):
 
 def register_vector_lowerings():
     from torch._inductor import config, ir, lowering
+    from torch._inductor.virtualized import ops
     from torch_npu._inductor.lowering_patch import install_device_lowering_dispatch
 
     convert = torch.ops.prims.convert_element_type.default
@@ -62,6 +63,27 @@ def register_vector_lowerings():
     for op in scale_ops:
         lowering.lowerings[op] = lower_fp32_unary(op)
 
+    def lower_sqrt(op):
+        default = lowering.lowerings[op]
+
+        def lower(x):
+            dtype = x.get_dtype()
+            if dtype not in (torch.float16, torch.bfloat16):
+                return default(x)
+            # An inlined producer may still be an FP32 register. Preserve the
+            # input dtype that selects the NPU sqrt algorithm, even in a fusion.
+            return lowering.make_pointwise(
+                lambda value: ops.sqrt(
+                    ops.to_dtype(value, dtype, use_compute_types=False)
+                )
+            )(x)
+
+        return lower
+
+    sqrt_ops = (aten.sqrt.default, torch.ops.prims.sqrt.default)
+    for op in sqrt_ops:
+        lowering.lowerings[op] = lower_sqrt(op)
+
     # Unrolling short rows into pointwise strided loads bypasses the row
     # kernel. Keep the native reduction IR even below Inductor's threshold.
     row_ops = (
@@ -89,4 +111,4 @@ def register_vector_lowerings():
         return default_mean(x, *args, **kwargs)
 
     lowering.lowerings[aten.mean.dim] = lower_mean
-    install_device_lowering_dispatch((convert, *scale_ops, *row_ops))
+    install_device_lowering_dispatch((convert, *scale_ops, *sqrt_ops, *row_ops))

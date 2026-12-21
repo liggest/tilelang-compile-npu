@@ -18,6 +18,7 @@ def test_vector_dispatch_preserves_other_lowerings(monkeypatch):
     convert = torch.ops.prims.convert_element_type.default
     aten = torch.ops.aten
     unary_ops = (aten.log2.default, aten.ceil.default, aten.exp2.default)
+    sqrt_ops = (aten.sqrt.default, torch.ops.prims.sqrt.default)
     baseline = capture_lowering_baseline()
     active = lowering.lowerings.copy()
     monkeypatch.setattr(lowering, "lowerings", active)
@@ -29,7 +30,7 @@ def test_vector_dispatch_preserves_other_lowerings(monkeypatch):
         assert not add_to_fallback_set
         return lambda *args, **kwargs: op
 
-    for op in (convert, *unary_ops):
+    for op in (convert, *unary_ops, *sqrt_ops):
         monkeypatch.setitem(baseline.lowerings_copy, op, upstream)
         monkeypatch.setitem(active, op, upstream)
     monkeypatch.setattr(lowering, "fallback_handler", fallback)
@@ -55,6 +56,9 @@ def test_vector_dispatch_preserves_other_lowerings(monkeypatch):
         assert active[op](tensor(fp32)) == op
         assert active[op](tensor(torch.bfloat16)) == "upstream"
         assert active[op](tensor(fp32, "cpu")) == "upstream"
+    for op in sqrt_ops:
+        assert active[op](tensor(fp32)) == "upstream"
+        assert active[op](tensor(torch.bfloat16, "cpu")) == "upstream"
 
 
 def test_short_row_unrolling_is_disabled_only_in_npu_lowerings(monkeypatch):

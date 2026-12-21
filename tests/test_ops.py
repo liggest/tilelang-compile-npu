@@ -101,7 +101,8 @@ class CpuSimd:
         self.vector_ops += 1
         return torch.where(mask, fn(vector, scalar), 0.0)
 
-    def vdiv(self, left, right, mask):
+    def vdiv(self, left, right, mask, *, precision=None):
+        assert precision in (None, "exact")
         return self.binary(torch.div, left, right, mask)
 
     def vneg(self, value, mask):
@@ -118,13 +119,19 @@ class CpuSimd:
     def vexp(self, value, mask, *, precision):
         self.active(mask)
         self.vector(value)
-        assert precision == "ftz_false"
-        return torch.where(mask, torch.exp(value), 0.0)
+        assert precision == "ftz_true"
+        result = torch.exp(value)
+        result = torch.where(result < torch.finfo(value.dtype).tiny, 0.0, result)
+        return torch.where(mask, result, 0.0)
 
     def vsqrt(self, value, mask, *, precision):
         self.active(mask)
         self.vector(value)
-        assert precision == "ftz_false"
+        assert precision in ("ftz_false", "ftz_true")
+        if precision == "ftz_true":
+            value = torch.where(
+                value.abs() < torch.finfo(value.dtype).tiny, value * 0, value
+            )
         return torch.where(mask, torch.sqrt(value), 0.0)
 
     def vmax(self, left, right, mask):
@@ -368,11 +375,19 @@ def test_native_unary_math_lowering_with_tail(operation, intrinsics):
     ).repeat(8)[:64]
     actual, _ = execute(emitter, {"left": inputs}, valid=9)
     expected = getattr(torch, operation)(inputs)
+    if operation == "exp":
+        # NPU eager flushes exp(-90) even though it is representable in FP32.
+        expected[8] = 0.0
     torch.testing.assert_close(
         actual[:9], expected[:9], rtol=2e-7, atol=0, equal_nan=True
     )
     for intrinsic in intrinsics:
         assert f"T.simd.{intrinsic}(" in emitter.compute.getvalue()
+    if operation == "sqrt":
+        assert "precision='ftz_false'" in emitter.compute.getvalue()
+    elif operation == "rsqrt":
+        assert "precision='ftz_true'" in emitter.compute.getvalue()
+        assert 'precision="exact"' in emitter.compute.getvalue()
     assert torch.all(actual[9:] == 0)
 
 
