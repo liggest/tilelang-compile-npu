@@ -2,6 +2,7 @@
 
 import importlib
 
+import pytest
 import torch
 from torch._inductor import config
 
@@ -127,6 +128,60 @@ def test_triton_reload_replaces_only_its_own_erfc_decomposition(monkeypatch):
     loaders["default"]()
     assert seen[-1] == (replacement, user_decomposition)
     assert table[erfc_out] is user_decomposition
+
+
+@pytest.mark.parametrize(
+    "backend,emulate,device,marked,expected",
+    [
+        ("tilelang", True, "npu:0", True, True),
+        ("tilelang", True, "npu:0", False, False),
+        ("tilelang", True, "cpu", True, False),
+        ("tilelang", False, "npu:0", True, False),
+        ("default", True, "npu:0", True, False),
+    ],
+)
+def test_view_folding_precision(
+    monkeypatch, backend, emulate, device, marked, expected
+):
+    from torch._subclasses.fake_tensor import FakeTensorMode
+    from torch.fx.experimental.proxy_tensor import make_fx
+    from torch_npu._inductor.fx_passes import ascend_custom_passes as passes
+
+    from tilelang_compile_npu.loader import _patch_view_folding
+
+    original = passes.ascend_graph_pass.fold_sink_view
+    group = [original]
+    monkeypatch.setitem(
+        passes.ASCEND_CUSTOME_PASS_REGISTER, passes.PassType.POST, {0: group}
+    )
+    _patch_view_folding()
+    (fold,) = group
+    _patch_view_folding()
+    assert group == [fold]
+    monkeypatch.setenv("TORCHINDUCTOR_NPU_BACKEND", backend)
+    barrier = "low_precision_pointwise_barrier"
+    with FakeTensorMode(), config.patch(emulate_precision_casts=emulate):
+        x = torch.empty(2, 3, 4, device=device, dtype=torch.bfloat16)
+        # Exercise both rewrites in torch_npu on the same graph.
+        gm = make_fx(lambda a: (a.view(6, 4) + 2.0, a.view(3, 8).relu()))(x)
+        output = next(node for node in gm.graph.nodes if node.op == "output")
+        old_nodes = output.args[0]
+        for node in old_nodes:
+            if marked:
+                node.meta[barrier] = True
+            else:
+                node.meta.pop(barrier, None)
+        fold(gm.graph)
+        gm.graph.lint()
+        for old, view in zip(old_nodes, output.args[0], strict=True):
+            assert view.target == torch.ops.aten.view.default
+            assert barrier not in view.meta
+            replacement = view.args[0]
+            assert replacement.target == old.target
+            assert replacement.meta["val"].shape == x.shape
+            assert replacement.meta.get(barrier, False) is expected
+        assert not gm._replace_hooks
+        assert not gm._create_node_hooks
 
 
 def test_install_leaves_newer_native_loader_intact(monkeypatch):
