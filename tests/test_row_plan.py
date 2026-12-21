@@ -39,7 +39,7 @@ def test_shared_row_plan_is_immutable_and_replayed_only_once():
         with pytest.raises(FrozenInstanceError):
             plan.width = 1
         assert (plan.rows, plan.width, plan.blocks, plan.rounds) == (13, 65, 8, 2)
-        assert plan.has_shared_row_input()
+        assert plan.has_shared_row_input(1)
         assert len(plan.inputs) == 1
         assert all(phase.inputs == plan.input_tiles for phase in plan.phases)
         assert plan.outputs == tuple(graph.get_output_names())
@@ -70,7 +70,7 @@ def test_shared_row_scalar_does_not_count_as_a_shared_vector():
         left, right = plan.phases
         (shared,) = set(left.inputs).intersection(right.inputs)
         assert shared.elements == 1
-        assert not plan.has_shared_row_input()
+        assert not plan.has_shared_row_input(1)
 
 
 @pytest.mark.parametrize("scalar_first", [False, True])
@@ -115,7 +115,7 @@ def test_equal_length_reads_with_different_origins_are_distinct_tiles():
         a, b = plan.input_tiles
         assert a.buffer is b.buffer and a.elements == b.elements == 65
         assert {a.row_slice.start, b.row_slice.start} == {130 * ROW, 130 * ROW + 65}
-        assert not plan.has_shared_row_input()
+        assert not plan.has_shared_row_input(1)
         assert not scheduler.get_backend(left.get_device()).can_fuse_horizontal(
             left, right
         )

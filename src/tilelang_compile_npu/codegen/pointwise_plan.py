@@ -49,10 +49,9 @@ class PointwisePlan:
     def numel(self) -> int:
         return prod(self.output_shape)
 
-    def has_shared_dense_input(self) -> bool:
-        return len(self.dense_reads) == 2 and not self.dense_reads[0].isdisjoint(
-            self.dense_reads[1]
-        )
+    def has_shared_dense_input(self, split: int) -> bool:
+        left = set().union(*self.dense_reads[:split])
+        return any(not left.isdisjoint(reads) for reads in self.dense_reads[split:])
 
 
 def plan_pointwise(

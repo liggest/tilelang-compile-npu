@@ -188,9 +188,9 @@ class TileLangScheduling(BaseScheduling):
         else:
             if not fusion.is_independent_pair(node1, node2):
                 return False
-            if node1.is_reduction() != node2.is_reduction():
+            if row and any(not node.is_reduction() for node in nodes):
                 return False
-            if not row and not fusion.same_pointwise_domain(node1, node2):
+            if not row and not fusion.same_pointwise_domain(nodes):
                 return False
 
         kernel = self._vector_kernel(FusedSchedulerNode.fuse(node1, node2))
@@ -200,8 +200,14 @@ class TileLangScheduling(BaseScheduling):
             why("TileLang fusion planning failed: %s", error)
             return False
         if not vertical:
+            # FusedSchedulerNode.fuse preserves the two groups' original order.
+            split = len(node1.get_nodes())
+            if row and any(phase.wait_for for phase in plan.phases):
+                return False
             shared = (
-                plan.has_shared_row_input() if row else plan.has_shared_dense_input()
+                plan.has_shared_row_input(split)
+                if row
+                else plan.has_shared_dense_input(split)
             )
             if not shared:
                 why("TileLang siblings need a shared row or dense input")

@@ -274,12 +274,11 @@ class RowPlan:
     def outputs(self) -> tuple[str, ...]:
         return tuple(tile.buffer.name for tile in self.output_tiles)
 
-    def has_shared_row_input(self) -> bool:
-        """Check two siblings for a common vector load, excluding scalars."""
-        if len(self.phases) != 2:
-            return False
-        left, right = self.phases
-        shared = set(left.inputs).intersection(right.inputs)
+    def has_shared_row_input(self, split: int) -> bool:
+        """Require the same external vector slice on both sides of the split."""
+        left = {tile for phase in self.phases[:split] for tile in phase.inputs}
+        right = {tile for phase in self.phases[split:] for tile in phase.inputs}
+        shared = left & right
         return any(
             tile in shared and tile.elements == self.width for tile in self.input_tiles
         )

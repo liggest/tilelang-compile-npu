@@ -28,18 +28,29 @@ def _functional_node(node: BaseSchedulerNode) -> bool:
 
 
 def is_independent_pair(node1: BaseSchedulerNode, node2: BaseSchedulerNode) -> bool:
-    """Limit horizontal fusion to two independent, ungrouped computations."""
-    if not _functional_node(node1) or not _functional_node(node2):
+    """Check both groups, including dependencies hidden by their fused names."""
+    if node1.scheduler is not node2.scheduler:
         return False
-    if (
-        node1 is node2
-        or node1.scheduler is not node2.scheduler
-        or node1.get_device() != node2.get_device()
+    # Specialized fused nodes (foreach, nested reductions, ...) own their schedule.
+    if any(
+        type(group) not in (SchedulerNode, FusedSchedulerNode)
+        for group in (node1, node2)
     ):
         return False
+    nodes = [*node1.get_nodes(), *node2.get_nodes()]
+    scheduler = node1.scheduler
+    if len(set(nodes)) != len(nodes) or any(
+        not _functional_node(node)
+        or node.scheduler is not scheduler
+        or node.get_device() != nodes[0].get_device()
+        for node in nodes
+    ):
+        return False
+    if len({scheduler.get_node_stream(node) for node in nodes}) != 1:
+        return False
     return not (
-        node1.get_name() in node2.ancestors
-        or node2.get_name() in node1.ancestors
+        node1.get_operation_names() & node2.ancestors
+        or node2.get_operation_names() & node1.ancestors
         or node1.get_buffer_names() & node2.used_buffer_names()
         or node2.get_buffer_names() & node1.used_buffer_names()
     )
@@ -88,7 +99,7 @@ def _pointwise_domain(node: BaseSchedulerNode):
     return shape
 
 
-def _pointwise_accesses(nodes):
+def _pointwise_accesses(nodes, *, require_same_shape=False):
     """Check every internal edge and return the buffers read by each node."""
     domain = _pointwise_domain(nodes[0])
     if domain is None:
@@ -99,6 +110,8 @@ def _pointwise_accesses(nodes):
     for node in nodes[1:]:
         shape = _pointwise_domain(node)
         if shape is None or prod(shape) != numel:
+            return None
+        if require_same_shape and shape != domain:
             return None
         if node.get_device() != nodes[0].get_device():
             return None
@@ -156,10 +169,9 @@ def can_fuse_vertical(node1: BaseSchedulerNode, node2: BaseSchedulerNode) -> boo
     return node1.scheduler.can_fuse_vertical(node1, node2)
 
 
-def same_pointwise_domain(node1: SchedulerNode, node2: SchedulerNode) -> bool:
-    """Independent outputs need no internal edge proof. The plan checks reads."""
-    domain = _pointwise_domain(node1)
-    return domain is not None and _pointwise_domain(node2) == domain
+def same_pointwise_domain(nodes) -> bool:
+    """Existing groups may contain vertical edges. Recheck their original indices."""
+    return _pointwise_accesses(nodes, require_same_shape=True) is not None
 
 
 def private_buffers(fused_node: BaseSchedulerNode) -> set[str]:

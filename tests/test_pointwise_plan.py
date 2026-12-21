@@ -205,7 +205,7 @@ def test_shared_dense_inputs_are_counted_once_and_bool_uses_one_byte(
         pair = FusedSchedulerNode.fuse(*scheduler.nodes)
         kernel = TileLangKernel(pair, max_blocks=4)
         plan = kernel.plan()
-        assert plan.has_shared_dense_input()
+        assert plan.has_shared_dense_input(1)
         assert len(plan.inputs) == len(plan.outputs) == 2
         assert plan.ub.total_bytes == (3 * 2 + 1) * size * versions
         source = kernel.codegen()

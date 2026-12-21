@@ -199,6 +199,53 @@ def row_pair(x):
     return x.sum(-1), x.amax(-1)
 
 
+def branch(x, b, w):
+    a = x + b
+    return a, torch.relu(a), x * w
+
+
+def two_groups(x, b, w):
+    a, c = x + b, x * w
+    return a, torch.relu(a), c, c * c
+
+
+def row_triple(x, b, w):
+    return (x + b).sum(-1), (x * w).amax(-1), x.amin(-1)
+
+
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+@pytest.mark.parametrize(
+    "model,outputs,dtype",
+    [
+        (branch, 3, torch.float32),
+        (two_groups, 4, torch.float32),
+        (two_groups, 4, torch.float16),
+        (two_groups, 4, torch.bfloat16),
+        (row_triple, 3, torch.float32),
+    ],
+)
+def test_horizontal_fusion_extends_groups(model, outputs, dtype, target, tmp_path):
+    # Expose intermediate values via graph outputs, without forcing realization.
+    x = (torch.arange(13 * 65).view(13, 65) % 37 - 18).float()
+    b, w = x[0].clone(), x[1].clone()
+    if model is row_triple:
+        x[1:4, -1] = torch.tensor([torch.nan, torch.inf, -torch.inf])
+    else:
+        # Consumers must see the rounded visible intermediates.
+        x, b, w = x / 3, b / 7, w / 11
+    inputs = tuple(t.to(device="npu", dtype=dtype) for t in (x, b, w))
+    before, records, wrappers = run_observed(
+        model, inputs, target, tmp_path, realize=False
+    )
+    (record,) = records
+    assert record["nodes"] == record["bodies"] == len(before) == outputs
+    assert not record["private"]
+    (source,) = tilelang_call_sources(wrappers)
+    assert source.count("T.copy(in_ptr") == 3
+    for i in range(outputs):
+        assert source.count(f", out_ptr{i}_flat[") == 1
+
+
 @pytest.mark.parametrize("target", ["ascend", "pto"])
 @pytest.mark.parametrize("model", [pointwise_pair, row_pair])
 def test_ub_capacity_splits_horizontal_pair(model, target, tmp_path):

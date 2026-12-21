@@ -374,7 +374,7 @@ def test_different_reads_of_the_same_input_do_not_justify_row_fusion():
     with tilelang_graph(model, args, fuse=False) as (_, scheduler):
         plan = TileLangRowKernel(scheduler.nodes, max_blocks=1).plan()
         assert len(plan.inputs) == 3 and len(plan.input_tiles) == 4
-        assert not plan.has_shared_row_input()
+        assert not plan.has_shared_row_input(1)
         assert_horizontal_rejected(*scheduler.nodes)
 
 
@@ -383,14 +383,116 @@ def test_different_reads_of_the_same_input_do_not_justify_row_fusion():
     [
         pytest.param(lambda x, b, s: (x + b, x * s, x - s), id="three-siblings"),
         pytest.param(
-            lambda x, b, s: (x.sum(-1), x.square().sum(-1)), id="realized-square"
+            lambda x, b, s: ((x + b).sum(-1), (x * s).amax(-1), x.amin(-1)),
+            id="three-reductions",
         ),
     ],
 )
-def test_horizontal_fusion_cannot_absorb_an_existing_group(fn):
-    with tilelang_graph(fn, inputs((13, 65)), realize=True) as (_, scheduler):
-        assert scheduler.num_orig_nodes == 3
+def test_horizontal_fusion_absorbs_a_third_sibling(fn):
+    with tilelang_graph(fn, inputs((13, 65))) as (graph, scheduler):
+        (group,) = scheduler.nodes
+        assert len(group.get_nodes()) == scheduler.num_orig_nodes == 3
+        assert group.get_buffer_names() == set(graph.get_output_names())
+
+
+def test_horizontal_fusion_only_extends_simple_reduction_groups():
+    def model(x):
+        return x.sum(-1), x.square().sum(-1)
+
+    with tilelang_graph(model, [torch.randn(13, 65)], realize=True) as (_, scheduler):
         assert sorted(len(n.get_nodes()) for n in scheduler.nodes) == [1, 2]
+
+
+@pytest.mark.parametrize(
+    "fn",
+    [
+        pytest.param(lambda x: (x + 1, x * 2, x - 1), id="pointwise"),
+        pytest.param(lambda x: (x.sum(-1), x.amax(-1), x.amin(-1)), id="row"),
+    ],
+)
+def test_horizontal_group_must_fit_the_combined_ub_budget(fn):
+    with tilelang_graph(fn, [torch.randn(1, 64)], fuse=False) as (_, scheduler):
+        a, b, c = scheduler.nodes
+        backend = scheduler.get_backend(a.get_device())
+        group = FusedSchedulerNode.fuse(a, b)
+        # One input and three visible outputs, each padded to one register.
+        required = 4 * 64 * 4
+        with patch.object(backend, "_vector_limits", return_value=(4, required - 1)):
+            assert backend.can_fuse_horizontal(a, b)
+            assert_horizontal_rejected(group, c)
+        with patch.object(backend, "_vector_limits", return_value=(4, required)):
+            assert backend.can_fuse_horizontal(group, c)
+
+
+def test_horizontal_fusion_checks_all_members_on_both_sides():
+    def model(x, y, z):
+        return x + 1, x - y, z * y, z + 2
+
+    with tilelang_graph(model, inputs(), fuse=False) as (_, scheduler):
+        a, b, c, d = scheduler.nodes
+        left, right = FusedSchedulerNode.fuse(a, b), FusedSchedulerNode.fuse(c, d)
+        backend = scheduler.get_backend(a.get_device())
+        assert backend.can_fuse_horizontal(left, right)
+        assert backend.can_fuse_horizontal(right, left)
+        assert_horizontal_rejected(left, FusedSchedulerNode.fuse(b, c))
+        for attr in ("has_side_effects", "has_aliasing_or_mutation"):
+            with patch.object(b, attr, return_value=True):
+                assert_horizontal_rejected(left, right)
+        scheduler.node_to_stream[b] = 1
+        assert_horizontal_rejected(left, right)
+
+
+@pytest.mark.parametrize(
+    "fn,shapes",
+    [
+        pytest.param(
+            lambda x, y, b: (x + b, x - b, y * b),
+            [(13, 65), (13, 65), (65,)],
+            id="only-bias-across-groups",
+        ),
+        pytest.param(
+            lambda x: (x[:, :65].sum(-1), x[:, :65].amax(-1), x[:, 65:].amin(-1)),
+            [(13, 130)],
+            id="different-row-slice",
+        ),
+        pytest.param(
+            lambda x: (x + 1, x - 1, x.flatten() * 2),
+            [(13, 65)],
+            id="different-output-domain",
+        ),
+    ],
+)
+def test_internal_reuse_does_not_justify_group_fusion(fn, shapes):
+    args = [torch.randn(shape) for shape in shapes]
+    with tilelang_graph(fn, args, fuse=False) as (_, scheduler):
+        a, b, c = scheduler.nodes
+        assert scheduler.get_backend(a.get_device()).can_fuse_horizontal(a, b)
+        assert_horizontal_rejected(FusedSchedulerNode.fuse(a, b), c)
+
+
+def test_group_fusion_rejects_an_indirect_dependency_on_one_member():
+    def model(x):
+        a, b = x + 1, x - 1
+        return a, b, torch.relu(b) * x
+
+    with tilelang_graph(model, [torch.randn(13, 65)], realize=True, fuse=False) as (
+        _,
+        scheduler,
+    ):
+        a, b, _, last = scheduler.nodes
+        assert b.get_name() in last.ancestors
+        assert not b.get_buffer_names() & last.used_buffer_names()
+        assert_horizontal_rejected(FusedSchedulerNode.fuse(a, b), last)
+
+
+def test_horizontal_fusion_rechecks_original_indices_inside_a_group():
+    def model(x, y, z):
+        t = x + y
+        return t, t.t() * z, x - z
+
+    with tilelang_graph(model, inputs(), fuse=False) as (_, scheduler):
+        a, b, c = scheduler.nodes
+        assert_horizontal_rejected(FusedSchedulerNode.fuse(a, b), c)
 
 
 def test_vertical_fork_does_not_require_horizontal_fusion():
