@@ -135,6 +135,7 @@ def test_grouped_amax_reuses_the_token_scale(tmp_path, monkeypatch):
         pytest.param(
             rmsnorm_and_inverse, (7, 768), torch.bfloat16, True, id="wide-bf16-inverse"
         ),
+        pytest.param(rmsnorm, (13, 4096), torch.bfloat16, True, id="wide-bf16"),
     ],
 )
 def test_rmsnorm_fuses_the_row_and_preserves_outputs(

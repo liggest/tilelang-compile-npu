@@ -1,19 +1,8 @@
 """NPU lowering choices for row reductions and low-precision scale arithmetic."""
 
-import sympy
 import torch
 
-from ..codegen.resources import LANES
-
-
-def _last_axis_width(x, dim):
-    if not isinstance(dim, (tuple, list)) or len(dim) != 1:
-        return None
-    shape = x.get_size()
-    if not shape or dim[0] not in (-1, len(shape) - 1):
-        return None
-    width = shape[-1]
-    return int(width) if isinstance(width, (int, sympy.Integer)) else None
+from .row_sum import SUM_OPS, row_reduction
 
 
 def register_vector_lowerings():
@@ -84,31 +73,19 @@ def register_vector_lowerings():
     for op in sqrt_ops:
         lowering.lowerings[op] = lower_sqrt(op)
 
+    for op in SUM_OPS:
+        lowering.lowerings[op] = row_reduction(op)
+
     # Unrolling short rows into pointwise strided loads bypasses the row
     # kernel. Keep the native reduction IR even below Inductor's threshold.
     row_ops = (
         aten.amin.default,
         aten.amax.default,
-        aten.sum.dim_IntList,
-        aten.mean.dim,
+        *SUM_OPS,
     )
     for op in row_ops:
         lowering.lowerings[op] = config.patch(unroll_reductions_threshold=0)(
             lowering.lowerings[op]
         )
 
-    default_mean = lowering.lowerings[aten.mean.dim]
-    native_mean = lowering.fallback_handler(aten.mean.dim, add_to_fallback_set=False)
-
-    def lower_mean(x, *args, **kwargs):
-        if config.emulate_precision_casts:
-            dim = args[0] if args else kwargs.get("dim")
-            width = _last_axis_width(x, dim)
-            # Eager can change its reduction tree beyond two vectors. Multiplying
-            # by a rounded reciprocal can also differ for non-power-of-two widths.
-            if width and (width > 2 * LANES or width & (width - 1)):
-                return native_mean(x, *args, **kwargs)
-        return default_mean(x, *args, **kwargs)
-
-    lowering.lowerings[aten.mean.dim] = lower_mean
     install_device_lowering_dispatch((convert, *scale_ops, *sqrt_ops, *row_ops))

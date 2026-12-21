@@ -26,6 +26,7 @@ from .indexing import (
 from .ops import TileLangOpsHandler
 from .resources import LANES, UBAllocation, UBUsage, VFPressure, VFRegisterTrace
 from .row_segments import RowSegments, plan_segments, reduction_scans, render_segments
+from .row_tree import GroupedSum, SumTree
 
 MAX_BATCH_WIDTH = 256
 MAX_WIDTH = 4096  # Wider rows require the single-input FP32 scan contract.
@@ -79,10 +80,11 @@ class RowTile:
 class RowPhase(WrapperHandler):
     """Add reduction protocol to the shared arithmetic handler for one LoopBody."""
 
-    def __init__(self, kernel, elements, reduction_kind=None):
+    def __init__(self, kernel, elements, reduction_kind=None, *, tree=None):
         self.kernel = kernel
         self.elements = elements
         self.reduction_kind = reduction_kind
+        self.tree = tree
         self.lines = IndentedBuffer()
         self.loaded = {}
         self.result = None
@@ -134,6 +136,9 @@ class RowPhase(WrapperHandler):
 
     def store_reduction(self, name, index, value):
         self.result = self.kernel.access(name, index, 1, output=True)
+        if self.tree:
+            self.lines.writeline(self.tree.store(value))
+            return
         _, combine, _ = REDUCTIONS[self.reduction_kind]
         valid = self.emit(f"T.simd.vsel({value}, identity, mask)")
         self.trace.record(valid, (value,))
@@ -152,6 +157,7 @@ class RowPhase(WrapperHandler):
             last_use=last_use,
             pressure=self.trace.pressure(),
             force_serial=self.kernel.force_serial,
+            tree=self.tree,
         )
 
 
@@ -166,6 +172,7 @@ class RowPhasePlan:
     last_use: int  # Inclusive. The GM writeback follows the final VF scope.
     pressure: VFPressure
     force_serial: bool = False
+    tree: SumTree | None = None
 
     @property
     def chunks(self) -> int:
@@ -189,6 +196,13 @@ class RowPhasePlan:
             tile.name: tile.address(batched=batched, bindings=bindings)
             for tile in (*self.inputs, self.output)
         }
+        if self.tree:
+            self.tree.render(
+                source,
+                self.body_template.format_map(addresses),
+                addresses[self.output.name],
+            )
+            return
         source.writeline("with T.SimdVF():")
         if batched:
             with source.indent():
@@ -267,6 +281,11 @@ class RowPlan:
     segments: RowSegments | None = None
 
     @property
+    def tree(self) -> SumTree | None:
+        # Ordered sums of the same shape run sequentially and share scratch.
+        return next((p.tree for p in self.phases if p.tree), None)
+
+    @property
     def output_tiles(self) -> tuple[RowTile, ...]:
         return tuple(p.output for p in self.phases if p.last_use == len(self.phases))
 
@@ -298,6 +317,10 @@ class RowPlan:
         if over:
             whole = self._reuse_private_tiles()
             over = whole.ub.total_bytes > capacity
+        if self.tree:
+            # Segmenting would change the tree. Its scratch holds one row.
+            whole.ub.check(capacity)
+            return whole
         # Beyond the original general-purpose range, retain the same input,
         # precision and dependency requirements for both execution paths.
         if self.width > MAX_WIDTH or over:
@@ -486,6 +509,10 @@ class TileLangRowKernel:
                 phases=self.phases,
                 ub=UBUsage(tuple(self.allocations)),
             )
+            if tree := base.tree:
+                base = replace(
+                    base, ub=UBUsage((*base.ub.allocations, *tree.scratch()))
+                )
             self._plan = base.fit(self.ub_capacity_bytes)
         return self._plan
 
@@ -538,7 +565,9 @@ class TileLangRowKernel:
                     raise NotImplementedError(
                         "TileLang requires an independent sum, max or min by row"
                     )
-                phase = RowPhase(self, self.width, kind)
+                data = node.node.data
+                tree = data.tree if isinstance(data, GroupedSum) else None
+                phase = RowPhase(self, self.width, kind, tree=tree)
                 indices, reduce_indices = loop_indices(sizes, self.row), [self.col]
             else:
                 elements = prod(sizes)
@@ -586,6 +615,8 @@ class TileLangRowKernel:
                         f"{tile.name} = T.alloc_shared(({tile.elements},), "
                         f'"{TILE_DTYPES[tile.dtype]}")'
                     )
+                if tree := plan.tree:
+                    tree.initialize(source)
                 if plan.segments is None:
                     self._load_inputs(source, plan, invariant=True)
                 source.writeline(f"for iteration in T.serial({plan.rounds}):")
