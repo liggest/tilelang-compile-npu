@@ -19,6 +19,10 @@ def silu(x):
     return torch.nn.functional.silu(x)
 
 
+def quick_gelu(x):
+    return x * torch.sigmoid(1.702 * x)
+
+
 def masked_sqrt(x, enabled):
     valid = enabled & (x >= 0) & ~torch.isinf(x)
     return torch.where(valid, x, 0.0).sqrt(), valid
@@ -33,19 +37,21 @@ def flatten_only(x, bias, scale):
     return flatten_with_features(x, bias, scale)[1]
 
 
-def make_case(op, width):
+def make_case(op, width, dtype=torch.float32):
     if op in ("flatten", "flatten-only"):
         model = flatten_with_features if op == "flatten" else flatten_only
         generator = torch.Generator().manual_seed(42)
 
         def values(*shape):
-            return torch.randint(-32, 33, shape, generator=generator).float() / 16
+            return torch.randint(-32, 33, shape, generator=generator).to(dtype) / 16
 
         x = values(1024, width)
         return model, (x, values(width), values(x.numel()))
 
     shape = (2, 3, width)
-    a = torch.randn(shape, dtype=torch.float32)
+    a = torch.randn(shape, dtype=dtype)
+    if op == "quick-gelu":
+        return quick_gelu, (a,)
     if op == "silu":
         return silu, (a,)
     if op == "masked-sqrt":
@@ -54,8 +60,8 @@ def make_case(op, width):
         enabled = torch.rand(shape) > 0.25
         return masked_sqrt, (a, enabled)
     b = torch.randn_like(a)
-    bias = torch.randn(width, dtype=torch.float32)
-    scale = torch.tensor(0.25, dtype=torch.float32)
+    bias = torch.randn(width, dtype=dtype)
+    scale = torch.tensor(0.25, dtype=dtype)
     return pointwise, (a, b, bias, scale)
 
 
@@ -63,8 +69,21 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--op",
-        choices=("affine", "silu", "masked-sqrt", "flatten", "flatten-only"),
+        choices=(
+            "affine",
+            "silu",
+            "quick-gelu",
+            "masked-sqrt",
+            "flatten",
+            "flatten-only",
+        ),
         default="affine",
+    )
+    parser.add_argument(
+        "--dtype",
+        choices=("float32", "float16", "bfloat16"),
+        default="float32",
+        help="Floating-point input dtype for the selected example.",
     )
     parser.add_argument("--target", choices=("ascend", "pto"), default="ascend")
     parser.add_argument("--width", type=int, default=65)
@@ -73,21 +92,28 @@ def main():
         parser.error("--width must be positive")
 
     tlcn.install()
-    model, inputs = make_case(args.op, args.width)
+    model, inputs = make_case(args.op, args.width, getattr(torch, args.dtype))
     compiled = torch.compile(
         model,
         backend="inductor",
         options={
             "npu_backend": "tilelang",
             "tilelang_options": {"target": args.target},
+            "emulate_precision_casts": args.dtype != "float32",
         },
         dynamic=False,
         fullgraph=True,
     )
     with torch.inference_mode():
-        expected = model(*inputs)
-        output = compiled(*(value.npu() for value in inputs))
-        rtol, atol = (0, 0) if args.op in ("flatten", "flatten-only") else (1e-5, 1e-6)
+        device_inputs = tuple(value.npu() for value in inputs)
+        precise = args.dtype != "float32"
+        expected = model(*(device_inputs if precise else inputs))
+        output = compiled(*device_inputs)
+        rtol, atol = (
+            (0, 0)
+            if precise or args.op in ("flatten", "flatten-only")
+            else (1e-5, 1e-6)
+        )
         torch.testing.assert_close(
             output, expected, check_device=False, rtol=rtol, atol=atol
         )

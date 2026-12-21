@@ -275,6 +275,20 @@ def test_report_preserves_measurements_when_profiler_fails(
     assert "| 3.000 | — |" in markdown
 
 
+@pytest.mark.parametrize(
+    "op", ["affine", "silu", "quick-gelu", "masked-sqrt", "flatten", "flatten-only"]
+)
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_pointwise_example_input_types(op, dtype):
+    from examples.pointwise import make_case
+
+    _, args = make_case(op, 65, dtype)
+    if op == "masked-sqrt":
+        assert args[1].dtype == torch.bool
+        args = args[:1]
+    assert all(t.dtype == dtype for t in args)
+
+
 def test_example_model_has_independent_benchmark_inputs_and_reproducible_seeds():
     cases = load_cases(select_suites(("examples",), discover_suites()))
 

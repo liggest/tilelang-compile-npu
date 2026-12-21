@@ -132,6 +132,11 @@ SUITE = Suite(
         "silu": Case(
             "examples.pointwise:silu", normal_inputs((2, 3, 1024)), FP32_TOLERANCE
         ),
+        "quick-gelu": Case(
+            "examples.pointwise:quick_gelu",
+            normal_inputs((1, 50, 3072)),
+            FP32_TOLERANCE,
+        ),
         "masked-sqrt": Case(
             "examples.pointwise:masked_sqrt", masked_sqrt_inputs, FP32_TOLERANCE
         ),
@@ -139,6 +144,9 @@ SUITE = Suite(
             "examples.rowwise:row_min", partial(row_inputs, 13, "float32", width=3)
         ),
         "row-sum": Case("examples.rowwise:row_sum", partial(row_inputs, 13, "float32")),
+        "layer-norm": Case(
+            "examples.rowwise:layer_norm", normal_inputs((1, 50, 768), (768,), (768,))
+        ),
         "rmsnorm": Case(
             "examples.rowwise:rmsnorm",
             partial(row_inputs, 13, "bfloat16", weighted=True),

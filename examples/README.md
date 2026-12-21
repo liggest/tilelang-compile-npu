@@ -15,21 +15,24 @@ python examples/minimal_add.py --target pto --numel 1025
 
 ## 逐元素计算、广播和掩码
 
-[pointwise.py](pointwise.py) 的 `affine` 用例计算 `relu((a - b) * scale + bias + 0.125)`，将标量 `scale` 和长度为 `width` 的偏置广播到形状为 `[2, 3, width]` 的输入上。`silu` 演示 SiLU 激活函数，`masked-sqrt` 对掩码选中的非负有限值求平方根，并返回有效位置的掩码。
+[pointwise.py](pointwise.py) 的 `affine` 用例计算 `relu((a - b) * scale + bias + 0.125)`，将标量 `scale` 和长度为 `width` 的偏置广播到形状为 `[2, 3, width]` 的输入上。`silu` 演示 SiLU 激活函数，`quick-gelu` 计算 `x * sigmoid(1.702 * x)`，`masked-sqrt` 对掩码选中的非负有限值求平方根，并返回有效位置的掩码。
 
 `flatten` 和 `flatten-only` 都给二维输入加上列偏置，展平后再与一维缩放向量逐元素相乘。`flatten` 同时返回加偏置后的二维张量和最终的一维结果，`flatten-only` 只返回一维结果。
 
 ```bash
 python examples/pointwise.py --op affine --target ascend --width 65
 python examples/pointwise.py --op silu --target pto --width 1024
+python examples/pointwise.py --op quick-gelu --target pto --dtype bfloat16 --width 3072
 python examples/pointwise.py --op masked-sqrt --target ascend
 python examples/pointwise.py --op flatten --width 129 --target ascend
 python examples/pointwise.py --op flatten-only --width 129 --target ascend
 ```
 
+`--width` 为正整数。所有逐元素示例均可通过 `--dtype float32|float16|bfloat16` 指定浮点输入类型，布尔掩码保持不变。低精度时保留逐算子舍入，与 NPU eager 对照。
+
 ## 按行计算
 
-[rowwise.py](rowwise.py) 将输入的最后一维视为一行，各行独立计算。`sum` 和 `amin` 分别求每行的和与最小值，`rmsnorm`、`softmax` 和 `log-softmax` 保留每行的长度。`softmax-stats` 还会返回每行的最大值和归一化分母。
+[rowwise.py](rowwise.py) 将输入的最后一维视为一行，各行独立计算。`sum` 和 `amin` 分别求每行的和与最小值，`rmsnorm`、`layer-norm`、`softmax` 和 `log-softmax` 保留每行的长度。`softmax-stats` 还会返回每行的最大值和归一化分母。
 
 `group-amax` 的输入形状为 `[rows, 2, width]`。每个 token 的两组数据共用一个缩放值，每组独立加权、缩放，再求绝对值的最大值。
 
@@ -38,6 +41,7 @@ python examples/rowwise.py --op sum --width 129 --target ascend
 python examples/rowwise.py --op amin --width 3 --target ascend
 python examples/rowwise.py --op group-amax --width 32 --target ascend
 python examples/rowwise.py --op rmsnorm --rows 2048 --width 128 --dtype bfloat16 --target pto
+python examples/rowwise.py --op layer-norm --width 768 --dtype bfloat16 --target ascend
 python examples/rowwise.py --op softmax --rows 1 --dtype float16 --target ascend
 python examples/rowwise.py --op softmax-stats --width 32769 --target ascend
 python examples/rowwise.py --op log-softmax --target pto

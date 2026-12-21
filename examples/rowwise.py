@@ -5,6 +5,7 @@ import argparse
 import torch
 
 import tilelang_compile_npu as tlcn
+from tilelang_compile_npu.codegen.row import MAX_WIDTH
 
 
 def row_sum(x):
@@ -27,6 +28,10 @@ def rmsnorm(x, weight):
     wide = x.float()
     inverse_rms = (wide.square().mean(dim=-1, keepdim=True) + 1e-5).rsqrt()
     return (wide * inverse_rms * weight.float()).to(x.dtype)
+
+
+def layer_norm(x, weight, bias):
+    return torch.nn.functional.layer_norm(x, (x.shape[-1],), weight, bias)
 
 
 def softmax_with_stats(x):
@@ -56,8 +61,11 @@ def make_inputs(op, rows, width, dtype):
         x = torch.randint(-32, 33, shape, generator=generator).to(dtype) / 16
     else:
         x = torch.randn(shape, generator=generator, dtype=dtype)
-    if op == "rmsnorm":
-        return x, torch.linspace(0.5, 1.5, width, dtype=dtype)
+    if op in ("rmsnorm", "layer-norm"):
+        weight = torch.linspace(0.5, 1.5, width, dtype=dtype)
+        if op == "layer-norm":
+            return x, weight, torch.linspace(-0.25, 0.25, width, dtype=dtype)
+        return x, weight
     return (x,)
 
 
@@ -67,6 +75,7 @@ def main():
         "amin": row_min,
         "group-amax": group_amax,
         "rmsnorm": rmsnorm,
+        "layer-norm": layer_norm,
         "softmax": stable_softmax,
         "softmax-stats": softmax_with_stats,
         "log-softmax": log_softmax,
@@ -93,19 +102,22 @@ def main():
         parser.error("group-amax requires --dtype float32")
     if args.rows < 1 or args.width < 2:
         parser.error("use positive --rows and --width of at least 2")
-    if args.width > 4096 and (
-        args.dtype != "float32" or args.op in ("group-amax", "rmsnorm", "log-softmax")
+    if args.width > MAX_WIDTH and (
+        args.dtype != "float32"
+        or args.op in ("group-amax", "rmsnorm", "layer-norm", "log-softmax")
     ):
         parser.error("above 4096 columns use FP32 sum, amin, softmax or softmax-stats")
 
     tlcn.install()
     model = models[args.op]
+    precise_norm = args.op == "layer-norm" and args.dtype != "float32"
     compiled = torch.compile(
         model,
         backend="inductor",
         options={
             "npu_backend": "tilelang",
             "tilelang_options": {"target": args.target},
+            "emulate_precision_casts": precise_norm,
         },
         fullgraph=True,
         dynamic=False,
@@ -114,9 +126,12 @@ def main():
     dtype = getattr(torch, args.dtype)
     inputs = make_inputs(args.op, args.rows, args.width, dtype)
     with torch.inference_mode():
-        expected = model(*inputs)
-        output = compiled(*(value.npu() for value in inputs))
-        if args.op == "group-amax":
+        device_inputs = tuple(value.npu() for value in inputs)
+        expected = model(*(device_inputs if precise_norm else inputs))
+        output = compiled(*device_inputs)
+        if precise_norm:
+            torch.testing.assert_close(output, expected, rtol=0, atol=0)
+        elif args.op == "group-amax":
             torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
         else:
             torch.testing.assert_close(output, expected, check_device=False)

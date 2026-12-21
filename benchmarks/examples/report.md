@@ -126,3 +126,26 @@ Both metrics are in µs per model call. Speedup is eager time / backend time.
 | examples/fp8-linear | Inductor / Triton-Ascend | 41.177 | 1.15× | 4.694 | 3.13× |
 | examples/fp8-linear | Inductor / TileLang / Ascend | 62.850 | 0.75× | 10.938 | 1.34× |
 | examples/fp8-linear | Inductor / TileLang / PTO | 74.496 | 0.63× | 11.172 | 1.31× |
+
+## QuickGELU and LayerNorm
+
+These two cases were measured separately. The table above retains the 29 measurements from `main` at `7feb959`.
+
+Device 0 · Ascend950PR_957b
+
+torch 2.14.0+cpu · torch-npu 2.14.0 · triton-ascend 3.6.0.post2 · tilelang 0.1.16 · ptoas 0.76 · cann-cann 0.2.1 · CANN 9.2.0
+
+Seed 42 · Warmup ≥ 200 ms · 30 end-to-end samples · 10 profiled forwards per case and backend.
+
+Both metrics are in µs per model call. Speedup is eager time / backend time.
+
+| Case | Backend | End-to-end median (µs) | E2E speedup | Kernel sum (µs) | Kernel speedup |
+| --- | --- | ---: | ---: | ---: | ---: |
+| examples/quick-gelu | torch.compile / eager | 44.357 | 1.00× | 6.851 | 1.00× |
+| examples/quick-gelu | Inductor / Triton-Ascend | 28.563 | 1.55× | 2.081 | 3.29× |
+| examples/quick-gelu | Inductor / TileLang / Ascend | 26.119 | 1.70× | 2.607 | 2.63× |
+| examples/quick-gelu | Inductor / TileLang / PTO | 21.858 | 2.03× | 2.705 | 2.53× |
+| examples/layer-norm | torch.compile / eager | 33.400 | 1.00× | 4.915 | 1.00× |
+| examples/layer-norm | Inductor / Triton-Ascend | 62.013 | 0.54× | 1.583 | 3.10× |
+| examples/layer-norm | Inductor / TileLang / Ascend | 27.767 | 1.20× | 2.456 | 2.00× |
+| examples/layer-norm | Inductor / TileLang / PTO | 25.263 | 1.32× | 2.363 | 2.08× |
