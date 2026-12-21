@@ -357,7 +357,13 @@ def test_both_workers_bypass_persisted_graphs(tmp_path, monkeypatch):
     observed = []
 
     def record_config(*args):
-        observed.append((config.fx_graph_cache, config.fx_graph_remote_cache))
+        observed.append(
+            (
+                config.fx_graph_cache,
+                config.fx_graph_remote_cache,
+                config.emulate_precision_casts,
+            )
+        )
         return {"status": "ok"}
 
     monkeypatch.setattr(measure, "measure_case", record_config)
@@ -365,18 +371,68 @@ def test_both_workers_bypass_persisted_graphs(tmp_path, monkeypatch):
     args = SimpleNamespace(
         device=0, worker="pto", output_dir=tmp_path, profile_calls=1, trace=False
     )
-    cases = {"suite/case": object()}
-    with config.patch(fx_graph_cache=True, fx_graph_remote_cache=True):
+    cases = {
+        "suite/strict": SimpleNamespace(
+            compile_options={"emulate_precision_casts": True}
+        ),
+        "suite/case": SimpleNamespace(compile_options={}),
+    }
+    with config.patch(
+        fx_graph_cache=True, fx_graph_remote_cache=True, emulate_precision_casts=False
+    ):
         measure.measure_backend(args, cases, lambda report: None)
         capture.capture_backend(args, cases)
         assert config.fx_graph_cache and config.fx_graph_remote_cache
-    assert observed == [(False, False), (False, False)]
+        assert not config.emulate_precision_casts
+    # The worker-wide settings still apply, but case options are confined
+    # to the compiler and do not change the eager reference or profiling.
+    assert observed == [(False, False, False)] * 4
     metadata = tmp_path / "artifacts/suite/case/pto/op_analysis/compile_metadata.json"
     assert json.loads(metadata.read_text()) == {
         "case": "suite/case",
         "backend": "pto",
         "calls": 1,
     }
+
+
+@pytest.mark.parametrize("backend", ["eager", "triton", "ascend", "pto"])
+def test_case_options_reach_both_inductor_compilers(monkeypatch, backend):
+    import torch
+
+    from benchmarks.measure import compile_model
+    from benchmarks.op_analysis.provenance import diagnostic_model
+
+    def record_compile(model, *, backend, **kwargs):
+        if isinstance(backend, str):
+            regular.append(kwargs)
+        else:
+            # Diagnostic compilation calls Inductor from its capture backend.
+            assert "options" not in kwargs
+
+    regular = []
+    diagnostic = []
+    monkeypatch.setattr(torch, "compile", record_compile)
+    monkeypatch.setattr(
+        torch,
+        "_TorchCompileInductorWrapper",
+        lambda mode, options, dynamic: diagnostic.append(options),
+    )
+    strict = {"emulate_precision_casts": True}
+    for options in (strict, {}):
+        compile_model(torch.relu, backend, options)
+        diagnostic_model(torch.relu, backend, {}, options)
+
+    assert strict == {"emulate_precision_casts": True}
+    assert len(regular) == 2
+    if backend == "eager":
+        assert not diagnostic
+        assert all("options" not in call for call in regular)
+    else:
+        assert [call["options"] for call in regular] == diagnostic
+        assert diagnostic[0] == {**diagnostic[1], **strict}
+        assert "emulate_precision_casts" not in diagnostic[1]
+        if backend != "triton":
+            assert diagnostic[0]["tilelang_options"]["target"] == backend
 
 
 def test_regular_results_are_saved_before_diagnostics_even_on_worker_crash(

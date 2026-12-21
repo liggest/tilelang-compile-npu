@@ -86,7 +86,7 @@ def test_measurement_reports_tensor_metadata_in_input_structure(
         trace=False,
     )
     monkeypatch.setattr(measure, "MIN_WARMUP_CALLS", 1)
-    monkeypatch.setattr(measure, "compile_model", lambda model, _backend: model)
+    monkeypatch.setattr(measure, "compile_model", lambda model, *_: model)
     monkeypatch.setattr(measure, "synchronized_call", lambda fn, args: fn(*args))
     monkeypatch.setattr(measure, "profile_kernels", lambda *_: {})
 
@@ -156,7 +156,8 @@ def test_benchmark_cann_version_and_path_fallback(monkeypatch, tmp_path, install
     args = SimpleNamespace(worker="eager", device=0)
     monkeypatch.setattr(measure, "measure_case", lambda *_: {"status": "partial"})
     args.output_dir = tmp_path
-    measure.measure_backend(args, {"add": None}, lambda run: runs.update(eager=run))
+    case = Case("examples.minimal_add:add", normal_inputs((4,), (4,)))
+    measure.measure_backend(args, {"add": case}, lambda run: runs.update(eager=run))
     assert runs["eager"]["cann"] == str(tmp_path / "cann-latest")
     summary = render_report(
         dict(
@@ -203,7 +204,7 @@ def test_report_preserves_measurements_when_profiler_fails(
     monkeypatch.setattr(torch.npu, "set_device", lambda _: None)
     monkeypatch.setattr(torch.npu, "get_device_name", lambda: "Test")
     monkeypatch.setattr(measure, "MIN_WARMUP_CALLS", 1)
-    monkeypatch.setattr(measure, "compile_model", lambda model, _backend: model)
+    monkeypatch.setattr(measure, "compile_model", lambda model, *_: model)
     monkeypatch.setattr(measure, "synchronized_call", lambda fn, args: fn(*args))
     failures = []
 

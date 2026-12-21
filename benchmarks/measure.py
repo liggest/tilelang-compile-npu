@@ -63,7 +63,7 @@ def prepare_triton():
     return True
 
 
-def inductor_options(backend):
+def inductor_options(backend, compile_options=None):
     options = {"npu_backend": "default"}
     if backend != "triton":
         import tilelang_compile_npu as tlcn
@@ -73,10 +73,11 @@ def inductor_options(backend):
             "npu_backend": "tilelang",
             "tilelang_options": {"target": backend, "execution_backend": "tvm_ffi"},
         }
-    return options
+    # Keep the worker's backend and target authoritative.
+    return {**(compile_options or {}), **options}
 
 
-def compile_model(model, backend):
+def compile_model(model, backend, compile_options=None):
     if backend == "eager":
         return torch.compile(model, backend="eager", fullgraph=True, dynamic=False)
 
@@ -85,7 +86,7 @@ def compile_model(model, backend):
         backend="inductor",
         fullgraph=True,
         dynamic=False,
-        options=inductor_options(backend),
+        options=inductor_options(backend, compile_options),
     )
 
 
@@ -272,7 +273,7 @@ def measure_case(case, args, artifacts, checkpoint):
     model, inputs = case.build(generator=generator, device=f"npu:{args.device}")
     torch._dynamo.reset()
     reference = synchronized_call(model, inputs)
-    compiled = compile_model(model, args.worker)
+    compiled = compile_model(model, args.worker, case.compile_options)
     output = synchronized_call(compiled, inputs)
     tolerance = (
         dict(zip(("rtol", "atol"), case.tolerance, strict=True))
@@ -378,4 +379,6 @@ def measure_backend(args, cases, save_report):
                     result = {"status": "error", "error": message}
                 else:
                     result = {**checkpoint, "profile_error": message}
+            if args.worker != "eager" and case.compile_options:
+                result["compile_options"] = case.compile_options
             save_case(name, result)

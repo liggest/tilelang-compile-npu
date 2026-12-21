@@ -26,7 +26,7 @@ def capture_case(case, args, path, metadata):
     model, inputs = case.build(generator=generator, device=f"npu:{args.device}")
     torch._dynamo.reset()
     reference = synchronized_call(model, inputs)
-    compiled = diagnostic_model(model, args.worker, metadata)
+    compiled = diagnostic_model(model, args.worker, metadata, case.compile_options)
     output = synchronized_call(compiled, inputs)
     tolerance = (
         dict(zip(("rtol", "atol"), case.tolerance, strict=True))

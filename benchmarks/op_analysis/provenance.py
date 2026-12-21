@@ -147,12 +147,12 @@ class ScopedInterpreter(torch.fx.Interpreter):
         return super().run_node(node)
 
 
-def diagnostic_model(model, backend, metadata):
+def diagnostic_model(model, backend, metadata, compile_options=None):
     from benchmarks.measure import inductor_options
 
     if backend != "eager":
         compiler = torch._TorchCompileInductorWrapper(
-            None, inductor_options(backend), False
+            None, inductor_options(backend, compile_options), False
         )
 
     def capture(gm, inputs):

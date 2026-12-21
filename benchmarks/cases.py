@@ -4,7 +4,7 @@ import ast
 import re
 import sys
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from hashlib import sha256
 from importlib import import_module
 from importlib.util import module_from_spec, spec_from_file_location
@@ -20,6 +20,7 @@ class Case:
     model: str | Callable
     make_inputs: Callable
     tolerance: tuple[float, float] | None = None
+    compile_options: dict = field(default_factory=dict)
 
     @property
     def model_name(self):

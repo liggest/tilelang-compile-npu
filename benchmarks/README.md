@@ -93,8 +93,9 @@ python -m benchmarks.run --list --suite ./experiments/my_cases.py
 python -m benchmarks.run --suite ./experiments/my_cases.py --case add-64k
 ```
 
-[Case](cases.py) 接收模型、输入工厂和可选的正确性容差。
+[Case](cases.py) 接收模型、输入工厂，以及可选的正确性容差和 Inductor 配置。
 
 - 模型可以是本地函数、已初始化的 `nn.Module`，或示例中的函数引用。运行器将 `nn.Module` 放到目标设备并设为 eval 模式。若模块含随机初始化的参数，构造时统一其参数值。
 - 输入工厂 `make_inputs(*, generator, device)` 接收 CPU 生成器和目标设备，返回模型的参数元组。用传入的生成器构造随机输入，即可在四个后端复现同一批输入。一个模型可以配多个工厂，分别测试不同形状、dtype 或数据分布。
 - 正确性容差可指定为 `(rtol, atol)`。省略时使用 PyTorch 的 dtype 默认容差。
+- `compile_options` 为当前测例补充 Inductor 编译选项。例如用 `{"emulate_precision_casts": True}` 保留低精度舍入。常规测量和算子诊断使用相同的选项，后端与 target 由运行器指定。eager 不使用这些选项。
