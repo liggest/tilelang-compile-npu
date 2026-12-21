@@ -88,6 +88,81 @@ def test_short_row_unrolling_is_disabled_only_in_npu_lowerings(monkeypatch):
             assert config.unroll_reductions_threshold == 8
 
 
+def test_two_pass_variance_is_scoped_to_supported_npu_rows(monkeypatch):
+    from torch_npu._inductor.lowering_patch import capture_lowering_baseline
+
+    baseline = capture_lowering_baseline()
+    active = lowering.lowerings.copy()
+    monkeypatch.setattr(lowering, "lowerings", active)
+    ops = (torch.ops.aten.var_mean.correction, torch.ops.aten.var.correction)
+
+    def upstream(x, dim, *, correction=None, keepdim=False):
+        return "upstream", dim, correction, keepdim
+
+    for op in ops:
+        monkeypatch.setitem(baseline.lowerings_copy, op, upstream)
+        active[op] = upstream
+    register_vector_lowerings()
+
+    def tensor(device="npu", width=768, dtype=torch.float32):
+        return SimpleNamespace(
+            get_device=lambda: torch.device(device),
+            get_size=lambda: [7, width],
+            get_dtype=lambda: dtype,
+        )
+
+    for op in ops:
+        for x, dim, correction in (
+            (tensor("cpu"), [-1], 0),
+            (tensor(), [0], 0),
+            (tensor(), [0, 1], 0),
+            (tensor(), None, 1),
+            (tensor(), [-1], 2),
+            (tensor(width=1), [-1], 1),
+            (tensor(width=4097), [-1], 0),
+            (tensor(dtype=torch.float64), [-1], 0),
+        ):
+            assert active[op](x, dim, correction=correction, keepdim=True) == (
+                "upstream",
+                dim,
+                correction,
+                True,
+            )
+
+
+def test_layer_norm_precision_policy_survives_backend_switches(monkeypatch):
+    from torch._inductor import decomposition
+
+    from tilelang_compile_npu.lowering.layer_norm import register_layer_norm_precision
+
+    def upstream(*args):
+        return "upstream"
+
+    op = torch.ops.aten.native_layer_norm.default
+    monkeypatch.setattr(decomposition, "_native_layer_norm", upstream)
+    monkeypatch.setattr(decomposition, "decompositions", {op: upstream})
+    monkeypatch.setattr(lowering, "lowerings", lowering.lowerings.copy())
+    register_layer_norm_precision()
+    registered = decomposition.decompositions[op]
+    register_layer_norm_precision()
+    assert decomposition.decompositions[op] is registered
+
+    def call(device, dtype):
+        x = SimpleNamespace(device=torch.device(device), dtype=dtype)
+        return registered(x, [768], None, None, 1e-5)
+
+    monkeypatch.setenv("TORCHINDUCTOR_NPU_BACKEND", "tilelang")
+    with config.patch(emulate_precision_casts=False):
+        assert call("npu", torch.float16) == "upstream"
+    with config.patch(emulate_precision_casts=True):
+        assert call("npu", torch.float16) is NotImplemented
+        assert call("npu", torch.bfloat16) is NotImplemented
+        assert call("npu", torch.float32) == "upstream"
+        assert call("cpu", torch.float16) == "upstream"
+        monkeypatch.setenv("TORCHINDUCTOR_NPU_BACKEND", "default")
+        assert call("npu", torch.float16) == "upstream"
+
+
 @pytest.mark.parametrize(
     "op", [torch.ops.aten.mean.dim, torch.ops.aten.sum.dim_IntList]
 )

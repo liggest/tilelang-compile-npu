@@ -196,6 +196,9 @@ class TileLangOpsHandler(DefaultHandler):
     def mul(self, left, right):
         return self._commutative_binary("vmul", left, right)
 
+    def square(self, value):
+        return self.mul(value, value)
+
     def truediv(self, left, right):
         return self._binary("vdiv", left, right)
 

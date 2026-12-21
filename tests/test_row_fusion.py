@@ -81,13 +81,19 @@ def single_kernel_source(wrapper):
     return source
 
 
-def check_both_targets(fn, inputs, tmp_path, monkeypatch, *, equal_nan=False):
+def check_both_targets(
+    fn, inputs, tmp_path, monkeypatch, *, equal_nan=False, npu_reference=False
+):
     tlcn.install()
     monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path / "inductor"))
     sources = {}
     with config.patch(force_disable_caches=True), torch.inference_mode():
-        expected = fn(*inputs)
         device_inputs = tuple(x.npu() for x in inputs)
+        expected = (
+            tree_map_only(torch.Tensor, torch.Tensor.cpu, fn(*device_inputs))
+            if npu_reference
+            else fn(*inputs)
+        )
         for target in ("ascend", "pto"):
             compiled = torch.compile(
                 fn,
@@ -214,3 +220,46 @@ def test_masked_row_sum(tmp_path, monkeypatch):
 
     x = torch.arange(7 * 129, dtype=torch.float32).view(7, 129)
     check_both_targets(fn, (x, x.remainder(3) == 0), tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize(
+    "width,dtype",
+    [
+        (3, torch.float32),
+        (257, torch.float32),
+        (768, torch.float16),
+        (768, torch.bfloat16),
+        (4096, torch.float32),
+    ],
+)
+def test_layer_norm_affine_and_both_statistics(width, dtype, tmp_path, monkeypatch):
+    def fn(x, weight, bias):
+        return torch.native_layer_norm(x, (width,), weight, bias, 1e-5)
+
+    rng = torch.Generator().manual_seed(33)
+    x = torch.randn((2, 7, width), generator=rng, dtype=dtype)
+    x[0, 0].fill_(2)
+    weight = torch.linspace(0.75, 1.25, width, dtype=dtype)
+    bias = torch.linspace(-0.5, 0.5, width, dtype=dtype)
+    # NPU eager saves FP32 mean and rstd for half inputs. CPU uses the input dtype.
+    check_both_targets(fn, (x, weight, bias), tmp_path, monkeypatch, npu_reference=True)
+
+
+@pytest.mark.parametrize("correction", [0, 1])
+def test_variance_and_mean(correction, tmp_path, monkeypatch):
+    def fn(x):
+        return torch.var_mean(x, dim=-1, correction=correction)
+
+    # The differences are small relative to the mean. E[x²] - E[x]² would
+    # lose precision here, while the centered second pass preserves them.
+    x = 1024 + torch.arange(7 * 768).reshape(7, 768).remainder(7).float() / 8
+    check_both_targets(fn, (x,), tmp_path, monkeypatch)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+def test_variance_only_returns_the_input_dtype(dtype, tmp_path, monkeypatch):
+    def fn(x):
+        return torch.var(x, dim=1, keepdim=True)
+
+    x = torch.randn(7, 769, generator=torch.Generator().manual_seed(15))
+    check_both_targets(fn, (x.to(dtype),), tmp_path, monkeypatch)

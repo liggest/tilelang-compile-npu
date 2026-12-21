@@ -2,7 +2,9 @@
 
 import torch
 
-from .row_sum import SUM_OPS, row_reduction
+from ..codegen.indexing import FLOAT_DTYPES
+from ..codegen.row import MAX_WIDTH
+from .row_sum import SUM_OPS, last_axis_width, row_reduction
 
 
 def register_vector_lowerings():
@@ -88,4 +90,38 @@ def register_vector_lowerings():
             lowering.lowerings[op]
         )
 
-    install_device_lowering_dispatch((convert, *scale_ops, *sqrt_ops, *row_ops))
+    def lower_variance(op):
+        default = lowering.lowerings[op]
+        return_mean = op == aten.var_mean.correction
+
+        def lower(x, dim=None, *, correction=None, keepdim=False):
+            # Inductor decomposes LayerNorm to var_mean. With a resident row,
+            # both passes of its centered variance can share the same UB tile.
+            width = last_axis_width(x, dim)
+            dtype = x.get_dtype()
+            if (
+                dtype not in FLOAT_DTYPES
+                or width is None
+                or not 2 <= width <= MAX_WIDTH
+                or correction not in (None, 0, 1)
+            ):
+                return default(x, dim, correction=correction, keepdim=keepdim)
+            with config.patch(unroll_reductions_threshold=0):
+                values = lowering.var_mean_sum_(
+                    lowering.to_dtype(x, torch.float32, copy=False),
+                    dim,
+                    correction,
+                    keepdim,
+                    return_mean,
+                )
+            results = tuple(lowering.to_dtype(v, dtype, copy=False) for v in values)
+            return results if return_mean else results[0]
+
+        return lower
+
+    variance_ops = (aten.var_mean.correction, aten.var.correction)
+    for op in variance_ops:
+        lowering.lowerings[op] = lower_variance(op)
+    install_device_lowering_dispatch(
+        (convert, *scale_ops, *sqrt_ops, *row_ops, *variance_ops)
+    )
