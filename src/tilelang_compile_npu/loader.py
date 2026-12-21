@@ -100,6 +100,7 @@ def load_tilelang_backend() -> None:
     from torch._inductor.codegen.common import register_backend_for_device
     from torch_npu._compat.inductor import patch_device_to_aten
 
+    from .attention import AttentionLayoutPass
     from .lowering import register_lowerings
     from .scheduling import TileLangScheduling
     from .wrapper import TileLangWrapperCodeGen
@@ -117,7 +118,12 @@ def load_tilelang_backend() -> None:
     # still use the native Triton availability probe.
     scheduler.has_triton = _has_triton_or_tilelang
     if find_spec("torch_npu._inductor.compile_options") is None:
-        register_backend_for_device("npu", TileLangScheduling, TileLangWrapperCodeGen)
+        register_backend_for_device(
+            "npu",
+            TileLangScheduling,
+            TileLangWrapperCodeGen,
+            device_custom_pass=AttentionLayoutPass(),
+        )
     else:
         # The newer helper keeps the config owner for options such as npu.npu_backend.
         from torch_npu._inductor.compile_options import register_npu_backend
