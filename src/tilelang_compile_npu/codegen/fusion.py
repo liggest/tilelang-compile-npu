@@ -58,8 +58,8 @@ def _pointwise_domain(node: BaseSchedulerNode):
         or layout.offset != 0
     ):
         return None
-    # data.ranges survives scheduler loop collapsing: [8, 8] and [64] must
-    # remain distinct even when both get_ranges() and group_fn return [64].
+    # Horizontal fusion still needs the original shape even when Inductor
+    # collapses both [8, 8] and [64] to a single loop of length 64.
     shape = tuple(buffer.data.get_size())
     sizes, reduction_sizes = node.get_ranges()
     sizes = tuple(sizes)
@@ -91,16 +91,23 @@ def _pointwise_domain(node: BaseSchedulerNode):
 def _pointwise_accesses(nodes):
     """Check every internal edge and return the buffers read by each node."""
     domain = _pointwise_domain(nodes[0])
-    if domain is None or any(_pointwise_domain(node) != domain for node in nodes[1:]):
+    if domain is None:
         return None
-    if any(node.get_device() != nodes[0].get_device() for node in nodes):
-        return None
+    # A contiguous reshape preserves the flat iteration domain. Replay still
+    # has to represent every external read using the first output's row width.
+    numel = prod(domain)
+    for node in nodes[1:]:
+        shape = _pointwise_domain(node)
+        if shape is None or prod(shape) != numel:
+            return None
+        if node.get_device() != nodes[0].get_device():
+            return None
 
     # Substitute the same flat coordinate into LoopBody's original access
     # expressions. Normalized scheduler dependencies may hide a permutation.
     # This avoids interpreting the full body once here and again in plan().
     index = sympy.Symbol("tilelang_index", integer=True, nonnegative=True)
-    ranges = {index: prod(domain)}
+    ranges = {index: numel}
     simplify = V.graph.sizevars.simplify_with_ranges
     outputs = {name for node in nodes for name in node.get_buffer_names()}
     reads = {}

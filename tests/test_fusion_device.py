@@ -433,6 +433,33 @@ def test_inlined_row_reads_vector_and_broadcast_in_one_phase(target, width, tmp_
 
 
 @pytest.mark.parametrize("target", ["ascend", "pto"])
+@pytest.mark.parametrize(
+    "shape,view,scale,launches",
+    [
+        pytest.param((6, 65), (390,), (390,), 1, id="flatten"),
+        pytest.param((390,), (6, 65), (6, 65), 1, id="restore"),
+        pytest.param((2, 3, 65), (6, 65), (65,), 1, id="same-period"),
+        pytest.param((390,), (6, 65), (65,), 2, id="incompatible-period"),
+    ],
+)
+def test_vertical_reshape_keeps_both_outputs(
+    target, tmp_path, shape, view, scale, launches
+):
+    def model(x, y, z):
+        t = x + y
+        return t, t.reshape(view) * z
+
+    inputs = tuple(torch.randn(size, device="npu") for size in (shape, shape, scale))
+    before, records, wrappers = run_observed(
+        model, inputs, target, tmp_path, realize=False
+    )
+    assert len(before) == 2
+    assert [r["bodies"] for r in records] == ([2] if launches == 1 else [1, 1])
+    assert all(not r["private"] and not r["removed"] for r in records)
+    assert len(tilelang_call_sources(wrappers)) == launches
+
+
+@pytest.mark.parametrize("target", ["ascend", "pto"])
 def test_vertical_fork_still_eliminates_shared_producer(target, tmp_path):
     def model(x, b, s):
         t = x + b

@@ -192,17 +192,42 @@ def test_fused_groups_can_extend_in_either_direction(broadcast):
         assert can_fuse_vertical(first, FusedSchedulerNode.fuse(second, third))
 
 
-def test_equal_numel_and_collapsed_ranges_do_not_prove_same_original_shape():
+def test_flattened_private_producer_fuses_across_original_shapes():
     def reshape_chain(left, bias, scale):
         return (left + bias).reshape(64) * scale.reshape(64)
 
-    with native_graph(reshape_chain, inputs()) as (_, scheduler):
-        first, second = scheduler.nodes
+    with tilelang_graph(reshape_chain, inputs(), realize=True) as (_, scheduler):
+        (group,) = scheduler.nodes
+        first, second = group.get_nodes()
         assert tuple(first.node.data.get_size()) == (8, 8)
         assert tuple(second.node.data.get_size()) == (64,)
         assert first.get_ranges() == second.get_ranges() == ([64], [])
         assert first.group == second.group
-        assert not can_fuse_vertical(first, second)
+        assert private_buffers(group) == first.get_buffer_names()
+
+
+@pytest.mark.parametrize(
+    "scale",
+    [
+        pytest.param(torch.zeros(65), id="incompatible-period"),
+        pytest.param(torch.zeros(391)[1:].view(6, 65), id="offset"),
+        pytest.param(torch.zeros(65, 6).T, id="non-contiguous"),
+    ],
+)
+def test_vertical_reshape_still_requires_valid_external_reads(scale):
+    def model(x, y, z):
+        t = x + y
+        return t, t.view(6, 65) * z
+
+    args = [torch.randn(390), torch.randn(390), scale]
+    with tilelang_graph(model, args) as (graph, scheduler):
+        first, second = scheduler.nodes
+        # The producer edge is linear. Only the joint plan sees z's layout
+        # and whether the producer's row width can represent its period.
+        assert can_fuse_vertical(first, second)
+        backend = scheduler.get_backend(first.get_device())
+        assert not backend.can_fuse_vertical(first, second)
+        assert not graph.removed_buffers and not graph.wrapper_code.lines
 
 
 def test_transposed_producer_access_cannot_be_replaced_by_current_register():
@@ -216,7 +241,7 @@ def test_transposed_producer_access_cannot_be_replaced_by_current_register():
 
 
 @pytest.mark.parametrize("access", ["reshape", "transpose", "reverse"])
-def test_different_replay_ranges_still_require_same_shape_and_iteration(access):
+def test_different_replay_ranges_require_same_flat_access(access):
     def model(left, bias, scale):
         intermediate = left + bias
         if access == "reshape":
@@ -232,11 +257,7 @@ def test_different_replay_ranges_still_require_same_shape_and_iteration(access):
         first, second, *_ = scheduler.nodes
         assert first.get_ranges() == ([prod(shape[:-1]), 65], [])
         assert second.get_ranges() == ([prod(shape)], [])
-        if access != "reshape":
-            assert first.node.data.get_size() == second.node.data.get_size()
-        else:
-            assert first.node.data.get_size() != second.node.data.get_size()
-        assert not can_fuse_vertical(first, second)
+        assert can_fuse_vertical(first, second) == (access == "reshape")
 
 
 @pytest.mark.parametrize("horizontal", [False, True])

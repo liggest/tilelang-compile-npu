@@ -36,6 +36,11 @@ def _escape(x, y, z):
     return t, t * z
 
 
+def _escape_flat(x, y, z):
+    t = x + y
+    return t, t.flatten() * z.flatten()
+
+
 def _flat_bias(x, b, z):
     return (x + b).reshape(-1) * z
 
@@ -45,7 +50,8 @@ def _rows(x):
 
 
 @pytest.mark.parametrize(
-    "fn,visible", [(chain, 1), (_escape, 2), (lambda x, y, z: (x + y, x * z), 2)]
+    "fn,visible",
+    [(chain, 1), (_escape, 2), (_escape_flat, 2), (lambda x, y, z: (x + y, x * z), 2)],
 )
 def test_candidate_group_matches_codegen_and_preserves_graph(fn, visible):
     from tilelang.transform.pass_config import PassConfigKey
@@ -136,7 +142,7 @@ def test_unindexed_npu_is_resolved_before_module_caching():
 def test_unchecked_candidate_rejects_incompatible_internal_reads(transpose):
     def model(x, y):
         t = x + y
-        return t + t.T if transpose else t.view(-1).relu()
+        return t + t.T if transpose else t.view(-1).flip(0)
 
     with tilelang_graph(model, inputs()[:2], realize=True, fuse=False) as (
         graph,
