@@ -58,7 +58,7 @@ class TileLangWrapperCodeGen(NPUPythonWrapperCodeGen):
         key, name, expression = kernel_definition(source, compile_options, label)
         if key not in self.src_to_kernel:
             self.src_to_kernel[key] = name
-            self.imports.writeline(
+            self.add_import_once(
                 "from tilelang_compile_npu.compiler import "
                 "compile_kernel as _tlcn_compile_kernel"
             )

@@ -2,6 +2,7 @@
 
 import ast
 import re
+from functools import cache
 from types import SimpleNamespace
 
 import pytest
@@ -20,10 +21,12 @@ SOURCE = "def main(): pass\n"
 @pytest.fixture
 def wrapper():
     definitions = []
+    imports = IndentedBuffer()
     return SimpleNamespace(
         definitions=definitions,
         src_to_kernel={},
-        imports=IndentedBuffer(),
+        imports=imports,
+        add_import_once=cache(imports.writeline),
         define_kernel=lambda name, body: definitions.append((name, body)),
     )
 
@@ -74,6 +77,9 @@ def test_kernel_name_tracks_source_and_compile_options(wrapper):
     different_source = define(wrapper, "def main(): return 1\n", options, "add")
     different_target = define(wrapper, SOURCE, {**options, "target": "pto"}, "add")
     assert len({name, different_source, different_target}) == 3
+    assert wrapper.imports.getvalue().splitlines() == [
+        "from tilelang_compile_npu.compiler import compile_kernel as _tlcn_compile_kernel"
+    ]
 
 
 def test_dump_records_the_kernel_symbol(wrapper, tmp_path):
