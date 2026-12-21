@@ -11,6 +11,7 @@ from torch._inductor.scheduler import (
     BaseSchedulerNode,
     FusedSchedulerNode,
     SchedulerNode,
+    is_prologue_fusion,
 )
 from torch._inductor.virtualized import V
 
@@ -54,6 +55,22 @@ def is_independent_pair(node1: BaseSchedulerNode, node2: BaseSchedulerNode) -> b
         or node1.get_buffer_names() & node2.used_buffer_names()
         or node2.get_buffer_names() & node1.used_buffer_names()
     )
+
+
+def feeds_template_prologue(nodes) -> bool:
+    """Check if a private result could stay inside its only consumer."""
+    for node in nodes:
+        for output in node.get_outputs():
+            if len(output.users) != 1:
+                continue
+            user = output.users[0].node
+            if (
+                isinstance(user, SchedulerNode)
+                and is_prologue_fusion(node, user)
+                and output.get_name() in user.node.get_allowed_prologue_inps()
+            ):
+                return True
+    return False
 
 
 def _pointwise_domain(node: BaseSchedulerNode):

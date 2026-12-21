@@ -27,6 +27,33 @@ def scaled_lhs_mm(x, weight, scale):
     return torch.mm(x * scale, weight.T)
 
 
+@pytest.mark.npu
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+@pytest.mark.parametrize("reduction", [True, False])
+def test_horizontal_extension_preserves_private_matmul_operand(reduction, target):
+    def model(x, weight, scale):
+        y = torch.mm(x, (weight * scale).T)
+        if reduction:
+            return y, weight.float().amax(-1)
+        a = weight + 1
+        return y, a, torch.relu(a)
+
+    tlcn.install()
+    with config.patch(force_disable_caches=True), torch.inference_mode():
+        args = tuple(t.npu() for t in inputs(96))
+        compiled = torch.compile(
+            model,
+            fullgraph=True,
+            dynamic=False,
+            options={"npu_backend": "tilelang", "tilelang_options": {"target": target}},
+        )
+        actual, (wrapper,) = run_and_get_code(compiled, *args)
+        torch.testing.assert_close(actual, model(*args))
+    kernels = list(wrapper_kernels(wrapper).values())
+    assert len(kernels) == 2
+    assert sum("T.MixedKernel(" in source for source in kernels) == 1
+
+
 @pytest.mark.parametrize("m,n", [(16, 32), (32, 16)])
 def test_fp32_short_prologue_tiles_keep_producer_separate(m, n, offline_codegen):
     args = (torch.empty(m, 64), torch.empty(n, 64), torch.empty(64))

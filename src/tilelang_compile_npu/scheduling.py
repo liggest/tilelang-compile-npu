@@ -192,6 +192,11 @@ class TileLangScheduling(BaseScheduling):
                 return False
             if mixed and len(nodes) != 2:
                 return False
+            # Extending a group or adding a reduction can force a template
+            # operand into GM without saving a launch. Keep existing pairs.
+            if (mixed or len(nodes) > 2) and fusion.feeds_template_prologue(nodes):
+                why("TileLang keeps a private template input for prologue fusion")
+                return False
             if not row and not fusion.same_pointwise_domain(nodes):
                 return False
 
