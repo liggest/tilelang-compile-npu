@@ -12,6 +12,7 @@ from .candidate import candidate_group, candidate_source
 from .codegen import fusion
 from .codegen.kernel import TileLangKernel
 from .codegen.matmul import MatmulKernel
+from .codegen.pointwise_plan import PointwisePlan
 from .codegen.resources import vector_ub_capacity
 from .codegen.row import TileLangRowKernel
 from .lowering.matmul import TileLangMatmulBuffer
@@ -182,13 +183,14 @@ class TileLangScheduling(BaseScheduling):
                 return False
             return self._can_fuse_matmul(node1, node2, why)
         row = node1.is_reduction() or node2.is_reduction()
+        mixed = not vertical and row and any(not n.is_reduction() for n in nodes)
         if vertical:
             if not row and not fusion.can_fuse_vertical(node1, node2):
                 return False
         else:
             if not fusion.is_independent_pair(node1, node2):
                 return False
-            if row and any(not node.is_reduction() for node in nodes):
+            if mixed and len(nodes) != 2:
                 return False
             if not row and not fusion.same_pointwise_domain(nodes):
                 return False
@@ -196,22 +198,33 @@ class TileLangScheduling(BaseScheduling):
         kernel = self._vector_kernel(FusedSchedulerNode.fuse(node1, node2))
         try:
             plan = kernel.plan()
-        except NotImplementedError as error:
-            why("TileLang fusion planning failed: %s", error)
-            return False
-        if not vertical:
-            # FusedSchedulerNode.fuse preserves the two groups' original order.
-            split = len(node1.get_nodes())
+            if vertical:
+                return True
             if row and any(phase.wait_for for phase in plan.phases):
                 return False
+            split = len(node1.get_nodes())
             shared = (
-                plan.has_shared_row_input(split)
+                plan.has_shared_row_input(split, varying=mixed)
                 if row
                 else plan.has_shared_dense_input(split)
             )
             if not shared:
                 why("TileLang siblings need a shared row or dense input")
                 return False
+            if mixed:
+                pointwise = node2 if node1.is_reduction() else node1
+                standalone = self._vector_kernel(pointwise).plan()
+                # Flattening and packed bias loads let the standalone map span
+                # multiple rows. A Row kernel would lose that reuse.
+                if (
+                    not isinstance(standalone, PointwisePlan)
+                    or standalone.width != plan.width
+                ):
+                    why("TileLang row fusion would change the pointwise tiling")
+                    return False
+        except NotImplementedError as error:
+            why("TileLang fusion planning failed: %s", error)
+            return False
         return True
 
     def generate_kernel_code_from_nodes(

@@ -331,7 +331,7 @@ def test_scheduler_keeps_compatible_siblings_on_different_streams_separate():
         pytest.param(
             lambda x, b, s: (x + b, x * s.flip((0, 1))), id="unsupported-replay"
         ),
-        pytest.param(lambda x, b, s: (x + b, x.sum(-1)), id="mixed"),
+        pytest.param(lambda x, b, s: (x + b, x.sum(-1)), id="mixed-flat-pointwise"),
         pytest.param(
             lambda x, b, s: ((x + s[:, :1]).sum(-1), (b * s[:, :1]).amax(-1)),
             id="row-scalar-only",
@@ -340,6 +340,41 @@ def test_scheduler_keeps_compatible_siblings_on_different_streams_separate():
 )
 def test_horizontal_guard_requires_compatible_shared_reads(fn):
     with tilelang_graph(fn, inputs(), fuse=False) as (_, scheduler):
+        assert_horizontal_rejected(*scheduler.nodes)
+
+
+@pytest.mark.parametrize(
+    "rows,width,fuse",
+    [
+        (8192, 8, False),
+        (8192, 32, False),
+        (8192, 64, False),
+        (8192, 48, True),
+        (13, 65, True),
+        (128, 128, True),
+    ],
+)
+def test_mixed_pair_preserves_pointwise_tiling(rows, width, fuse):
+    def model(x, w):
+        return x * w, x.sum(-1)
+
+    args = [torch.randn(rows, width), torch.randn(width)]
+    with tilelang_graph(model, args) as (graph, scheduler):
+        assert scheduler.num_orig_nodes == 2
+        assert len(scheduler.nodes) == (1 if fuse else 2)
+        a, b = (n for group in scheduler.nodes for n in group.get_nodes())
+        backend = scheduler.get_backend(a.get_device())
+        assert backend.can_fuse_horizontal(a, b) == fuse
+        assert backend.can_fuse_horizontal(b, a) == fuse
+        assert not graph.removed_buffers and not graph.wrapper_code.lines
+
+
+def test_mixed_pair_requires_shared_varying_vector():
+    def model(x, y, w):
+        return x + w, (y * w).sum(-1)
+
+    args = [torch.randn(13, 65), torch.randn(13, 65), torch.randn(65)]
+    with tilelang_graph(model, args, realize=False, fuse=False) as (_, scheduler):
         assert_horizontal_rejected(*scheduler.nodes)
 
 

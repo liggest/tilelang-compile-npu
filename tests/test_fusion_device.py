@@ -363,6 +363,28 @@ def test_horizontal_fusion_preserves_mixed_output_types(dtype, target, tmp_path)
 
 
 @pytest.mark.parametrize("target", ["ascend", "pto"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+def test_horizontal_mixed_pair_writes_vector_and_statistic(target, dtype, tmp_path):
+    def model(x, w):
+        return torch.relu(x * w), x.float().amax(-1)
+
+    x = torch.arange(13 * 65).view(13, 65).float() % 13 - 6
+    x[0].fill_(-3)
+    x[1:3, -1] = torch.tensor([torch.nan, torch.inf])
+    inputs = tuple(t.to(device="npu", dtype=dtype) for t in (x, x[3].clone()))
+    before, records, wrappers = run_observed(
+        model, inputs, target, tmp_path, realize=False
+    )
+    assert len(before) == 2 and sum(n.is_reduction() for n in before) == 1
+    (record,) = records
+    assert record["fused"] and not record["private"]
+    (source,) = tilelang_call_sources(wrappers)
+    assert source.count("T.copy(in_ptr") == 2
+    for i in range(2):
+        assert source.count(f", out_ptr{i}_flat[") == 1
+
+
+@pytest.mark.parametrize("target", ["ascend", "pto"])
 def test_horizontal_fusion_preserves_independent_row_statistics(target, tmp_path):
     def model(x):
         y = x.float()

@@ -274,13 +274,16 @@ class RowPlan:
     def outputs(self) -> tuple[str, ...]:
         return tuple(tile.buffer.name for tile in self.output_tiles)
 
-    def has_shared_row_input(self, split: int) -> bool:
+    def has_shared_row_input(self, split: int, *, varying: bool = False) -> bool:
         """Require the same external vector slice on both sides of the split."""
         left = {tile for phase in self.phases[:split] for tile in phase.inputs}
         right = {tile for phase in self.phases[split:] for tile in phase.inputs}
         shared = left & right
         return any(
-            tile in shared and tile.elements == self.width for tile in self.input_tiles
+            tile in shared
+            and tile.elements == self.width
+            and (not varying or not tile.invariant)
+            for tile in self.input_tiles
         )
 
     def fit(self, capacity: int | None) -> "RowPlan":
