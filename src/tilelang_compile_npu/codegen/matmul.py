@@ -29,6 +29,7 @@ class MatmulPlan:
     blocks: int
     batch: int | None = None
     simt_threads: int | None = None
+    pipeline_k: bool = False
 
     def matrix_shape(self, rows: int, cols: int) -> tuple[int, ...]:
         return (rows, cols) if self.batch is None else (self.batch, rows, cols)
@@ -166,6 +167,45 @@ def plan_matmul(
     )
 
 
+def _plan_dense_projection(plan, max_blocks):
+    """Balance large A @ B.T projections across Cube cores, with two K buffers."""
+    if plan.batch is not None or not plan.rhs_transposed:
+        return plan
+    # Two operand tiles must fit in each 64 KiB L0A/L0B. Keep full K steps
+    # and M tiles. Low precision can use twice the FP32 tile depth.
+    fp32 = plan.dtype == torch.float32
+    tm = tk = 64 if fp32 else 128
+    if (
+        plan.m % tm
+        or plan.n % 16
+        or plan.k % tk
+        or plan.k < 4 * tk
+        or plan.m * plan.n < max_blocks * 64 * 64
+    ):
+        return plan
+    # Spread each row group over the available cores before adding
+    # another wave, rounding up to a Cube column block.
+    rows = plan.m // tm
+    if not fp32 and 2 * rows * ceildiv(plan.n, 128) <= max_blocks:
+        # Give idle cores independent output tiles without splitting K.
+        tm //= 2
+        rows *= 2
+    waves = ceildiv(rows * ceildiv(plan.n, 128), max_blocks)
+    columns = waves * max_blocks // rows
+    tn = ceildiv(plan.n, columns * 16) * 16
+    if tn < 64:
+        return plan
+    tiles = rows * ceildiv(plan.n, tn)
+    return replace(
+        plan,
+        tile_m=tm,
+        tile_n=tn,
+        tile_k=tk,
+        blocks=min(tiles, max_blocks),
+        pipeline_k=True,
+    )
+
+
 def _plan_epilogue(plan, max_blocks, *, row_bias_addmm):
     # A square tile keeps the PTO L0C-to-UB copy pitch aligned with M and N.
     # Use one FP32 SIMD register per row. At that width, 512 BF16 elements
@@ -232,6 +272,8 @@ class MatmulKernel:
     ):
         plan = template.plan
         addmm_scales = template.addmm_scales
+        if not (prologue_nodes or epilogue_nodes or addmm_scales):
+            plan = _plan_dense_projection(plan, max_blocks)
         if plan.batch is not None and (prologue_nodes or epilogue_nodes):
             raise NotImplementedError("TileLang matmul fusion requires 2D operands")
         if plan.dtype == torch.float32:
@@ -360,7 +402,7 @@ def matmul_source(
     mixed = bool(prologues) or epilogue is not None
     b_transposed = plan.rhs_transposed or 1 not in prologues
     b_shape = (tn, tk) if b_transposed else (tk, tn)
-    tiles_n = max(1, plan.n // tn)
+    tiles_n = ceildiv(plan.n, tn)
     tiles_m = max(1, plan.m // tm)
     tile_count = (plan.batch or 1) * tiles_m * tiles_n
     batch_index = "batch, " if plan.batch is not None else ""
@@ -420,6 +462,11 @@ def matmul_source(
     output_region = short_rows
     if short_rhs:
         output_region = f"[:{valid_m}, :{valid_n}]"
+    n_tail = plan.pipeline_k and plan.n % tn
+    if n_tail:
+        valid_n = "valid_n"
+        rhs_l1 = "[:valid_n, :]"
+        output_region = "[:, :valid_n]"
     with source.indent():
         source.writeline(f"with {launch}:")
         with source.indent():
@@ -445,6 +492,10 @@ def matmul_source(
                 else rounds + bool(tail)
             )
             tile_loop = f"T.serial({round_bound})"
+            if plan.pipeline_k:
+                source.writeline(
+                    "T.annotate_buffer_versions({a_l1: 2, b_l1: 2, a_l0: 2, b_l0: 2})"
+                )
             if pipeline_tiles:
                 source.writeline(
                     "T.annotate_buffer_versions({a_l1: 2, b_l1: 2, a_l0: 2, b_l0: 2, acc: 2})"
@@ -462,12 +513,15 @@ def matmul_source(
                     else:
                         source.writeline(f"row = tile // {tiles_n} * {tm}")
                     source.writeline(f"col = tile % {tiles_n} * {tn}")
+                    if n_tail:
+                        source.writeline(f"valid_n = T.min({plan.n} - col, {tn})")
                     if not pipeline_tiles:
-                        k_loop = (
-                            f"T.Pipelined({steps}, num_stages=1)"
-                            if prologues
-                            else f"T.serial({steps})"
-                        )
+                        if plan.pipeline_k:
+                            k_loop = f"T.Pipelined({steps}, num_stages=2)"
+                        elif prologues:
+                            k_loop = f"T.Pipelined({steps}, num_stages=1)"
+                        else:
+                            k_loop = f"T.serial({steps})"
                         source.writeline(f"for step in {k_loop}:")
                     with source.indent(0 if pipeline_tiles else 1):
                         source.writeline(
@@ -495,6 +549,14 @@ def matmul_source(
                                 )
                             if short_rhs:
                                 source.writeline(f"T.fill(b_l1[{valid_n}:{tn}, :], 0)")
+                            if n_tail:
+                                # MAD keeps a fixed N pitch. Only the final
+                                # input transfer and output store are cropped.
+                                source.writeline(f"if valid_n < {tn}:")
+                                with source.indent():
+                                    source.writeline(
+                                        f"T.fill(b_l1[valid_n:{tn}, :], 0)"
+                                    )
                         source.splice(f"""
                             T.copy(a_l1{copy_rows}, a_l0{copy_rows})
                             T.copy(b_l1, b_l0)

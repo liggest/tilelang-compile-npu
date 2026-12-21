@@ -14,7 +14,11 @@ from torch._inductor.graph import GraphLowering
 from torch._inductor.virtualized import V
 
 import tilelang_compile_npu as tlcn
-from tilelang_compile_npu.codegen.matmul import matmul_source, plan_matmul
+from tilelang_compile_npu.codegen.matmul import (
+    _plan_dense_projection,
+    matmul_source,
+    plan_matmul,
+)
 from tilelang_compile_npu.compiler import compile_kernel
 from tilelang_compile_npu.lowering.matmul import TileLangMatmulBuffer, matmul_template
 
@@ -267,12 +271,44 @@ def test_matmul_lowers_through_compiler_source_abi(
 
 
 @pytest.mark.parametrize(
+    "m,n,k,dtype,tiles,blocks",
+    [
+        (128, 1024, 1024, torch.float32, (64, 80, 64), 26),
+        (128, 3072, 1024, torch.float32, (64, 112, 64), 28),
+        (128, 1024, 2048, torch.bfloat16, (64, 80, 128), 26),
+        (128, 3072, 1024, torch.bfloat16, (128, 112, 128), 28),
+    ],
+)
+def test_projection_plan(m, n, k, dtype, tiles, blocks):
+    plan = make_plan(m, n, k, dtype, transpose_rhs=True, max_blocks=28)
+    plan = _plan_dense_projection(plan, 28)
+    assert (plan.tile_m, plan.tile_n, plan.tile_k) == tiles
+    assert plan.blocks == blocks
+    assert 2 * max(plan.tile_m, plan.tile_n) * plan.tile_k * dtype.itemsize <= 65536
+    source = matmul_source(plan)
+    assert f"T.Pipelined({k // plan.tile_k}, num_stages=2)" in source
+    if n % plan.tile_n:
+        assert "T.fill(b_l1[valid_n:" in source
+        assert "T.copy(acc[:, :valid_n]" in source
+
+
+@pytest.mark.parametrize(
+    "m,n,k,transpose",
+    [(128, 1024, 1024, False), (64, 64, 1024, True), (128, 1024, 513, True)],
+)
+def test_projection_keeps_original_plan(m, n, k, transpose):
+    plan = make_plan(m, n, k, torch.float32, transpose_rhs=transpose, max_blocks=28)
+    assert _plan_dense_projection(plan, 28) is plan
+
+
+@pytest.mark.parametrize(
     "case",
     [
         "dense",
         "input-transpose",
         "graph-transpose",
         "lazy-transpose",
+        "lazy-reshape",
         "input-offset",
         "view-offset",
         "unaligned",
@@ -316,6 +352,17 @@ def test_matmul_template_uses_finalized_storage_layout(monkeypatch, case):
             graph.graph_input_storage_offsets["left"] = sympy.Integer(1)
         if case == "graph-transpose":
             b = ir.TensorBox.create(ir.ReinterpretView(data=b_buf, layout=rhs_logical))
+        if case == "lazy-reshape":
+            load = a_buf.make_loader()
+            producer = ir.Pointwise.create(
+                device=device,
+                dtype=dtype,
+                inner_fn=lambda i: load(i[1:]),
+                ranges=[1, m, k],
+            )
+            view = ir.View.create(producer.data, [m, k])
+            assert type(view) is ir.View
+            a = ir.TensorBox(data=view)
         if case == "lazy-transpose":
             producer = ir.Pointwise.create(
                 device=device, dtype=dtype, inner_fn=b.make_loader(), ranges=[n, k]
@@ -333,6 +380,8 @@ def test_matmul_template_uses_finalized_storage_layout(monkeypatch, case):
     if case == "lazy-transpose":
         (scaled_weight, operation) = operations
         b_buf = scaled_weight
+    elif case == "lazy-reshape":
+        a_buf, operation = operations
     else:
         (operation,) = operations
     assert isinstance(operation, TileLangMatmulBuffer)

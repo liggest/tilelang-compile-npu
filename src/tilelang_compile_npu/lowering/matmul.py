@@ -65,11 +65,14 @@ class TileLangMatmulBuffer(ir.TemplateBuffer):
 
 def _fixed_storage_and_layout(value):
     value.realize()
+    # A reshape or permutation over a lazy producer can become a
+    # stride-only view once its underlying storage has been materialized.
     if isinstance(value.data, ir.PermuteView):
-        # A permutation of a lazy producer can become a stride-only view
-        # after its underlying storage is materialized.
         view = value.data
         value = ir.PermuteView.create(view.data, view.dims)
+    elif type(value.data) is ir.View:  # Exclude SliceView and other reindexings.
+        view = value.data
+        value = ir.View.create(view.data, view.get_size())
     storage, layout = ir.as_storage_and_layout(value, freeze=False)
     if isinstance(storage.get_layout(), ir.FlexibleLayout):
         storage.freeze_layout()

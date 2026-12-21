@@ -45,6 +45,23 @@ def scale_then_transpose_mm(x, weight, scale):
 
 
 @pytest.mark.parametrize("target", ["ascend", "pto"])
+@pytest.mark.parametrize(
+    "m,n,dtype", [(192, 1296, torch.float32), (256, 1536, torch.bfloat16)]
+)
+def test_pipelined_projection(target, m, n, dtype):
+    # Integer-valued products stay exactly representable during accumulation.
+    rng = torch.Generator().manual_seed(5)
+    x = torch.randint(-4, 5, (m, 512), generator=rng).to(dtype)
+    weight = torch.randint(-4, 5, (n, 512), generator=rng).to(dtype)
+    expected = (x.float() @ weight.float().t()).to(dtype)
+    compiled = compile_mm(transpose_mm, target)
+    actual, (wrapper,) = run_and_get_code(compiled, x.npu(), weight.npu())
+    torch.testing.assert_close(actual.cpu(), expected, rtol=0, atol=0)
+    assert "num_stages=2" in wrapper
+    assert "torch.ops.aten.mm.default(" not in wrapper
+
+
+@pytest.mark.parametrize("target", ["ascend", "pto"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
 @pytest.mark.parametrize(
     "m,n,k,layout",
