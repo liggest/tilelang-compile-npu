@@ -1,4 +1,4 @@
-"""Direct G0 toolchain smoke, separate from TorchInductor integration."""
+"""Compile and run a handwritten add kernel to check the NPU toolchain."""
 
 from __future__ import annotations
 
@@ -19,8 +19,7 @@ except ImportError:
     tl = None
 
 
-# Deliberately handwritten: this G0 check isolates the toolchain from
-# Inductor. examples/minimal_add.py exercises the real code generator.
+# For the TorchInductor integration, run examples/minimal_add.py.
 @T.prim_func
 def tilelang_add(
     a: T.Tensor((1024,), "float32"),

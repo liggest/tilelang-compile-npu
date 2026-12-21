@@ -97,25 +97,3 @@ python examples/reductions_and_linear.py --op fp8-linear --target pto
 ```
 
 三个用例都可切换 target。给上述命令加上 `TORCH_LOGS=output_code` 可以查看生成的代码，矩阵乘融合例子的 TileLang 源码中会出现 `T.MixedKernel`。
-
-## 检查编译工具链
-
-[check_kernels.py](check_kernels.py) 直接编译并调用手写 add kernel，适合单独检查 TileLang 或 Triton 的安装。
-
-```bash
-python examples/check_kernels.py \
-  --backend tilelang --target ascend --output-dir tmp/kernels/ascend
-python examples/check_kernels.py \
-  --backend tilelang --target pto --output-dir tmp/kernels/pto
-```
-
-结果保存在 `--output-dir`，TileLang 模式还会保存前端和设备源码。
-
-安装 Triton-Ascend 后，可以运行：
-
-```bash
-bash scripts/with_triton_compiler.sh python examples/check_kernels.py \
-  --backend triton --output-dir tmp/kernels/triton
-```
-
-同时安装 Triton 的环境需要使用 [C++20 启动脚本](../scripts/README.md#triton-对照环境)；运行前面的 TileLang 样例时也可加上相同前缀。
