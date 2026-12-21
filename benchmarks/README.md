@@ -23,6 +23,7 @@ python -m benchmarks.run --suite pointwise --suite residual --device 0
 | [pointwise](pointwise/README.md) | 20 个逐元素、广播和融合测例 | [报告](pointwise/report.md) |
 | [residual](residual/README.md) | 六步融合模型 | [报告](residual/report.md) · [算子分析](residual/op_analysis.md) |
 | [dlrm](dlrm/README.md) | 预测用户是否会点击推荐内容的深度学习模型 | [报告](dlrm/report.md) · [算子分析](dlrm/op_analysis.md) |
+| [transformer](transformer/README.md) | CLIP ViT-B/32 编码器层和 Qwen3-0.6B 解码器层 | [报告](transformer/report.md) |
 
 ## 测量口径
 
@@ -98,4 +99,4 @@ python -m benchmarks.run --suite ./experiments/my_cases.py --case add-64k
 - 模型可以是本地函数、已初始化的 `nn.Module`，或示例中的函数引用。运行器将 `nn.Module` 放到目标设备并设为 eval 模式。若模块含随机初始化的参数，构造时统一其参数值。
 - 输入工厂 `make_inputs(*, generator, device)` 接收 CPU 生成器和目标设备，返回模型的参数元组。用传入的生成器构造随机输入，即可在四个后端复现同一批输入。一个模型可以配多个工厂，分别测试不同形状、dtype 或数据分布。
 - 正确性容差可指定为 `(rtol, atol)`。省略时使用 PyTorch 的 dtype 默认容差。
-- `compile_options` 为当前测例补充 Inductor 编译选项。例如用 `{"emulate_precision_casts": True}` 保留低精度舍入。常规测量和算子诊断使用相同的选项，后端与 target 由运行器指定。eager 不使用这些选项。
+- `compile_options` 为当前测例补充 Inductor 编译选项。例如 [Qwen3 BF16](transformer/cases.py) 用 `{"emulate_precision_casts": True}` 保留低精度舍入。常规测量和算子诊断使用相同的选项，后端与 target 由运行器指定。eager 不使用这些选项。

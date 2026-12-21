@@ -100,7 +100,7 @@ python -m pytest -q -m npu
 | [src/tilelang_compile_npu/](src/tilelang_compile_npu/) | 后端注册、Inductor 调度、TileLang 代码生成和调用代码生成 |
 | [examples/](examples/README.md) | 逐元素与按行计算、水平融合、转置、EmbeddingBag、矩阵乘和线性层 |
 | [tests/](tests/) | 代码生成、后端集成和 NPU 测试 |
-| [benchmarks/](benchmarks/README.md) | 样例模型、逐元素、残差融合和 DLRM 的四后端性能对照与算子分析 |
+| [benchmarks/](benchmarks/README.md) | 样例模型、逐元素、残差融合、DLRM 和 Transformer 的四后端性能对照与算子分析 |
 | [scripts/](scripts/README.md) | 环境准备、依赖与工具链检查、编译产物导出和编译器适配 |
 
 ## 实现状态与限制

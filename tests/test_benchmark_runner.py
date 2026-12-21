@@ -470,3 +470,39 @@ def test_run_output_and_suite_selection_use_caller_directory(monkeypatch, tmp_pa
     )
     assert calls == [(destination, 77, ["examples/add", "pointwise/add_n1024"])]
     assert list(destination.iterdir()) == []
+
+
+def test_transformer_suite_has_reproducible_inputs_and_preserves_rng():
+    rng = torch.random.get_rng_state()
+    cases = load_cases(select_suites(("transformer",), discover_suites()))
+    assert torch.equal(torch.random.get_rng_state(), rng)
+    assert set(cases) == {
+        "transformer/clip-vit-b32",
+        "transformer/qwen3-0_6b-prefill",
+        "transformer/qwen3-0_6b-prefill-bf16",
+    }
+    for name, case in cases.items():
+        model, inputs = case.build(
+            generator=torch.Generator().manual_seed(42), device="cpu"
+        )
+        assert not model.training
+        _, repeat = case.build(
+            generator=torch.Generator().manual_seed(42), device="cpu"
+        )
+        torch.testing.assert_close(inputs, repeat, atol=0, rtol=0)
+        if name.endswith("clip-vit-b32"):
+            assert [t.shape for t in inputs] == [(1, 50, 768)]
+        else:
+            assert [t.shape for t in inputs] == [
+                (1, 128, 1024),
+                (1, 128, 1, 128),
+                (1, 128, 1, 128),
+                (128, 128),
+            ]
+            assert inputs[-1].dtype == torch.bool
+            low = name.endswith("-bf16")
+            dtype = torch.bfloat16 if low else torch.float32
+            assert all(t.dtype == dtype for t in inputs[:-1])
+            assert all(p.dtype == dtype for p in model.parameters())
+            assert case.tolerance == ((0, 0) if low else (1e-5, 1e-5))
+            assert case.compile_options.get("emulate_precision_casts", False) == low
