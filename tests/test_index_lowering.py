@@ -15,6 +15,7 @@ def test_index_dispatch_preserves_upstream_and_native_arguments(monkeypatch):
     from torch_npu._inductor.lowering_patch import capture_lowering_baseline
 
     index = torch.ops.aten.index.Tensor
+    embedding = torch.ops.aten.embedding.default
     baseline = capture_lowering_baseline()
     active = lowering.lowerings.copy()
     monkeypatch.setattr(lowering, "lowerings", active)
@@ -23,11 +24,12 @@ def test_index_dispatch_preserves_upstream_and_native_arguments(monkeypatch):
         return "upstream", args
 
     def fallback(op, add_to_fallback_set):
-        assert op is index
+        assert op in (index, embedding)
         assert not add_to_fallback_set
-        return lambda *args: ("native", args)
+        return lambda *args: (op, args)
 
     monkeypatch.setitem(baseline.lowerings_copy, index, upstream)
+    monkeypatch.setitem(baseline.lowerings_copy, embedding, upstream)
     monkeypatch.setattr(lowering, "fallback_handler", fallback)
     register_index_lowerings()
 
@@ -41,7 +43,39 @@ def test_index_dispatch_preserves_upstream_and_native_arguments(monkeypatch):
         [None, tensor("npu", torch.bool)],
     ):
         npu_args = (tensor("npu"), indices)
-        assert active[index](*npu_args) == ("native", npu_args)
+        assert active[index](*npu_args) == (index, npu_args)
+    for device in ("cpu", "npu"):
+        args = (tensor(device), tensor(device, torch.int64), 1, False, False)
+        assert active[embedding](*args) == (
+            "upstream" if device == "cpu" else embedding,
+            args,
+        )
+
+
+@pytest.mark.npu
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+def test_native_embedding_feeds_a_tilelang_row(target):
+    def model(weight, indices):
+        values = torch.nn.functional.embedding(indices, weight, padding_idx=1)
+        return torch.nn.functional.layer_norm(values, (257,))
+
+    tlcn.install()
+    weight = torch.randn(11, 257, device="npu")
+    indices = torch.tensor([[1, 3, 1], [4, 0, 10]], device="npu")
+    compiled = torch.compile(
+        model,
+        backend="inductor",
+        fullgraph=True,
+        dynamic=False,
+        options={"npu_backend": "tilelang", "tilelang_options": {"target": target}},
+    )
+    with torch.inference_mode(), config.patch(force_disable_caches=True):
+        expected = model(weight, indices)
+        actual, (wrapper,) = run_and_get_code(compiled, weight, indices)
+    torch.testing.assert_close(actual, expected)
+    assert "torch.ops.aten.embedding.default(" in wrapper
+    assert "T.simd.vcadd(" in wrapper
+    assert "torch.ops.aten.native_layer_norm.default(" not in wrapper
 
 
 @pytest.mark.npu
