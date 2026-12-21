@@ -189,7 +189,14 @@ def loop_indices(sizes, linear_index) -> list[sympy.Expr]:
 
 
 def plan_access(
-    graph, name, index, linear_index, output_shape, *, dtypes=None
+    graph,
+    name,
+    index,
+    linear_index,
+    output_shape,
+    *,
+    dtypes=None,
+    allow_flat_bias=False,
 ) -> Access:
     """Recognize flat dense, broadcasts and contiguous reads within each tile row.
 
@@ -229,8 +236,16 @@ def plan_access(
         return Access("dense", shape, numel, dtype)
     if output_numel and output_shape:
         width = output_shape[-1]
-        if shape == (width,) and simplified == simplify(
-            ModularIndexing(linear_index, 1, width)
+        # Flattening a pointwise result can preserve an inlined bias load
+        # even though the output no longer exposes its original row width.
+        if (
+            len(shape) == 1
+            and numel > 0
+            and (
+                numel == width
+                or (allow_flat_bias and len(output_shape) == 1 and width % numel == 0)
+            )
+            and simplified == simplify(ModularIndexing(linear_index, 1, numel))
         ):
             return Access("bias", shape, numel, dtype)
         row = FloorDiv(linear_index, width)

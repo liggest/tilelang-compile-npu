@@ -111,7 +111,17 @@ class TileLangKernel:
                     "TileLang slice write requires a separate source"
                 )
         access = plan_access(
-            V.graph, name, index, self.index, self.output_shape, dtypes=SIMD_DTYPES
+            V.graph,
+            name,
+            index,
+            self.index,
+            self.output_shape,
+            dtypes=SIMD_DTYPES,
+            allow_flat_bias=(
+                name == original_name
+                and self.mutation_target is None
+                and len(self.node.get_nodes()) == 1
+            ),
         )
         if name in self.values:
             if access.kind not in ("dense", "scalar"):

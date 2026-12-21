@@ -237,6 +237,18 @@ def test_plan_access_accepts_sympy_and_native_bias_modulo(graph, width, modulo):
     ) == Access("bias", (width,), width, torch.float32)
 
 
+@pytest.mark.parametrize(
+    "length,period,shift", [(391, 65, 0), (390, 64, 0), (390, 65, 1)]
+)
+def test_flat_bias_requires_complete_unshifted_periods(graph, length, period, shift):
+    graph.graph_inputs = {"input": buffer("input", (65,))}
+    index = ModularIndexing(LINEAR_INDEX + shift, 1, period)
+    with pytest.raises(NotImplementedError, match="unsupported index"):
+        plan_access(
+            graph, "input", index, LINEAR_INDEX, (length,), allow_flat_bias=True
+        )
+
+
 @pytest.mark.parametrize("shape", [(), (1,), (1, 1)])
 def test_plan_access_accepts_single_element_tensors(graph, shape):
     graph.graph_inputs = {"input": buffer("input", shape)}

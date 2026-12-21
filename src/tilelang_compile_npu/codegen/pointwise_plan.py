@@ -70,7 +70,16 @@ def plan_pointwise(
     numel = prod(output_shape)
     accesses = [access for _, access, _ in (*reads, *writes)]
     kinds = {access.kind for access in accesses}
-    width = output_shape[-1] if kinds - {"dense", "scalar"} else numel
+    # Row slices and grouped scales were proved against the output width.
+    # A flattened bias can supply a different width only if all reads agree.
+    widths = {
+        access.numel if access.kind == "bias" else output_shape[-1]
+        for access in accesses
+        if access.kind not in ("dense", "scalar")
+    }
+    if len(widths) > 1:
+        raise NotImplementedError("TileLang requires a common pointwise row width")
+    width = next(iter(widths), numel)
     packed = (
         allow_packing
         and "bias" in kinds
@@ -109,7 +118,7 @@ def plan_pointwise(
         for name, access, tile in reads:
             bias = access.kind == "bias"
             invariant = access.kind == "scalar" or (
-                bias and (packed or output_shape[-1] <= tile_step)
+                bias and (packed or access.numel <= tile_step)
             )
             inputs.append(PointwiseInput(name, access, tile, invariant))
             elements = LANES if scalar_load(access) or (packed and bias) else tile_size

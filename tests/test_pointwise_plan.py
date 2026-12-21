@@ -54,6 +54,46 @@ def test_bias_tiles_balance_parallelism_and_rounds(rows, width, size, blocks, ro
         assert (plan.tile_size, plan.grid, plan.rounds) == (size, blocks, rounds)
 
 
+@pytest.mark.parametrize("width,budget", [(65, None), (128, 2048), (1025, None)])
+def test_flat_bias_keeps_output_shape_and_reloads_split_tiles(width, budget):
+    def fn(x, b, c):
+        return ((x + b) * c).flatten().relu()
+
+    x, b, c = torch.randn(9, width), torch.randn(width), torch.randn(width)
+    with native_graph(fn, (x, b, c), realize=False) as (graph, scheduler):
+        (node,) = scheduler.nodes
+        kernel = TileLangKernel(node, max_blocks=4, ub_capacity_bytes=budget)
+        plan = kernel.plan()
+        assert plan.output_shape == (x.numel(),)
+        assert plan.width == width
+        biases = [item for item in plan.inputs if item.access.kind == "bias"]
+        assert len(biases) == 2
+        assert all(item.invariant == (width <= plan.tile_step) for item in biases)
+        result = torch.empty(plan.output_shape)
+        buffers = dict(zip(graph.graph_inputs, (x, b, c), strict=True))
+        execute(kernel, graph, {**buffers, plan.outputs[0]: result})
+        torch.testing.assert_close(result, fn(x, b, c), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize(
+    "other,size",
+    [
+        (lambda x, y: (x.view(-1, 8) + y).flatten(), 8),
+        (lambda x, y: y.repeat_interleave(32), 16),
+        (lambda x, y: y[1:], 513),
+    ],
+)
+def test_flat_bias_rejects_conflicting_period_group_or_slice(other, size):
+    def fn(x, b, y):
+        return (x + b).flatten() + other(x, y)
+
+    args = torch.randn(4, 128), torch.randn(128), torch.randn(size)
+    with native_graph(fn, args, realize=False) as (_, scheduler):
+        (node,) = scheduler.nodes
+        with pytest.raises(NotImplementedError, match="common pointwise row width"):
+            TileLangKernel(node, max_blocks=4).plan()
+
+
 def test_larger_tile_can_fit_by_avoiding_a_second_pipeline_version():
     kernel, graph = make_kernel((769,), max_blocks=4)
     with V.set_graph_handler(graph):

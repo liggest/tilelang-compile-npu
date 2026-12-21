@@ -215,6 +215,23 @@ def test_last_dimension_bias(target, shape, tmp_path):
 
 @pytest.mark.parametrize("target", TARGETS)
 @pytest.mark.parametrize(
+    "rows,width,dtype",
+    [(128, 128, torch.float32), (257, 16, torch.bfloat16), (57, 1025, torch.float16)],
+)
+def test_flattened_bias(target, rows, width, dtype, tmp_path):
+    def fn(x, bias, z):
+        # Keep the eager rounding point in the inlined low-precision graph.
+        added = (x.float() + bias.float()).to(x.dtype)
+        return added.reshape(-1) * z
+
+    x = _tensor((rows, width), dtype)
+    bias = _tensor((width,), dtype)
+    z = _tensor((rows * width,), dtype)
+    _check(fn, (x, bias, z), target, tmp_path, exact=True)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize(
     ("dtype", "width"), [(torch.float32, 16), (torch.bfloat16, 32)]
 )
 def test_packed_narrow_bias_with_tail_rows(target, dtype, width, tmp_path):

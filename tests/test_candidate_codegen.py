@@ -36,6 +36,10 @@ def _escape(x, y, z):
     return t, t * z
 
 
+def _flat_bias(x, b, z):
+    return (x + b).reshape(-1) * z
+
+
 def _rows(x):
     return x.sum(-1), x.amax(-1)
 
@@ -232,13 +236,15 @@ def test_candidate_matmul_prologue_and_epilogue(offline_codegen, target):
 
 @pytest.mark.npu
 @pytest.mark.parametrize("target", ["ascend", "pto"])
-@pytest.mark.parametrize("fn", [torch.add, _rows, rhs_composition])
+@pytest.mark.parametrize("fn", [torch.add, _rows, _flat_bias, rhs_composition])
 def test_candidate_runs_independently_of_wrapper(fn, target):
     tlcn.install()
     if fn is rhs_composition:
         args = composition_inputs(torch.bfloat16)
     elif fn is _rows:
         args = [torch.randn(13, 65)]
+    elif fn is _flat_bias:
+        args = [torch.randn(13, 65), torch.randn(65), torch.randn(13 * 65)]
     else:
         args = inputs((13, 65))[:2]
     args = tuple(arg.npu() for arg in args)
