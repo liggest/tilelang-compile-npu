@@ -52,6 +52,10 @@ def compute_nodes(buffer):
                 if root is None:
                     return
         yield from buffer.data.origins
+    elif type(buffer).__name__ == "EmbeddingBagBuffer":
+        # A single launch can cover multiple independent FX calls.
+        for table in buffer.live_tables():
+            yield table.get_origin_node()
     elif root is not None:
         yield root
         # This lowering replaces the single-use index input before scheduling.

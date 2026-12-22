@@ -585,6 +585,31 @@ def test_wrapper_provenance_excludes_materialized_inputs_and_recovers_gather():
     assert info["unknown_origins"] == [gather.name]
 
 
+def test_grouped_embedding_bag_provenance_only_includes_live_tables():
+    import torch
+    from torch._inductor.virtualized import V
+    from torch.fx.traceback import NodeSource
+
+    from benchmarks.op_analysis.provenance import call_metadata, graph_nodes
+    from tilelang_compile_npu.lowering.embedding_bag import EmbeddingBagBuffer
+
+    graph = torch.fx.Graph()
+    tables = []
+    for i in range(3):
+        node = graph.call_function(torch.nn.functional.embedding_bag)
+        node.meta["from_node"] = [NodeSource(node)]
+        table = object.__new__(EmbeddingBagBuffer)
+        table.name = f"buf{i}"
+        table.origin_node = node
+        tables.append(table)
+    tables[0].siblings = tables[1:]
+    nodes = list(graph_nodes(SimpleNamespace(graph=graph)))
+    with V.set_graph_handler(SimpleNamespace(removed_buffers={"buf0"})):
+        info = call_metadata([SimpleNamespace(node=tables[0])], nodes)
+    assert info["sources"] == ["embedding_bag_1", "embedding_bag_2"]
+    assert not info["unknown_origins"]
+
+
 def test_ordinary_runs_cannot_be_analyzed_or_overwritten(tmp_path, monkeypatch):
     (tmp_path / "report.json").write_text("{}")
     with pytest.raises(ValueError, match="--op-analysis"):
