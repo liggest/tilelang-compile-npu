@@ -7,7 +7,7 @@ import torch
 from torch._inductor import ir
 from torch._inductor.virtualized import V
 
-from ..codegen.embedding_bag import embedding_bag_source
+from ..codegen.embedding_bag import embedding_bag_source, embedding_bag_tiles
 from ..codegen.indexing import FLOAT_DTYPES
 from .indexing import _contiguous_shape, _storage_buffer
 
@@ -16,28 +16,90 @@ _BAG_OPS = (
     torch.ops.aten._embedding_bag_forward_only.default,
 )
 
+# Each table adds four arguments and a separate SIMT dispatch branch.
+_MAX_TABLES = 4
 
-class EmbeddingBagBuffer(ir.ExternKernelOut):
+
+class EmbeddingBagBuffer(ir.ExternKernel):
     def __init__(
         self, weight, indices, offsets, shape, count, bags, include_last_offset, mode
     ):
         self.table_shape = shape
+        self.table_inputs = (weight, indices, offsets)
         self.count = count
         self.bags = bags
         self.include_last_offset = include_last_offset
         self.mode = mode
         super().__init__(
+            None,
             ir.FixedLayout(weight.get_device(), weight.get_dtype(), [bags, shape[1]]),
-            [weight, indices, offsets],
+            list(self.table_inputs),
         )
+        self.name = V.graph.register_buffer(self)
+        self.siblings = []
+        previous = V.graph.operations[-1] if V.graph.operations else None
+        # Group only adjacent operations. Inductor sees one producer with all
+        # its reads and independent outputs before it schedules or partitions.
+        if isinstance(previous, EmbeddingBagBuffer) and previous.can_group(self):
+            self.producer = previous
+            self.operation_name = previous.get_operation_name()
+            previous.inputs.extend(self.inputs)
+            previous.collect_arg_kwarg_properties()
+            previous.siblings.append(self)
+            previous.origins.update(self.origins)
+        else:
+            self.producer = self
+            V.graph.register_operation(self)
+
+    def get_defining_op(self):
+        return self.producer
+
+    def get_outputs(self):
+        return [self, *self.siblings]
+
+    def live_tables(self):
+        # DCE can remove individual outputs, including the first table.
+        return [
+            t for t in self.get_outputs() if t.get_name() not in V.graph.removed_buffers
+        ]
+
+    def should_allocate(self):
+        return True
+
+    def can_group(self, other):
+        if (
+            len(self.siblings) + 1 >= _MAX_TABLES
+            # Inlined subgraphs (e.g. control_deps) attach dependencies only
+            # to operations registered during the subgraph's lowering.
+            or self.fx_node.graph is not V.graph.module.graph
+            or other.fx_node.graph is not V.graph.module.graph
+            or self.get_device() != other.get_device()
+            or self.get_stream_idx() != other.get_stream_idx()
+            or self.get_mempool() != other.get_mempool()
+            or self.mode != 0
+            or other.mode != 0
+            or self.get_dtype() != torch.float32
+            or other.get_dtype() != torch.float32
+            or self.table_shape[1] != other.table_shape[1]
+            or self.count != other.count
+            or self.bags != other.bags
+            or self.include_last_offset != other.include_last_offset
+            or self.inputs[1].get_dtype() != other.inputs[1].get_dtype()
+            or any(buf.get_defining_op() is self for buf in other.inputs)
+        ):
+            return False
+        # A full grid has no idle cores for another table to use.
+        cores = torch.npu.get_device_properties(self.get_device().index).vector_core_num
+        return embedding_bag_tiles(self.bags, self.table_shape[1]) < cores
 
     def codegen(self, wrapper):
         device = self.get_device()
         backend = V.graph.scheduler.get_backend(device)
         cores = torch.npu.get_device_properties(device.index).vector_core_num
         index_dtype = "int64" if self.inputs[1].get_dtype() == torch.int64 else "int32"
+        tables = self.live_tables()
         source = embedding_bag_source(
-            self.table_shape,
+            tables[0].table_shape,
             self.count,
             self.bags,
             index_dtype,
@@ -45,14 +107,18 @@ class EmbeddingBagBuffer(ir.ExternKernelOut):
             cores,
             dtype=FLOAT_DTYPES[self.get_dtype()],
             mode=self.mode,
+            other_table_rows=[t.table_shape[0] for t in tables[1:]],
         )
-        args = [tensor.codegen_reference() for tensor in self.inputs]
+        args = []
+        for table in tables:
+            args.extend(tensor.codegen_reference() for tensor in table.table_inputs)
+            args.append(table.get_name())
         wrapper.generate_tilelang_call(
             source,
             backend.compile_options,
             self,
             ("embedding_bag",),
-            [*args, self.get_name()],
+            args,
         )
 
 

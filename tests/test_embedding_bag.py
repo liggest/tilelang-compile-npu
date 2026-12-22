@@ -4,6 +4,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from test_fusion_device import tilelang_call_sources
+from test_matmul_epilogue import offline_codegen as offline_codegen
 from torch._inductor import config, lowering
 from torch._inductor.utils import run_and_get_code
 from torch._inductor.virtualized import V
@@ -81,6 +83,105 @@ def _compile(model, target):
         dynamic=False,
         options={"npu_backend": "tilelang", "tilelang_options": {"target": target}},
     )
+
+
+@pytest.mark.parametrize(
+    "case",
+    ["independent", "dependent", "width", "mean", "full-grid", "stream", "mempool"],
+)
+def test_embedding_bag_grouping_boundary(offline_codegen, case):
+    def model(w0, i0, o0, w1, i1, o1):
+        first = torch.nn.functional.embedding_bag(i0, w0, o0, mode="sum")
+        second = torch.nn.functional.embedding_bag(
+            i1,
+            first if case == "dependent" else w1,
+            o1,
+            mode="mean" if case == "mean" else "sum",
+        )
+        return first, second
+
+    def annotate_graph(graph):
+        _, second = graph.find_nodes(
+            op="call_function",
+            target=torch.ops.aten._embedding_bag_forward_only.default,
+        )
+        if case == "stream":
+            second.meta["custom"] = {"stream": 1}
+        elif case == "mempool":
+            second.meta["custom"] = {"mempool": 1, "mempool_device": 0}
+
+    def table(width):
+        return (
+            torch.empty(256, width),
+            torch.empty(1280, dtype=torch.int64),
+            torch.empty(256, dtype=torch.int64),
+        )
+
+    # The offline device has 56 vector cores. A 256 x 32 output fills the grid.
+    width = 32 if case == "full-grid" else 16
+    args = table(width) + table(17 if case == "width" else width)
+    # Remove unused auxiliary getitems introduced by make_fx, as AOT does.
+    with config.patch(dce=True, post_grad_custom_post_pass=annotate_graph):
+        wrapper = offline_codegen(model, args, "ascend")
+    sources = tilelang_call_sources([wrapper])
+    assert len(sources) == (1 if case == "independent" else 2)
+
+
+def test_embedding_bag_group_limit_with_shared_indices(offline_codegen):
+    def model(ids, offsets, *weights):
+        return tuple(
+            torch.nn.functional.embedding_bag(
+                ids, weight, offsets, mode="sum", include_last_offset=True
+            )
+            for weight in weights
+        )
+
+    args = [torch.empty(n, dtype=torch.int32) for n in (1280, 257)]
+    args.extend(torch.empty(rows, 16) for rows in range(1000, 1005))
+    with config.patch(dce=True):
+        wrapper = offline_codegen(model, args, "ascend")
+    sources = tilelang_call_sources([wrapper])
+    # One offset check and one row check per table, grouped as four plus one.
+    assert sorted(s.count("T.device_assert(") for s in sources) == [2, 8]
+
+
+@pytest.mark.npu
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+def test_embedding_bag_group_preserves_outputs_and_variable_bags(target):
+    def model(*tables):
+        a, b, c, d = [
+            torch.nn.functional.embedding_bag(ids, weight, offsets, mode="sum")
+            for weight, ids, offsets in tables
+        ]
+        return a, a + b, c, c + d
+
+    heights = (1000, 1200, 800, 2000)
+    generator = torch.Generator().manual_seed(42)
+    tables = [
+        (
+            torch.randint(-8, 9, (rows, 16), generator=generator).float().npu(),
+            torch.randint(rows, (1280,), generator=generator).npu(),
+            torch.arange(0, 1280, 5).npu(),
+        )
+        for rows in heights
+    ]
+    compiled = _compile(model, target)
+    with torch.inference_mode(), config.patch(force_disable_caches=True):
+        actual, wrappers = run_and_get_code(compiled, *tables)
+        torch.testing.assert_close(actual, model(*tables), atol=0, rtol=0)
+        (source,) = [s for s in tilelang_call_sources(wrappers) if "T.SimtVF(" in s]
+        assert source.count("T.device_assert(") == 2 * len(heights)
+        for rows in heights:
+            assert f"T.device_assert(0 <= row and row < {rows}," in source
+
+        # Give each table a different empty bag and a longer following bag.
+        with torch.compiler.set_stance("fail_on_recompile"):
+            for k, (_, ids, offsets) in enumerate(tables):
+                ids.copy_(ids.roll(k + 1))
+                offsets[k + 1] = offsets[k]
+            torch.testing.assert_close(
+                compiled(*tables), model(*tables), atol=0, rtol=0
+            )
 
 
 @pytest.mark.npu
