@@ -15,12 +15,20 @@ from benchmarks import measure, run
 def test_aclgraph_compile_options_keep_distinct_backends(monkeypatch):
     monkeypatch.setattr(torch, "compile", lambda model, **kwargs: kwargs)
     monkeypatch.setattr(tlcn, "install", lambda: None)
-    for name in ("eager", "npugraph_ex"):
-        assert measure.compile_model(None, name, aclgraph=True) == {
-            "backend": name,
-            "fullgraph": True,
-            "dynamic": False,
+    common = {"fullgraph": True, "dynamic": False}
+    with torch.inference_mode():
+        assert measure.compile_model(None, "eager", aclgraph=True) == {
+            "backend": "eager",
+            **common,
         }
+        assert measure.compile_model(None, "npugraph_ex", aclgraph=True) == {
+            "backend": "npugraph_ex",
+            "options": {
+                "post_grad_custom_post_pass": measure._sync_inference_attention
+            },
+            **common,
+        }
+    assert measure.npugraph_ex_options() == {}
     for name in ("ascend", "pto", "triton"):
         options = measure.inductor_options(name)
         assert "tilelang_npugraph_ex" not in options
@@ -29,6 +37,36 @@ def test_aclgraph_compile_options_keep_distinct_backends(monkeypatch):
         key = "triton.cudagraphs" if name == "triton" else "tilelang_npugraph_ex"
         assert kwargs["backend"] == "inductor"
         assert kwargs["options"] == {**options, key: True}
+
+
+def test_npugraph_ex_syncs_only_native_attention_without_dropout():
+    op = torch.ops.npu.npu_fusion_attention.default
+    graph = torch.fx.Graph()
+    q = graph.placeholder("q")
+    args = (q, q, q, 12, "BNSD")
+    default = graph.call_function(op, args)
+    keyword = graph.call_function(op, args, {"sync": False, "scale": 0.125})
+    dropout = graph.call_function(op, args, {"keep_prob": 0.8})
+    dynamic = graph.call_function(op, args, {"keep_prob": graph.placeholder("prob")})
+    other = graph.call_function(torch.relu, (q,))
+
+    schema = op._schema.arguments
+    positional = (*args, *(a.default_value for a in schema[len(args) :]))
+    native = graph.call_function(op, positional)
+    graph.output((default, keyword, dropout, dynamic, other, native))
+    gm = torch.fx.GraphModule({}, graph)
+    with torch.inference_mode():
+        apply = measure.npugraph_ex_options()["post_grad_custom_post_pass"]
+    apply(gm, (), None)
+    graph.lint()
+    assert default.kwargs == {"sync": True}
+    assert keyword.kwargs == {"sync": True, "scale": 0.125}
+    assert dropout.kwargs == {"keep_prob": 0.8}
+    assert "sync" not in dynamic.kwargs
+    assert other.args == (q,) and not other.kwargs
+    expected = list(positional)
+    expected[[a.name for a in schema].index("sync")] = True
+    assert native.args == tuple(expected) and not native.kwargs
 
 
 class FakeGraph:
@@ -257,6 +295,7 @@ def test_aclgraph_runner_profiles_replay_without_overwriting(
     assert "Host median" in markdown
     assert "Replays/call" in markdown
     assert "torch.compile / npugraph_ex" in markdown
+    assert "`sync=True`" in markdown
     assert "Inductor / Triton-Ascend + ACLGraph" in markdown
     assert "Inductor / TileLang / PTO + ACLGraph" in markdown
     with pytest.raises(SystemExit, match="2"):

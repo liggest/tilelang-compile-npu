@@ -74,6 +74,22 @@ def prepare_triton():
     return True
 
 
+def _sync_inference_attention(gm, example_inputs, config):
+    from tilelang_compile_npu.attention import attention_capture_args
+
+    op = torch.ops.npu.npu_fusion_attention.default
+    for node in gm.graph.find_nodes(op="call_function", target=op):
+        node.args, node.kwargs = attention_capture_args(node.args, node.kwargs)
+    return gm
+
+
+def npugraph_ex_options():
+    # AOTAutograd temporarily disables inference mode inside the FX pass.
+    if not torch.is_inference_mode_enabled():
+        return {}
+    return {"post_grad_custom_post_pass": _sync_inference_attention}
+
+
 def inductor_options(backend, compile_options=None, *, aclgraph=False):
     options = {"npu_backend": "default"}
     if backend != "triton":
@@ -93,15 +109,15 @@ def inductor_options(backend, compile_options=None, *, aclgraph=False):
 
 
 def compile_model(model, backend, compile_options=None, *, aclgraph=False):
-    if backend in ("eager", "npugraph_ex"):
+    if backend == "eager":
         return torch.compile(model, backend=backend, fullgraph=True, dynamic=False)
-
+    if backend == "npugraph_ex":
+        options = npugraph_ex_options()
+    else:
+        options = inductor_options(backend, compile_options, aclgraph=aclgraph)
+        backend = "inductor"
     return torch.compile(
-        model,
-        backend="inductor",
-        fullgraph=True,
-        dynamic=False,
-        options=inductor_options(backend, compile_options, aclgraph=aclgraph),
+        model, backend=backend, fullgraph=True, dynamic=False, options=options
     )
 
 
@@ -530,6 +546,10 @@ def measure_backend(args, cases, save_report):
         save_report(report)
 
     with torch.inference_mode(), config.patch(inductor_config):
+        if args.worker == "npugraph_ex":
+            report["compile_options"] = {
+                key: fn.__name__ for key, fn in npugraph_ex_options().items()
+            }
         for name, case in cases.items():
             print(f"{args.worker} / {name}", flush=True)
             artifacts = args.output_dir / "artifacts" / name / args.worker

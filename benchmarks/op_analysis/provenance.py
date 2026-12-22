@@ -214,10 +214,11 @@ def graph_markers(backend, metadata):
 
 
 def diagnostic_model(model, backend, metadata, compile_options=None):
-    from benchmarks.measure import inductor_options
+    from benchmarks.measure import inductor_options, npugraph_ex_options
 
     if backend == "npugraph_ex":
         compiler = torch._dynamo.lookup_backend(backend)
+        options = npugraph_ex_options()
     elif backend != "eager":
         compiler = torch._TorchCompileInductorWrapper(
             None,
@@ -235,7 +236,7 @@ def diagnostic_model(model, backend, metadata, compile_options=None):
         if metadata.get("aclgraph"):
             metadata["sites"]["graph_input"] = {"kind": "graph_input", "sources": []}
         if backend == "npugraph_ex":
-            return compiler(gm, inputs)
+            return compiler(gm, inputs, options=options)
         if backend == "eager":
             for node in metadata["nodes"]:
                 name = node["id"]

@@ -441,6 +441,31 @@ def test_both_workers_bypass_persisted_graphs(tmp_path, monkeypatch):
     }
 
 
+def test_npugraph_ex_uses_same_pass_for_measurement_and_diagnostics(monkeypatch):
+    import torch
+
+    from benchmarks.measure import compile_model
+    from benchmarks.op_analysis.provenance import diagnostic_model
+
+    def compile_stub(model, *, backend, **kwargs):
+        return kwargs["options"] if isinstance(backend, str) else backend
+
+    def lookup(backend):
+        assert backend == "npugraph_ex"
+        return lambda gm, inputs, *, options: options
+
+    monkeypatch.setattr(torch, "compile", compile_stub)
+    monkeypatch.setattr(torch._dynamo, "lookup_backend", lookup)
+    case_options = {"emulate_precision_casts": True}
+    with torch.inference_mode():
+        regular = compile_model(torch.relu, "npugraph_ex", case_options, aclgraph=True)
+        capture = diagnostic_model(
+            torch.relu, "npugraph_ex", {"aclgraph": True}, case_options
+        )
+    assert set(regular) == {"post_grad_custom_post_pass"}
+    assert capture(SimpleNamespace(graph=torch.fx.Graph()), []) == regular
+
+
 @pytest.mark.parametrize("backend", ["eager", "triton", "ascend", "pto"])
 @pytest.mark.parametrize("aclgraph", [False, True])
 def test_case_options_reach_both_inductor_compilers(monkeypatch, backend, aclgraph):

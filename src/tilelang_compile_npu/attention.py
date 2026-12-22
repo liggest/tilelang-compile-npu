@@ -1,9 +1,24 @@
-"""Keep native attention in the contiguous layout used by its neighbors."""
+"""Native NPU attention layout and graph capture helpers."""
 
 import operator
 
 import torch
 from torch._inductor.custom_graph_pass import CustomGraphModulePass, get_hash_for_files
+
+
+def attention_capture_args(args, kwargs):
+    # On 950PR with CANN 9.2, async attention leaves a side stream unjoined
+    # at capture_end (107025), even when dropout is disabled.
+    op = torch.ops.npu.npu_fusion_attention.default
+    names = [arg.name for arg in op._schema.arguments]
+    keep_prob = names.index("keep_prob")
+    sync = names.index("sync")
+    prob = args[keep_prob] if len(args) > keep_prob else kwargs.get("keep_prob", 1.0)
+    if not isinstance(prob, (int, float)) or prob != 1.0:
+        return args, kwargs
+    if len(args) > sync:
+        return (*args[:sync], True, *args[sync + 1 :]), kwargs
+    return args, {**kwargs, "sync": True}
 
 
 def _swap_heads(node):

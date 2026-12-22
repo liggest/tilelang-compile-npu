@@ -98,6 +98,14 @@ def render_report(report, *, include_artifacts=True):
                 "",
             ]
         )
+        options = report["runs"].get("npugraph_ex", {}).get("compile_options", {})
+        if options.get("post_grad_custom_post_pass") == "_sync_inference_attention":
+            lines.extend(
+                [
+                    "Standalone `npugraph_ex` uses `sync=True` for native attention without dropout.",
+                    "",
+                ]
+            )
     lines.extend(
         [
             "| Case | Backend | End-to-end median (µs) | E2E speedup | Kernel sum (µs) | Kernel speedup |"
