@@ -175,3 +175,30 @@ def test_pad_and_crop_with_pointwise_producer(target, dtype):
         actual, (wrapper,) = run_and_get_code(_compile(model, target), x)
         assert "# TileLang compute: constant_pad_nd" in wrapper
         torch.testing.assert_close(actual, model(x), atol=0, rtol=0)
+
+
+@pytest.mark.npu
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+def test_generated_indices_feed_checked_reads_and_gelu(target):
+    def model(x, bits):
+        columns = torch.arange(bits.shape[1], dtype=bits.dtype, device=bits.device)
+        ids = (bits ^ columns) & 63
+        values = torch.gather(x, 1, ids)
+        padded = torch.nn.functional.pad(values, (1, 2), value=-0.25)
+        return torch.nn.functional.gelu(padded)
+
+    x = torch.randn(9, 67, device="npu")
+    bits = torch.randint(-100, 100, (9, 131), dtype=torch.int64, device="npu")
+    with torch.inference_mode(), config.patch(force_disable_caches=True):
+        compiled = _compile(model, target)
+        actual, (wrapper,) = run_and_get_code(compiled, x, bits)
+        assert "# TileLang compute: gather" in wrapper
+        assert "# TileLang compute: constant_pad_nd" in wrapper
+        assert "T.simd.vsel(" in wrapper
+        assert "torch.ops.aten." not in wrapper
+        torch.testing.assert_close(actual, model(x, bits), rtol=1e-6, atol=1e-6)
+        with torch.compiler.set_stance("fail_on_recompile"):
+            bits.copy_(bits.roll(1, 1))
+            torch.testing.assert_close(
+                compiled(x, bits), model(x, bits), rtol=1e-6, atol=1e-6
+            )
