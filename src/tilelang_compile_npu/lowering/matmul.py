@@ -11,8 +11,7 @@ from torch._prims_common import check_contiguous_sizes_strides, is_expandable_to
 from torch.utils._ordered_set import OrderedSet
 
 from ..codegen.indexing import FLOAT_DTYPES
-from ..codegen.matmul import plan_matmul
-from ..codegen.matmul_prologue import CUBE_BLOCK, PROLOGUE_TILE
+from ..codegen.matmul_tiling import plan_matmul
 
 _FLOAT32_EPS = torch.finfo(torch.float32).eps
 
@@ -60,9 +59,6 @@ class TileLangMatmulBuffer(ir.TemplateBuffer):
             allowed_prologue_inps=prologue_inputs or None,
         )
         self.plan = plan
-        # Fusion may change the tile count. Keep the hardware limits from
-        # lowering separate from the initial launch grid in plan.blocks.
-        self.cube_cores = properties.cube_core_num
         self.l2_bytes = getattr(properties, "L2_cache_size", 0) or 0
         self.addmm_scales = addmm_scales
         if not prologue_inputs:
@@ -198,25 +194,9 @@ def matmul_template(a, b, *, bias=None, alpha=1, beta=1):
                 return None
             inputs.append(bias_view)
     prologue_inputs = OrderedSet()
-    if (
-        (
-            dtype != torch.float32
-            or (
-                plan.has_full_output_tiles
-                and plan.rhs_transposed
-                and plan.tile_m >= 2 * CUBE_BLOCK
-            )
-        )
-        # The prologue currently stages full tiles or one short first tile.
-        and (plan.m < CUBE_BLOCK or plan.m % CUBE_BLOCK == 0)
-        and plan.batch is None
-        and plan.k % PROLOGUE_TILE == 0
-        and a_storage.get_name() != b_storage.get_name()
-    ):
-        for storage, tile_rows in zip(
-            (a_storage, b_storage), (plan.tile_m, plan.tile_n), strict=True
-        ):
-            if dtype == torch.float32 and tile_rows < 2 * CUBE_BLOCK:
+    if a_storage.get_name() != b_storage.get_name():
+        for slot, storage in enumerate((a_storage, b_storage)):
+            if not plan.supports_prologue(slot):
                 continue
             buffer = storage.data
             if (

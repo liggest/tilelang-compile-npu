@@ -14,11 +14,8 @@ from torch._inductor.graph import GraphLowering
 from torch._inductor.virtualized import V
 
 import tilelang_compile_npu as tlcn
-from tilelang_compile_npu.codegen.matmul import (
-    _plan_output_tiles,
-    matmul_source,
-    plan_matmul,
-)
+from tilelang_compile_npu.codegen.matmul import matmul_source
+from tilelang_compile_npu.codegen.matmul_tiling import finalize_matmul, plan_matmul
 from tilelang_compile_npu.compiler import compile_kernel
 from tilelang_compile_npu.lowering.matmul import TileLangMatmulBuffer, matmul_template
 
@@ -47,7 +44,7 @@ def compile_cube(source, *args, dtype, target, **options):
 
 
 def make_plan(m, n, k, dtype, *, transpose_rhs, max_blocks=2):
-    return plan_matmul(
+    plan = plan_matmul(
         (m, k),
         (k, n),
         lhs_stride=(k, 1),
@@ -55,6 +52,8 @@ def make_plan(m, n, k, dtype, *, transpose_rhs, max_blocks=2):
         dtype=dtype,
         max_blocks=max_blocks,
     )
+    assert plan is not None
+    return finalize_matmul(plan)
 
 
 @pytest.mark.parametrize(
@@ -185,7 +184,7 @@ def check_cube_dataflow(
         max_blocks=max_blocks,
     )
     assert plan is not None
-    plan = _plan_output_tiles(plan, max_blocks)
+    plan = finalize_matmul(plan)
     assert plan.rhs_transposed == transpose_rhs
     assert plan.rhs_storage_shape == rhs_shape
     assert plan.tile_k == tile_k
@@ -316,7 +315,6 @@ def test_matmul_lowers_through_compiler_source_abi(
 )
 def test_projection_plan(m, n, k, dtype, tiles, blocks):
     plan = make_plan(m, n, k, dtype, transpose_rhs=True, max_blocks=28)
-    plan = _plan_output_tiles(plan, 28)
     assert (plan.tile_m, plan.tile_n, plan.tile_k) == tiles
     assert plan.blocks == blocks
     assert 2 * max(plan.tile_m, plan.tile_n) * plan.tile_k * dtype.itemsize <= 65536
@@ -330,32 +328,12 @@ def test_projection_plan(m, n, k, dtype, tiles, blocks):
 
 def test_direct_m_tail_keeps_compact_l0_pitch():
     plan = make_plan(68, 768, 768, torch.float32, transpose_rhs=True, max_blocks=28)
-    source = matmul_source(_plan_output_tiles(plan, 28))
+    source = matmul_source(plan)
     # The second 48-row tile has 20 valid rows. Its physical pitch is 32.
     assert "padded_m = T.min(80 - row, 48)" in source
     assert "T.copy(a_l1[:padded_m, :], a_l0[:padded_m, :])" in source
     assert "T.gemm(a_l0[:padded_m, :], b_l0, acc[:padded_m, :]" in source
     assert "T.copy(acc[:valid_m, :], C[" in source
-
-
-@pytest.mark.parametrize(
-    "cores,tn,blocks", [(24, 128, 24), (28, 112, 28), (32, 96, 32), (36, 96, 32)]
-)
-def test_output_tiles_follow_device_capacity(cores, tn, blocks):
-    plan = make_plan(
-        50, 3072, 768, torch.float32, transpose_rhs=False, max_blocks=cores
-    )
-    plan = _plan_output_tiles(plan, cores)
-    assert (plan.tile_m, plan.tile_n, plan.blocks) == (64, tn, blocks)
-
-
-@pytest.mark.parametrize(
-    "m,n,k,transpose",
-    [(32, 64, 1024, False), (64, 64, 1024, True), (128, 1024, 513, True)],
-)
-def test_projection_keeps_original_plan(m, n, k, transpose):
-    plan = make_plan(m, n, k, torch.float32, transpose_rhs=transpose, max_blocks=28)
-    assert _plan_output_tiles(plan, 28) is plan
 
 
 @pytest.mark.parametrize(

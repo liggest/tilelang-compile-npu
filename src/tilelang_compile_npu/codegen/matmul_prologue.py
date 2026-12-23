@@ -7,10 +7,9 @@ from torch._inductor.virtualized import V
 
 from .fusion import _pointwise_domain
 from .indexing import FLOAT_DTYPES, loop_indices, plan_access
+from .matmul_tiling import CUBE_BLOCK
 from .ops import TileLangOpsHandler
-
-PROLOGUE_TILE = 32
-CUBE_BLOCK = 16
+from .resources import LANES
 
 
 class MatmulPrologue:
@@ -66,13 +65,15 @@ class MatmulPrologue:
             dtype = FLOAT_DTYPES[access.dtype]
             if dense:
                 # The FP32 computation reads up to 64 lanes even on a narrow tile.
-                extra_rows = 63 // self.width
+                extra_rows = (LANES - 1) // self.width
                 self.allocations.writeline(
                     f'{tile} = T.alloc_shared(({self.half_rows + extra_rows}, {self.width}), "{dtype}")'
                 )
                 value = self.ops.load_vector(f"{tile}[input_row, 0]", access.dtype)
             else:
-                self.allocations.writeline(f'{tile} = T.alloc_shared((64,), "{dtype}")')
+                self.allocations.writeline(
+                    f'{tile} = T.alloc_shared(({LANES},), "{dtype}")'
+                )
                 self.simd = self.invariants
                 value = self.ops.as_fp32(
                     self.ops.load_vector(f"{tile}[0]", access.dtype)

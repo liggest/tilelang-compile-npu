@@ -7,7 +7,8 @@ from test_matmul_epilogue import offline_codegen as offline_codegen
 from test_matmul_epilogue import wrapper_kernels
 from torch._inductor.codecache import PyCodeCache
 
-from tilelang_compile_npu.codegen.matmul import matmul_source, plan_matmul
+from tilelang_compile_npu.codegen.matmul import matmul_source
+from tilelang_compile_npu.codegen.matmul_tiling import finalize_matmul, plan_matmul
 
 
 @pytest.mark.parametrize("op", ["mm", "addmm", "bmm"])
@@ -98,6 +99,8 @@ def test_bmm_depth_uses_shortest_block_and_aligned_tiles(batch, n, k, dtype, sta
         dtype=dtype,
         max_blocks=8,
     )
+    plan = finalize_matmul(plan)
+    assert plan.stages == stages
     source = matmul_source(plan)
     if stages == 1:
         assert "T.Pipelined(" not in source
@@ -118,6 +121,8 @@ def test_shared_bmm_uses_one_event_per_stage(batch, stages):
         max_blocks=8,
         same_storage=True,
     )
+    plan = finalize_matmul(plan)
+    assert plan.stages == stages
     source = matmul_source(plan)
     assert f"num_stages={stages}" in source
     assert "b_l1" not in source

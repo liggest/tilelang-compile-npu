@@ -8,11 +8,10 @@ from torch._inductor.virtualized import V
 from .fusion import _pointwise_domain
 from .indexing import FLOAT_DTYPES, loop_indices, plan_access
 from .ops import PackedVector, TileLangOpsHandler
+from .resources import LANES
 
 
 class MatmulEpilogue:
-    lanes = 64
-
     def __init__(self, plan, template, args, eliminated):
         self.template = template
         self.eliminated = eliminated
@@ -24,13 +23,13 @@ class MatmulEpilogue:
         self.tile_n = plan.tile_n
         self.valid_n = min(plan.n, plan.tile_n)
         self.valid_rows = min(plan.m, plan.tile_m)
-        self.m_tail = plan.m > plan.tile_m and plan.m % plan.tile_m != 0
+        self.m_tail = plan.has_m_tail
         self.half_rows = (self.valid_rows + 1) // 2
         self.cube_rows = 2 * self.half_rows
         # vld reads a full register even on the last row. The padding
         # below assumes tile_n divides lanes. valid_n is constant across
         # tiles, including the supported single padded N tile.
-        self.ub_rows = self.half_rows + self.lanes // self.tile_n - 1
+        self.ub_rows = self.half_rows + LANES // self.tile_n - 1
         self.allocations = IndentedBuffer()
         self.allocations.writeline(
             f'acc_ub = T.alloc_shared(({self.ub_rows}, {self.tile_n}), "float32")'
@@ -87,9 +86,9 @@ class MatmulEpilogue:
         tile = f"{param}_ub"
         n = self.valid_n
         self.allocations.writeline(
-            f'{tile} = T.alloc_shared(({self.lanes},), "{FLOAT_DTYPES[dtype]}")'
+            f'{tile} = T.alloc_shared(({LANES},), "{FLOAT_DTYPES[dtype]}")'
         )
-        if n < self.lanes:
+        if n < LANES:
             self.loads.writeline(f"T.fill({tile}[{n}:], 0)")
         self.loads.writeline(f"T.copy({param}[col:col + {n}], {tile}[:{n}])")
         return self.ops.load_vector(f"{tile}[0]", dtype)
