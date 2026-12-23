@@ -105,3 +105,14 @@ def test_vector_tile_requires_both_compatible_copy_and_static_row_width():
 def test_single_padded_n_tile_keeps_static_valid_width():
     plan = finalize_matmul(initial_plan(32, 24, 128), epilogue=True)
     assert plan.tiles_n == 1 and plan.tile_n == 32
+
+
+def test_pto_dual_copy_guard_applies_when_tile_search_is_skipped():
+    # A small K skips the search. A full N tile can split into two, but a
+    # padded one cannot shrink without introducing a variable-width tail.
+    full = initial_plan(16, 32, 64)
+    assert full.tile_n == 32
+    assert finalize_matmul(full, epilogue=True).tile_n == 16
+    padded = initial_plan(16, 24, 64)
+    assert padded.tile_n == 32
+    assert not padded.supports_fp32_epilogue

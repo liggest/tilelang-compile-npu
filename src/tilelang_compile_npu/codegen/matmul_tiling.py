@@ -84,7 +84,8 @@ class MatmulPlan:
         # A single padded N tile needs a fixed copy width. It cannot be
         # narrowed to satisfy the PTO check without introducing an N tail.
         return self.m >= CUBE_BLOCK and (
-            self.n % self.tile_n == 0 or self.n < self.tile_n <= self.tile_m
+            self.n % self.tile_n == 0
+            or (self.n < self.tile_n and _supports_dual_copy(self.tile_m, self.tile_n))
         )
 
     def supports_prologue(self, slot: int) -> bool:
@@ -236,12 +237,16 @@ def _select_compute_engine(plan: MatmulPlan, vector_cores: int) -> MatmulPlan:
     return replace(plan, simt_threads=threads, max_blocks=vector_cores, shared_l1=False)
 
 
+def _supports_dual_copy(tm: int, tn: int) -> bool:
+    # TileLang 0.1.16 PTO checks src_stride >= n_size even for an M split.
+    # For compact NZ the source stride is M rounded up to 16.
+    # TODO: Drop this guard once PTO accepts tn > tm as Ascend already does.
+    return tn <= tm
+
+
 def _supports_vector_tile(tm: int, tn: int, n: int) -> bool:
     """Filter new candidates for the shared Ascend and PTO epilogue."""
-    # dual_copy splits M across two AIVs and preserves N. TileLang 0.1.16
-    # PTO checks src_stride >= n_size. For compact NZ the source stride
-    # is M rounded up to 16. Ascend accepts wider tiles, e.g. 64x112.
-    if tn > tm:
+    if not _supports_dual_copy(tm, tn):
         return False
     # One FP32 register per row. Even a masked row needs a full vld, and
     # the UB padding formula (LANES // tn - 1) counts whole extra rows.
@@ -321,7 +326,7 @@ def _plan_epilogue(
     # Paths that skip the search start with a power-of-two width. Halve
     # it to preserve UB padding and divisibility even when M rounds to 48.
     tile_n = plan.tile_n
-    while tile_n > plan.tile_m:
+    while not _supports_dual_copy(plan.tile_m, tile_n):
         tile_n //= 2
     return replace(plan, tile_n=tile_n)
 
