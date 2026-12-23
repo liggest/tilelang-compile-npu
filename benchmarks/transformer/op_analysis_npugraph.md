@@ -1,8 +1,8 @@
 # 算子组与流水线分析 · transformer · ACLGraph
 
-[ACLGraph 性能报告](report_npugraph.md)
+[ACLGraph 性能报告](report_npugraph.md) · [算子分析表格](op_table_npugraph.md)
 
-所有数据均在共享的 6 号卡上采集，耗时可能受其他任务影响。Triton-Ascend 未通过录图或精度校验，错误见主报告。
+本次数据在 4 号卡上采集。Triton-Ascend 未通过录图或精度校验，错误见主报告。
 
 主报告和诊断各采集 20 次 forward，kernel 名称、核类型和 Block 数逐条一致。分组耗时和流水线数据来自诊断采集。
 
@@ -16,10 +16,10 @@
 
 | 后端 | 主报告任务数 | 主报告耗时 (µs) | 主报告加速比 | 诊断任务数 | 诊断耗时 (µs) | 诊断加速比 | 任务序列 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| Eager | 18 | 115.274 | 1.00× | 18 | 122.621 | 1.00× | 一致 |
-| npugraph_ex | 18 | 108.814 | 1.06× | 18 | 114.917 | 1.07× | 一致 |
-| Ascend | 12 | 92.713 | 1.24× | 12 | 96.739 | 1.27× | 一致 |
-| PTO | 12 | 95.369 | 1.21× | 12 | 97.656 | 1.26× | 一致 |
+| Eager | 18 | 105.818 | 1.00× | 18 | 111.284 | 1.00× | 一致 |
+| npugraph_ex | 18 | 99.232 | 1.07× | 18 | 105.160 | 1.06× | 一致 |
+| Ascend | 12 | 82.021 | 1.29× | 12 | 86.866 | 1.28× | 一致 |
+| PTO | 12 | 81.989 | 1.29× | 12 | 87.819 | 1.27× | 一致 |
 
 **诊断任务归属（全部采集轮次）**
 
@@ -30,8 +30,8 @@
 | Ascend | 240/240 | 100.0% | ok |
 | PTO | 240/240 | 100.0% | ok |
 
-- Ascend · 图输入拷贝 9.178 µs/次，计入总耗时，单独统计。
-- PTO · 图输入拷贝 9.344 µs/次，计入总耗时，单独统计。
+- Ascend · 图输入拷贝 5.464 µs/次，计入总耗时，单独统计。
+- PTO · 图输入拷贝 5.114 µs/次，计入总耗时，单独统计。
 
 ### Group 01 · layer_norm
 
@@ -41,19 +41,19 @@
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnLayerNormWithImplMode_LayerNormV4_LayerNormV4` | 1 | 6.229 | — | — |
-| npugraph_ex | `aclnnLayerNormWithImplMode_LayerNormV4_LayerNormV4` | 1 | 5.903 | -0.326 | 1.06× |
-| Ascend | `tl_sum_div_sub_square_sum_sub_div_add_rsqrt_51b31d04_kernel` | 1 | 2.693 | -3.536 | 2.31× |
-| PTO | `tl_sum_div_sub_square_sum_sub_div_add_rsqrt_f793dcf6_kernel` | 1 | 2.703 | -3.526 | 2.30× |
+| Eager | `aclnnLayerNormWithImplMode_LayerNormV4_LayerNormV4` | 1 | 5.258 | — | — |
+| npugraph_ex | `aclnnLayerNormWithImplMode_LayerNormV4_LayerNormV4` | 1 | 5.747 | +0.488 | 0.92× |
+| Ascend | `tl_sum_div_sub_square_sum_sub_div_add_rsqrt_51b31d04_kernel` | 1 | 2.702 | -2.556 | 1.95× |
+| PTO | `tl_sum_div_sub_square_sum_sub_div_add_rsqrt_f793dcf6_kernel` | 1 | 2.683 | -2.576 | 1.96× |
 
 **Vector 流水线耗时 (µs)**
 
 | 后端 | VEC | Δ VEC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 0.458 | — | 1.065 | — | 1.989 | — |
-| npugraph_ex | 0.583 | +0.125 | 1.494 | +0.429 | 1.487 | -0.502 |
-| Ascend | 0.049 | -0.409 | 0.049 | -1.017 | 0.049 | -1.940 |
-| PTO | 0.872 | +0.414 | 0.238 | -0.827 | 0.440 | -1.549 |
+| Eager | 0.424 | — | 0.992 | — | 1.675 | — |
+| npugraph_ex | 0.515 | +0.091 | 1.514 | +0.522 | 1.648 | -0.027 |
+| Ascend | 0.894 | +0.470 | 0.241 | -0.751 | 0.445 | -1.230 |
+| PTO | 0.872 | +0.448 | 0.237 | -0.755 | 0.451 | -1.225 |
 
 ### Group 02 · Linear
 
@@ -63,19 +63,19 @@
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnAddmm_MatMulV3Common_MatMulV3` | 1 | 7.396 | — | — |
-| npugraph_ex | `aclnnAddmm_MatMulV3Common_MatMulV3` | 1 | 7.250 | -0.145 | 1.02× |
-| Ascend | `aclnnAddmm_MatMulV3Common_MatMulV3` | 1 | 7.365 | -0.031 | 1.00× |
-| PTO | `aclnnAddmm_MatMulV3Common_MatMulV3` | 1 | 7.338 | -0.057 | 1.01× |
+| Eager | `aclnnAddmm_MatMulV3Common_MatMulV3` | 1 | 7.176 | — | — |
+| npugraph_ex | `aclnnAddmm_MatMulV3Common_MatMulV3` | 1 | 6.979 | -0.197 | 1.03× |
+| Ascend | `aclnnAddmm_MatMulV3Common_MatMulV3` | 1 | 7.132 | -0.045 | 1.01× |
+| PTO | `aclnnAddmm_MatMulV3Common_MatMulV3` | 1 | 7.126 | -0.050 | 1.01× |
 
 **Cube 流水线耗时 (µs)**
 
-| 后端 | MAC | Δ MAC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 4.080 | — | 2.578 | — | 0.001 | — |
-| npugraph_ex | 4.050 | -0.030 | 2.110 | -0.467 | 0.001 | 0.000 |
-| Ascend | 0.528 | -3.552 | 0.528 | -2.050 | 0.528 | +0.527 |
-| PTO | 4.019 | -0.061 | 2.564 | -0.014 | 0.001 | 0.000 |
+| 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Eager | 4.087 | — | 5.273 | — | 2.549 | — | 0.001 | — |
+| npugraph_ex | 4.044 | -0.043 | 4.896 | -0.377 | 2.140 | -0.409 | 0.001 | 0.000 |
+| Ascend | 4.006 | -0.081 | 5.057 | -0.216 | 2.698 | +0.149 | 0.001 | 0.000 |
+| PTO | 4.029 | -0.058 | 5.038 | -0.235 | 2.610 | +0.061 | 0.001 | 0.000 |
 
 ### Group 03 · view
 
@@ -97,19 +97,19 @@
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnAddmm_MatMulV3Common_MatMulV3` | 1 | 7.286 | — | — |
-| npugraph_ex | `aclnnAddmm_MatMulV3Common_MatMulV3` | 1 | 6.879 | -0.407 | 1.06× |
-| Ascend | `aclnnAddmm_MatMulV3Common_MatMulV3` | 1 | 6.847 | -0.439 | 1.06× |
-| PTO | `aclnnAddmm_MatMulV3Common_MatMulV3` | 1 | 6.882 | -0.404 | 1.06× |
+| Eager | `aclnnAddmm_MatMulV3Common_MatMulV3` | 1 | 7.038 | — | — |
+| npugraph_ex | `aclnnAddmm_MatMulV3Common_MatMulV3` | 1 | 6.570 | -0.468 | 1.07× |
+| Ascend | `aclnnAddmm_MatMulV3Common_MatMulV3` | 1 | 6.546 | -0.492 | 1.08× |
+| PTO | `aclnnAddmm_MatMulV3Common_MatMulV3` | 1 | 6.585 | -0.453 | 1.07× |
 
 **Cube 流水线耗时 (µs)**
 
-| 后端 | MAC | Δ MAC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 4.124 | — | 2.154 | — | 0.001 | — |
-| npugraph_ex | 4.065 | -0.059 | 1.967 | -0.187 | 0.001 | 0.000 |
-| Ascend | 0.533 | -3.590 | 0.533 | -1.621 | 0.533 | +0.532 |
-| PTO | 4.077 | -0.047 | 2.011 | -0.143 | 0.001 | 0.000 |
+| 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Eager | 4.112 | — | 5.106 | — | 2.163 | — | 0.001 | — |
+| npugraph_ex | 4.076 | -0.036 | 4.949 | -0.157 | 1.971 | -0.193 | 0.001 | 0.000 |
+| Ascend | 4.064 | -0.048 | 4.930 | -0.176 | 1.978 | -0.185 | 0.001 | 0.000 |
+| PTO | 4.079 | -0.032 | 4.963 | -0.143 | 1.990 | -0.173 | 0.001 | 0.000 |
 
 ### Group 06 · view
 
@@ -131,19 +131,19 @@
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnAddmm_MatMulV3Common_MatMulV3` | 1 | 7.245 | — | — |
-| npugraph_ex | `aclnnAddmm_MatMulV3Common_MatMulV3` | 1 | 6.849 | -0.396 | 1.06× |
-| Ascend | `aclnnAddmm_MatMulV3Common_MatMulV3` | 1 | 6.863 | -0.382 | 1.06× |
-| PTO | `aclnnAddmm_MatMulV3Common_MatMulV3` | 1 | 6.870 | -0.375 | 1.05× |
+| Eager | `aclnnAddmm_MatMulV3Common_MatMulV3` | 1 | 7.037 | — | — |
+| npugraph_ex | `aclnnAddmm_MatMulV3Common_MatMulV3` | 1 | 6.566 | -0.471 | 1.07× |
+| Ascend | `aclnnAddmm_MatMulV3Common_MatMulV3` | 1 | 6.599 | -0.438 | 1.07× |
+| PTO | `aclnnAddmm_MatMulV3Common_MatMulV3` | 1 | 6.583 | -0.454 | 1.07× |
 
 **Cube 流水线耗时 (µs)**
 
-| 后端 | MAC | Δ MAC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 4.100 | — | 2.193 | — | 0.001 | — |
-| npugraph_ex | 4.058 | -0.042 | 1.956 | -0.237 | 0.001 | 0.000 |
-| Ascend | 0.534 | -3.566 | 0.534 | -1.660 | 0.534 | +0.533 |
-| PTO | 4.083 | -0.017 | 1.975 | -0.219 | 0.001 | 0.000 |
+| 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Eager | 4.106 | — | 5.114 | — | 2.173 | — | 0.001 | — |
+| npugraph_ex | 4.081 | -0.025 | 4.942 | -0.172 | 1.937 | -0.236 | 0.001 | 0.000 |
+| Ascend | 4.086 | -0.020 | 4.955 | -0.160 | 1.955 | -0.218 | 0.001 | 0.000 |
+| PTO | 4.077 | -0.029 | 4.963 | -0.151 | 2.004 | -0.169 | 0.001 | 0.000 |
 
 ### Group 09 · view
 
@@ -167,28 +167,28 @@
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnFlashAttentionScoreV4_TransposeAiCore_Transpose` × 3<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore`<br>`aclnnInplaceCopy_TransposeAiCore_Transpose` | 5 | 30.296 | — | — |
-| npugraph_ex | `aclnnFlashAttentionScoreV4_TransposeAiCore_Transpose` × 3<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore`<br>`aclnnInplaceCopy_TransposeAiCore_Transpose` | 5 | 27.122 | -3.174 | 1.12× |
-| Ascend | `aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 1 | 11.175 | -19.122 | 2.71× |
-| PTO | `aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 1 | 11.552 | -18.745 | 2.62× |
+| Eager | `aclnnFlashAttentionScoreV4_TransposeAiCore_Transpose` × 3<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore`<br>`aclnnInplaceCopy_TransposeAiCore_Transpose` | 5 | 22.249 | — | — |
+| npugraph_ex | `aclnnFlashAttentionScoreV4_TransposeAiCore_Transpose` × 3<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore`<br>`aclnnInplaceCopy_TransposeAiCore_Transpose` | 5 | 19.715 | -2.534 | 1.13× |
+| Ascend | `aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 1 | 5.877 | -16.372 | 3.79× |
+| PTO | `aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 1 | 5.886 | -16.363 | 3.78× |
 
 **Cube 流水线耗时 (µs)**
 
-| 后端 | MAC | Δ MAC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 1.438 | — | 0.599 | — | 0.001 | — |
-| npugraph_ex | 1.350 | -0.089 | 0.566 | -0.034 | 0.001 | 0.000 |
-| Ascend | 1.277 | -0.161 | 1.277 | +0.678 | 1.277 | +1.276 |
-| PTO | 1.432 | -0.007 | 0.500 | -0.099 | 0.001 | 0.000 |
+| 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Eager | 1.405 | — | 0.149 | — | 0.576 | — | 0.001 | — |
+| npugraph_ex | 1.356 | -0.049 | 0.144 | -0.005 | 0.562 | -0.014 | 0.001 | 0.000 |
+| Ascend | 1.339 | -0.065 | 0.142 | -0.007 | 0.456 | -0.120 | 0.001 | 0.000 |
+| PTO | 1.346 | -0.058 | 0.143 | -0.006 | 0.467 | -0.109 | 0.001 | 0.000 |
 
 **Vector 流水线耗时 (µs)**
 
 | 后端 | VEC | Δ VEC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 3.321 | — | 4.067 | — | 0.509 | — |
-| npugraph_ex | 3.240 | -0.081 | 2.699 | -1.368 | 0.622 | +0.113 |
-| Ascend | 1.213 | -2.108 | 1.213 | -2.854 | 1.213 | +0.703 |
-| PTO | 0.333 | -2.988 | 0.179 | -3.887 | 0.574 | +0.065 |
+| Eager | 3.446 | — | 4.230 | — | 0.536 | — |
+| npugraph_ex | 3.355 | -0.092 | 2.625 | -1.605 | 0.660 | +0.125 |
+| Ascend | 0.273 | -3.174 | 0.166 | -4.064 | 0.645 | +0.110 |
+| PTO | 0.274 | -3.172 | 0.163 | -4.068 | 0.642 | +0.107 |
 
 ### Group 12 · Linear + add + layer_norm + Linear + add
 
@@ -202,28 +202,28 @@
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnAddmm_MatMulV3Common_MatMulV3` × 2<br>`aclnnAdd_AddAiCore_Add` × 2<br>`aclnnLayerNormWithImplMode_LayerNormV4_LayerNormV4` | 5 | 37.295 | — | — |
-| npugraph_ex | `aclnnAddmm_MatMulV3Common_MatMulV3` × 2<br>`aclnnAdd_AddAiCore_Add` × 2<br>`aclnnLayerNormWithImplMode_LayerNormV4_LayerNormV4` | 5 | 35.705 | -1.590 | 1.04× |
-| Ascend | `aclnnMm_MatMulV3Common_MatMulV3` × 2<br>`tl_add_add_sum_div_add_add_sub_square_sum_a_98a2b272_kernel`<br>`tl_add_add_add_add_f44e63c6_kernel` | 4 | 30.760 | -6.535 | 1.21× |
-| PTO | `aclnnMm_MatMulV3Common_MatMulV3` × 2<br>`tl_add_add_sum_div_add_add_sub_square_sum_a_8917ced8_kernel`<br>`tl_add_add_add_add_0db21bab_kernel` | 4 | 31.131 | -6.164 | 1.20× |
+| Eager | `aclnnAddmm_MatMulV3Common_MatMulV3` × 2<br>`aclnnAdd_AddAiCore_Add` × 2<br>`aclnnLayerNormWithImplMode_LayerNormV4_LayerNormV4` | 5 | 36.167 | — | — |
+| npugraph_ex | `aclnnAddmm_MatMulV3Common_MatMulV3` × 2<br>`aclnnAdd_AddAiCore_Add` × 2<br>`aclnnLayerNormWithImplMode_LayerNormV4_LayerNormV4` | 5 | 34.759 | -1.408 | 1.04× |
+| Ascend | `aclnnMm_MatMulV3Common_MatMulV3` × 2<br>`tl_add_add_sum_div_add_add_sub_square_sum_a_98a2b272_kernel`<br>`tl_add_add_add_add_f44e63c6_kernel` | 4 | 30.878 | -5.289 | 1.17× |
+| PTO | `aclnnMm_MatMulV3Common_MatMulV3` × 2<br>`tl_add_add_sum_div_add_add_sub_square_sum_a_8917ced8_kernel`<br>`tl_add_add_add_add_0db21bab_kernel` | 4 | 31.711 | -4.456 | 1.14× |
 
 **Cube 流水线耗时 (µs)**
 
-| 后端 | MAC | Δ MAC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 19.488 | — | 14.564 | — | 0.002 | — |
-| npugraph_ex | 19.389 | -0.099 | 12.118 | -2.445 | 0.002 | 0.000 |
-| Ascend | 1.775 | -17.713 | 1.775 | -12.788 | 1.775 | +1.773 |
-| PTO | 19.450 | -0.038 | 14.997 | +0.433 | 0.002 | 0.000 |
+| 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Eager | 19.469 | — | 21.664 | — | 14.409 | — | 0.002 | — |
+| npugraph_ex | 19.415 | -0.054 | 21.195 | -0.469 | 12.863 | -1.546 | 0.002 | 0.000 |
+| Ascend | 19.426 | -0.043 | 21.201 | -0.463 | 14.816 | +0.407 | 0.002 | 0.000 |
+| PTO | 19.438 | -0.031 | 21.219 | -0.445 | 14.705 | +0.296 | 0.002 | 0.000 |
 
 **Vector 流水线耗时 (µs)**
 
 | 后端 | VEC | Δ VEC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 0.795 | — | 2.467 | — | 3.183 | — |
-| npugraph_ex | 1.032 | +0.237 | 2.637 | +0.170 | 2.409 | -0.773 |
-| Ascend | 0.094 | -0.701 | 0.094 | -2.373 | 0.094 | -3.089 |
-| PTO | 1.091 | +0.296 | 1.001 | -1.466 | 0.946 | -2.236 |
+| Eager | 0.740 | — | 2.530 | — | 3.071 | — |
+| npugraph_ex | 1.016 | +0.276 | 2.635 | +0.104 | 2.538 | -0.532 |
+| Ascend | 0.940 | +0.199 | 1.033 | -1.498 | 0.960 | -2.111 |
+| PTO | 1.828 | +1.088 | 1.043 | -1.487 | 0.980 | -2.091 |
 
 ### Group 13 · Linear + mul + Sigmoid + mul
 
@@ -236,28 +236,28 @@
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnAddmm_MatMulV3Common_MatMulV3`<br>`aclnnMuls_MulAiCore_Mul`<br>`aclnnSigmoid_SigmoidAiCore_Sigmoid`<br>`aclnnMul_MulAiCore_Mul` | 4 | 26.874 | — | — |
-| npugraph_ex | `aclnnAddmm_MatMulV3Common_MatMulV3`<br>`aclnnMuls_MulAiCore_Mul`<br>`aclnnInplaceSigmoid_SigmoidAiCore_Sigmoid`<br>`aclnnInplaceMul_MulAiCore_Mul` | 4 | 25.209 | -1.665 | 1.07× |
-| Ascend | `aclnnMm_MatMulV3Common_MatMulV3`<br>`tl_add_add_mul_sigmoid_mul_7511f1f5_kernel` | 2 | 21.859 | -5.015 | 1.23× |
-| PTO | `aclnnMm_MatMulV3Common_MatMulV3`<br>`tl_add_add_mul_sigmoid_mul_d2b43faa_kernel` | 2 | 21.837 | -5.038 | 1.23× |
+| Eager | `aclnnAddmm_MatMulV3Common_MatMulV3`<br>`aclnnMuls_MulAiCore_Mul`<br>`aclnnSigmoid_SigmoidAiCore_Sigmoid`<br>`aclnnMul_MulAiCore_Mul` | 4 | 26.358 | — | — |
+| npugraph_ex | `aclnnAddmm_MatMulV3Common_MatMulV3`<br>`aclnnMuls_MulAiCore_Mul`<br>`aclnnInplaceSigmoid_SigmoidAiCore_Sigmoid`<br>`aclnnInplaceMul_MulAiCore_Mul` | 4 | 24.824 | -1.534 | 1.06× |
+| Ascend | `aclnnMm_MatMulV3Common_MatMulV3`<br>`tl_add_add_mul_sigmoid_mul_7511f1f5_kernel` | 2 | 21.668 | -4.690 | 1.22× |
+| PTO | `aclnnMm_MatMulV3Common_MatMulV3`<br>`tl_add_add_mul_sigmoid_mul_d2b43faa_kernel` | 2 | 22.131 | -4.227 | 1.19× |
 
 **Cube 流水线耗时 (µs)**
 
-| 后端 | MAC | Δ MAC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 13.559 | — | 4.054 | — | 0.001 | — |
-| npugraph_ex | 13.452 | -0.107 | 3.410 | -0.644 | 0.001 | 0.000 |
-| Ascend | 0.825 | -12.734 | 0.825 | -3.229 | 0.825 | +0.824 |
-| PTO | 13.522 | -0.037 | 3.841 | -0.213 | 0.001 | 0.000 |
+| 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Eager | 13.518 | — | 11.537 | — | 3.878 | — | 0.001 | — |
+| npugraph_ex | 13.480 | -0.038 | 11.537 | 0.000 | 3.505 | -0.374 | 0.001 | 0.000 |
+| Ascend | 13.478 | -0.039 | 11.511 | -0.025 | 3.882 | +0.004 | 0.001 | 0.000 |
+| PTO | 13.490 | -0.027 | 11.547 | +0.011 | 4.022 | +0.144 | 0.001 | 0.000 |
 
 **Vector 流水线耗时 (µs)**
 
 | 后端 | VEC | Δ VEC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 0.954 | — | 2.429 | — | 1.204 | — |
-| npugraph_ex | 0.983 | +0.029 | 2.193 | -0.236 | 1.168 | -0.036 |
-| Ascend | 0.093 | -0.861 | 0.093 | -2.336 | 0.093 | -1.111 |
-| PTO | 1.371 | +0.417 | 0.945 | -1.484 | 1.204 | 0.000 |
+| Eager | 0.941 | — | 2.484 | — | 1.232 | — |
+| npugraph_ex | 0.993 | +0.052 | 2.275 | -0.209 | 1.193 | -0.039 |
+| Ascend | 1.641 | +0.700 | 0.966 | -1.518 | 1.280 | +0.048 |
+| PTO | 1.492 | +0.551 | 0.960 | -1.524 | 1.182 | -0.050 |
 
 ## transformer/qwen3-0_6b-prefill
 
@@ -265,10 +265,10 @@
 
 | 后端 | 主报告任务数 | 主报告耗时 (µs) | 主报告加速比 | 诊断任务数 | 诊断耗时 (µs) | 诊断加速比 | 任务序列 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| Eager | 43 | 345.655 | 1.00× | 43 | 360.298 | 1.00× | 一致 |
-| npugraph_ex | 45 | 344.696 | 1.00× | 45 | 377.228 | 0.96× | 一致 |
-| Ascend | 19 | 276.842 | 1.25× | 19 | 287.285 | 1.25× | 一致 |
-| PTO | 19 | 284.964 | 1.21× | 19 | 295.440 | 1.22× | 一致 |
+| Eager | 43 | 333.285 | 1.00× | 43 | 344.748 | 1.00× | 一致 |
+| npugraph_ex | 45 | 328.679 | 1.01× | 45 | 341.977 | 1.01× | 一致 |
+| Ascend | 19 | 264.199 | 1.26× | 19 | 273.933 | 1.26× | 一致 |
+| PTO | 19 | 267.446 | 1.25× | 19 | 270.943 | 1.27× | 一致 |
 
 **诊断任务归属（全部采集轮次）**
 
@@ -279,9 +279,9 @@
 | Ascend | 380/380 | 100.0% | ok |
 | PTO | 380/380 | 100.0% | ok |
 
-- npugraph_ex · 图输入拷贝 23.317 µs/次，计入总耗时，单独统计。
-- Ascend · 图输入拷贝 19.765 µs/次，计入总耗时，单独统计。
-- PTO · 图输入拷贝 23.900 µs/次，计入总耗时，单独统计。
+- npugraph_ex · 图输入拷贝 11.242 µs/次，计入总耗时，单独统计。
+- Ascend · 图输入拷贝 11.634 µs/次，计入总耗时，单独统计。
+- PTO · 图输入拷贝 12.075 µs/次，计入总耗时，单独统计。
 
 ### Group 01 · float
 
@@ -302,19 +302,19 @@
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul` × 2 | 6 | 18.678 | — | — |
-| npugraph_ex | `aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnInplaceRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul`<br>`aclnnInplaceMul_MulAiCore_Mul` | 6 | 18.747 | +0.069 | 1.00× |
-| Ascend | `tl_mul_sum_mul_add_rsqrt_mul_mul_a9e829fa_kernel` | 1 | 3.998 | -14.680 | 4.67× |
-| PTO | `tl_mul_sum_mul_add_rsqrt_mul_mul_aee30219_kernel` | 1 | 4.936 | -13.742 | 3.78× |
+| Eager | `aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul` × 2 | 6 | 17.350 | — | — |
+| npugraph_ex | `aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnInplaceRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul`<br>`aclnnInplaceMul_MulAiCore_Mul` | 6 | 15.842 | -1.508 | 1.10× |
+| Ascend | `tl_mul_sum_mul_add_rsqrt_mul_mul_a9e829fa_kernel` | 1 | 3.837 | -13.513 | 4.52× |
+| PTO | `tl_mul_sum_mul_add_rsqrt_mul_mul_aee30219_kernel` | 1 | 4.407 | -12.943 | 3.94× |
 
 **Vector 流水线耗时 (µs)**
 
 | 后端 | VEC | Δ VEC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 1.250 | — | 4.155 | — | 1.322 | — |
-| npugraph_ex | 1.410 | +0.160 | 3.877 | -0.278 | 1.230 | -0.092 |
-| Ascend | 0.716 | -0.533 | 1.296 | -2.859 | 0.920 | -0.401 |
-| PTO | 1.950 | +0.701 | 0.629 | -3.526 | 0.841 | -0.481 |
+| Eager | 1.210 | — | 4.240 | — | 1.409 | — |
+| npugraph_ex | 1.367 | +0.157 | 3.539 | -0.700 | 1.216 | -0.194 |
+| Ascend | 1.000 | -0.210 | 0.821 | -3.419 | 0.920 | -0.489 |
+| PTO | 1.373 | +0.163 | 0.865 | -3.375 | 0.880 | -0.529 |
 
 ### Group 03 · to
 
@@ -330,19 +330,19 @@
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 29.487 | — | — |
-| npugraph_ex | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 29.633 | +0.146 | 1.00× |
-| Ascend | `tl_mm_977d9a89_kernel` | 1 | 29.160 | -0.327 | 1.01× |
-| PTO | `tl_mm_03450305_kernel` | 1 | 28.798 | -0.690 | 1.02× |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 29.415 | — | — |
+| npugraph_ex | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 29.536 | +0.121 | 1.00× |
+| Ascend | `tl_mm_977d9a89_kernel` | 1 | 28.915 | -0.500 | 1.02× |
+| PTO | `tl_mm_03450305_kernel` | 1 | 28.793 | -0.622 | 1.02× |
 
 **Cube 流水线耗时 (µs)**
 
-| 后端 | MAC | Δ MAC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 25.479 | — | 7.965 | — | 0.001 | — |
-| npugraph_ex | 25.624 | +0.145 | 7.074 | -0.891 | 0.001 | 0.000 |
-| Ascend | 25.971 | +0.492 | 15.596 | +7.631 | 0.001 | 0.000 |
-| PTO | 25.663 | +0.184 | 15.813 | +7.848 | 0.001 | 0.000 |
+| 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Eager | 25.603 | — | 16.685 | — | 8.296 | — | 0.001 | — |
+| npugraph_ex | 25.540 | -0.063 | 16.641 | -0.045 | 7.913 | -0.383 | 0.001 | 0.000 |
+| Ascend | 25.555 | -0.048 | 1.219 | -15.467 | 16.073 | +7.777 | 0.001 | 0.000 |
+| PTO | 25.587 | -0.016 | 1.223 | -15.463 | 16.290 | +7.994 | 0.001 | 0.000 |
 
 ### Group 05 · view + square + mean + add + rsqrt + mul + mul + npu_rotary_mul
 
@@ -359,19 +359,19 @@
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul` × 2<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 7 | 26.363 | — | — |
-| npugraph_ex | `aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnInplaceRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnInplaceMul_MulAiCore_Mul` × 2<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 7 | 23.302 | -3.061 | 1.13× |
-| Ascend | `tl_mul_sum_mul_add_rsqrt_mul_mul_667a503a_kernel`<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 2 | 9.724 | -16.639 | 2.71× |
-| PTO | `tl_mul_sum_mul_add_rsqrt_mul_mul_531db6e8_kernel`<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 2 | 9.734 | -16.630 | 2.71× |
+| Eager | `aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul` × 2<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 7 | 23.508 | — | — |
+| npugraph_ex | `aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnInplaceRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnInplaceMul_MulAiCore_Mul` × 2<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 7 | 20.053 | -3.454 | 1.17× |
+| Ascend | `tl_mul_sum_mul_add_rsqrt_mul_mul_667a503a_kernel`<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 2 | 9.247 | -14.261 | 2.54× |
+| PTO | `tl_mul_sum_mul_add_rsqrt_mul_mul_531db6e8_kernel`<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 2 | 7.974 | -15.534 | 2.95× |
 
 **Vector 流水线耗时 (µs)**
 
 | 后端 | VEC | Δ VEC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 2.040 | — | 6.636 | — | 2.479 | — |
-| npugraph_ex | 2.037 | -0.003 | 6.153 | -0.483 | 2.173 | -0.306 |
-| Ascend | 1.803 | -0.237 | 1.904 | -4.733 | 0.848 | -1.631 |
-| PTO | 1.638 | -0.402 | 1.971 | -4.665 | 0.872 | -1.607 |
+| Eager | 2.005 | — | 6.820 | — | 2.621 | — |
+| npugraph_ex | 2.084 | +0.079 | 5.864 | -0.956 | 2.244 | -0.376 |
+| Ascend | 1.914 | -0.091 | 2.076 | -4.744 | 0.935 | -1.686 |
+| PTO | 1.607 | -0.398 | 1.957 | -4.863 | 0.900 | -1.720 |
 
 ### Group 06 · float
 
@@ -393,19 +393,19 @@
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 17.084 | — | — |
-| npugraph_ex | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 16.923 | -0.161 | 1.01× |
-| Ascend | `tl_mm_77b52018_kernel` | 1 | 15.474 | -1.609 | 1.10× |
-| PTO | `tl_mm_f9a2fe57_kernel` | 1 | 15.335 | -1.749 | 1.11× |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 16.625 | — | — |
+| npugraph_ex | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 16.269 | -0.356 | 1.02× |
+| Ascend | `tl_mm_77b52018_kernel` | 1 | 15.588 | -1.037 | 1.07× |
+| PTO | `tl_mm_f9a2fe57_kernel` | 1 | 15.282 | -1.343 | 1.09× |
 
 **Cube 流水线耗时 (µs)**
 
-| 后端 | MAC | Δ MAC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 13.132 | — | 5.121 | — | 0.001 | — |
-| npugraph_ex | 13.081 | -0.051 | 4.973 | -0.149 | 0.001 | 0.000 |
-| Ascend | 13.108 | -0.024 | 6.350 | +1.229 | 0.001 | 0.000 |
-| PTO | 13.247 | +0.115 | 5.962 | +0.841 | 0.001 | 0.000 |
+| 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Eager | 13.019 | — | 8.409 | — | 5.413 | — | 0.001 | — |
+| npugraph_ex | 12.943 | -0.076 | 8.432 | +0.023 | 5.075 | -0.338 | 0.001 | 0.000 |
+| Ascend | 13.148 | +0.129 | 0.643 | -7.766 | 7.873 | +2.459 | 0.001 | 0.000 |
+| PTO | 13.017 | -0.002 | 0.634 | -7.775 | 8.779 | +3.366 | 0.001 | 0.000 |
 
 ### Group 09 · view + square + mean + add + rsqrt + mul + mul + npu_rotary_mul
 
@@ -422,19 +422,19 @@
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul` × 2<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 7 | 22.520 | — | — |
-| npugraph_ex | `aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnInplaceRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnInplaceMul_MulAiCore_Mul` × 2<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 7 | 21.324 | -1.196 | 1.06× |
-| Ascend | `tl_mul_sum_mul_add_rsqrt_mul_mul_122407d0_kernel`<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 2 | 8.018 | -14.502 | 2.81× |
-| PTO | `tl_mul_sum_mul_add_rsqrt_mul_mul_a78e1db8_kernel`<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 2 | 7.518 | -15.002 | 3.00× |
+| Eager | `aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul` × 2<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 7 | 20.704 | — | — |
+| npugraph_ex | `aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnInplaceRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnInplaceMul_MulAiCore_Mul` × 2<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 7 | 18.249 | -2.454 | 1.13× |
+| Ascend | `tl_mul_sum_mul_add_rsqrt_mul_mul_122407d0_kernel`<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 2 | 7.788 | -12.916 | 2.66× |
+| PTO | `tl_mul_sum_mul_add_rsqrt_mul_mul_a78e1db8_kernel`<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 2 | 6.333 | -14.371 | 3.27× |
 
 **Vector 流水线耗时 (µs)**
 
 | 后端 | VEC | Δ VEC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 1.571 | — | 6.839 | — | 2.157 | — |
-| npugraph_ex | 1.641 | +0.070 | 6.289 | -0.550 | 2.159 | +0.002 |
-| Ascend | 1.425 | -0.146 | 1.421 | -5.419 | 0.744 | -1.413 |
-| PTO | 1.132 | -0.439 | 1.397 | -5.442 | 0.741 | -1.416 |
+| Eager | 1.606 | — | 6.994 | — | 2.375 | — |
+| npugraph_ex | 1.663 | +0.057 | 6.368 | -0.625 | 2.292 | -0.083 |
+| Ascend | 1.471 | -0.135 | 1.687 | -5.307 | 0.775 | -1.600 |
+| PTO | 1.133 | -0.472 | 1.497 | -5.496 | 0.754 | -1.621 |
 
 ### Group 10 · float
 
@@ -456,19 +456,19 @@
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 17.168 | — | — |
-| npugraph_ex | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 16.816 | -0.352 | 1.02× |
-| Ascend | `tl_mm_77b52018_kernel` | 1 | 14.579 | -2.588 | 1.18× |
-| PTO | `tl_mm_f9a2fe57_kernel` | 1 | 14.555 | -2.612 | 1.18× |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 16.766 | — | — |
+| npugraph_ex | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 16.429 | -0.337 | 1.02× |
+| Ascend | `tl_mm_77b52018_kernel` | 1 | 14.904 | -1.862 | 1.12× |
+| PTO | `tl_mm_f9a2fe57_kernel` | 1 | 14.778 | -1.988 | 1.13× |
 
 **Cube 流水线耗时 (µs)**
 
-| 后端 | MAC | Δ MAC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 13.168 | — | 5.105 | — | 0.001 | — |
-| npugraph_ex | 13.062 | -0.105 | 4.959 | -0.146 | 0.001 | 0.000 |
-| Ascend | 13.007 | -0.160 | 5.311 | +0.206 | 0.001 | 0.000 |
-| PTO | 12.975 | -0.193 | 5.670 | +0.565 | 0.001 | 0.000 |
+| 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Eager | 13.054 | — | 8.425 | — | 5.451 | — | 0.001 | — |
+| npugraph_ex | 13.038 | -0.016 | 8.406 | -0.019 | 5.149 | -0.301 | 0.001 | 0.000 |
+| Ascend | 12.990 | -0.064 | 0.509 | -7.916 | 8.353 | +2.902 | 0.001 | 0.000 |
+| PTO | 12.958 | -0.096 | 0.516 | -7.909 | 8.613 | +3.163 | 0.001 | 0.000 |
 
 ### Group 13 · view
 
@@ -504,28 +504,28 @@
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnLogicalNot_LogicalNotAiCore_LogicalNot`<br>`aclnnFlashAttentionScoreV4_TransposeAiCore_Transpose` × 3<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore`<br>`aclnnInplaceCopy_TransposeAiCore_Transpose` | 6 | 46.580 | — | — |
-| npugraph_ex | `aclnnLogicalNot_LogicalNotAiCore_LogicalNot`<br>`aclnnFlashAttentionScoreV4_TransposeAiCore_Transpose` × 3<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore`<br>`aclnnInplaceCopy_TransposeAiCore_Transpose` | 6 | 46.347 | -0.233 | 1.01× |
-| Ascend | `tl_logical_not_07b7d0af_kernel`<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 2 | 25.571 | -21.009 | 1.82× |
-| PTO | `tl_logical_not_160190b7_kernel`<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 2 | 29.347 | -17.233 | 1.59× |
+| Eager | `aclnnLogicalNot_LogicalNotAiCore_LogicalNot`<br>`aclnnFlashAttentionScoreV4_TransposeAiCore_Transpose` × 3<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore`<br>`aclnnInplaceCopy_TransposeAiCore_Transpose` | 6 | 39.949 | — | — |
+| npugraph_ex | `aclnnLogicalNot_LogicalNotAiCore_LogicalNot`<br>`aclnnFlashAttentionScoreV4_TransposeAiCore_Transpose` × 3<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore`<br>`aclnnInplaceCopy_TransposeAiCore_Transpose` | 6 | 37.717 | -2.232 | 1.06× |
+| Ascend | `tl_logical_not_07b7d0af_kernel`<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 2 | 20.701 | -19.247 | 1.93× |
+| PTO | `tl_logical_not_160190b7_kernel`<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 2 | 20.481 | -19.467 | 1.95× |
 
 **Cube 流水线耗时 (µs)**
 
-| 后端 | MAC | Δ MAC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 10.892 | — | 1.448 | — | 0.001 | — |
-| npugraph_ex | 11.195 | +0.303 | 1.492 | +0.043 | 0.001 | 0.000 |
-| Ascend | 11.062 | +0.170 | 1.716 | +0.268 | 0.001 | 0.000 |
-| PTO | 11.158 | +0.266 | 1.634 | +0.185 | 0.001 | 0.000 |
+| 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Eager | 10.858 | — | 0.405 | — | 1.563 | — | 0.001 | — |
+| npugraph_ex | 10.663 | -0.194 | 0.398 | -0.007 | 1.535 | -0.029 | 0.001 | 0.000 |
+| Ascend | 10.894 | +0.036 | 0.406 | +0.001 | 1.817 | +0.254 | 0.001 | 0.000 |
+| PTO | 10.835 | -0.022 | 0.404 | -0.001 | 1.775 | +0.211 | 0.001 | 0.000 |
 
 **Vector 流水线耗时 (µs)**
 
 | 后端 | VEC | Δ VEC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 7.399 | — | 4.119 | — | 1.037 | — |
-| npugraph_ex | 7.868 | +0.468 | 3.474 | -0.645 | 1.095 | +0.058 |
-| Ascend | 1.200 | -6.199 | 0.597 | -3.522 | 1.414 | +0.377 |
-| PTO | 1.963 | -5.436 | 1.025 | -3.094 | 2.262 | +1.225 |
+| Eager | 8.006 | — | 4.350 | — | 1.113 | — |
+| npugraph_ex | 7.943 | -0.063 | 3.448 | -0.903 | 1.157 | +0.043 |
+| Ascend | 1.088 | -6.918 | 0.868 | -3.482 | 1.453 | +0.340 |
+| PTO | 1.137 | -6.868 | 0.802 | -3.548 | 1.440 | +0.326 |
 
 ### Group 18 · Linear
 
@@ -535,19 +535,19 @@
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 29.687 | — | — |
-| npugraph_ex | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 29.807 | +0.120 | 1.00× |
-| Ascend | `tl_mm_20367e4f_kernel` | 1 | 27.643 | -2.045 | 1.07× |
-| PTO | `tl_mm_515a7b0c_kernel` | 1 | 27.797 | -1.891 | 1.07× |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 29.245 | — | — |
+| npugraph_ex | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 29.287 | +0.041 | 1.00× |
+| Ascend | `tl_mm_20367e4f_kernel` | 1 | 27.624 | -1.622 | 1.06× |
+| PTO | `tl_mm_515a7b0c_kernel` | 1 | 27.713 | -1.532 | 1.06× |
 
 **Cube 流水线耗时 (µs)**
 
-| 后端 | MAC | Δ MAC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 25.502 | — | 9.767 | — | 0.001 | — |
-| npugraph_ex | 25.555 | +0.053 | 9.457 | -0.310 | 0.001 | 0.000 |
-| Ascend | 25.489 | -0.012 | 13.071 | +3.304 | 0.001 | 0.000 |
-| PTO | 25.702 | +0.201 | 15.612 | +5.845 | 0.001 | 0.000 |
+| 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Eager | 25.419 | — | 16.725 | — | 10.653 | — | 0.001 | — |
+| npugraph_ex | 25.445 | +0.026 | 16.787 | +0.062 | 10.365 | -0.287 | 0.001 | 0.000 |
+| Ascend | 25.544 | +0.125 | 0.553 | -16.172 | 17.692 | +7.040 | 0.001 | 0.000 |
+| PTO | 25.523 | +0.104 | 0.583 | -16.142 | 18.595 | +7.943 | 0.001 | 0.000 |
 
 ### Group 19 · add + square + mean + add + rsqrt + mul + mul + add
 
@@ -564,19 +564,19 @@
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnAdd_AddAiCore_Add` × 2<br>`aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul` × 2 | 8 | 24.328 | — | — |
-| npugraph_ex | `aclnnAdd_AddAiCore_Add` × 2<br>`aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnInplaceRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul`<br>`aclnnInplaceMul_MulAiCore_Mul` | 8 | 22.742 | -1.585 | 1.07× |
-| Ascend | `tl_add_mul_sum_add_mul_add_rsqrt_mul_mul_66060d4c_kernel`<br>`tl_add_add_7b425360_kernel` | 2 | 9.510 | -14.817 | 2.56× |
-| PTO | `tl_add_mul_sum_add_mul_add_rsqrt_mul_mul_0a66146d_kernel`<br>`tl_add_add_76f73f02_kernel` | 2 | 9.522 | -14.806 | 2.55× |
+| Eager | `aclnnAdd_AddAiCore_Add` × 2<br>`aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul` × 2 | 8 | 23.184 | — | — |
+| npugraph_ex | `aclnnAdd_AddAiCore_Add` × 2<br>`aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnInplaceRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul`<br>`aclnnInplaceMul_MulAiCore_Mul` | 8 | 19.834 | -3.350 | 1.17× |
+| Ascend | `tl_add_mul_sum_add_mul_add_rsqrt_mul_mul_66060d4c_kernel`<br>`tl_add_add_7b425360_kernel` | 2 | 9.219 | -13.965 | 2.51× |
+| PTO | `tl_add_mul_sum_add_mul_add_rsqrt_mul_mul_0a66146d_kernel`<br>`tl_add_add_76f73f02_kernel` | 2 | 9.257 | -13.927 | 2.50× |
 
 **Vector 流水线耗时 (µs)**
 
 | 后端 | VEC | Δ VEC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 1.547 | — | 5.983 | — | 2.908 | — |
-| npugraph_ex | 1.614 | +0.067 | 5.706 | -0.276 | 2.199 | -0.709 |
-| Ascend | 1.928 | +0.381 | 2.229 | -3.754 | 1.888 | -1.020 |
-| PTO | 1.943 | +0.395 | 2.061 | -3.922 | 1.824 | -1.084 |
+| Eager | 1.523 | — | 6.031 | — | 2.962 | — |
+| npugraph_ex | 1.592 | +0.070 | 5.454 | -0.577 | 2.272 | -0.690 |
+| Ascend | 2.011 | +0.488 | 2.060 | -3.972 | 2.013 | -0.948 |
+| PTO | 2.027 | +0.505 | 1.895 | -4.137 | 1.922 | -1.040 |
 
 ### Group 20 · float
 
@@ -600,28 +600,28 @@
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3`<br>`aclnnSilu_SiluAiCore_Swish`<br>`aclnnMul_MulAiCore_Mul` | 3 | 47.508 | — | — |
-| npugraph_ex | `aclnnMatmul_MatMulV3Common_MatMulV3`<br>`aclnnSilu_SiluAiCore_Swish`<br>`aclnnInplaceMul_MulAiCore_Mul` | 3 | 47.046 | -0.461 | 1.01× |
-| Ascend | `tl_mm_18f4130e_kernel`<br>`tl_neg_exp_add_div_mul_6634622e_kernel` | 2 | 45.213 | -2.295 | 1.05× |
-| PTO | `tl_mm_4dd1757b_kernel`<br>`tl_neg_exp_add_div_mul_ad976726_kernel` | 2 | 45.513 | -1.994 | 1.04× |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3`<br>`aclnnSilu_SiluAiCore_Swish`<br>`aclnnMul_MulAiCore_Mul` | 3 | 47.431 | — | — |
+| npugraph_ex | `aclnnMatmul_MatMulV3Common_MatMulV3`<br>`aclnnSilu_SiluAiCore_Swish`<br>`aclnnInplaceMul_MulAiCore_Mul` | 3 | 46.965 | -0.467 | 1.01× |
+| Ascend | `tl_mm_18f4130e_kernel`<br>`tl_neg_exp_add_div_mul_6634622e_kernel` | 2 | 45.148 | -2.284 | 1.05× |
+| PTO | `tl_mm_4dd1757b_kernel`<br>`tl_neg_exp_add_div_mul_ad976726_kernel` | 2 | 44.430 | -3.002 | 1.07× |
 
 **Cube 流水线耗时 (µs)**
 
-| 后端 | MAC | Δ MAC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 35.426 | — | 9.134 | — | 0.001 | — |
-| npugraph_ex | 35.573 | +0.147 | 8.607 | -0.527 | 0.001 | 0.000 |
-| Ascend | 35.982 | +0.556 | 19.610 | +10.475 | 0.001 | 0.000 |
-| PTO | 35.936 | +0.510 | 16.992 | +7.857 | 0.001 | 0.000 |
+| 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Eager | 35.776 | — | 23.254 | — | 9.506 | — | 0.001 | — |
+| npugraph_ex | 35.551 | -0.224 | 23.122 | -0.132 | 8.771 | -0.736 | 0.001 | 0.000 |
+| Ascend | 35.958 | +0.183 | 1.621 | -21.634 | 18.065 | +8.559 | 0.001 | 0.000 |
+| PTO | 35.856 | +0.080 | 1.463 | -21.791 | 19.324 | +9.818 | 0.001 | 0.000 |
 
 **Vector 流水线耗时 (µs)**
 
 | 后端 | VEC | Δ VEC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 0.849 | — | 2.424 | — | 1.240 | — |
-| npugraph_ex | 0.836 | -0.012 | 2.510 | +0.086 | 1.039 | -0.201 |
-| Ascend | 2.684 | +1.835 | 2.211 | -0.214 | 2.086 | +0.847 |
-| PTO | 2.747 | +1.898 | 2.319 | -0.105 | 2.432 | +1.193 |
+| Eager | 0.819 | — | 2.432 | — | 1.369 | — |
+| npugraph_ex | 0.829 | +0.010 | 2.548 | +0.116 | 1.041 | -0.327 |
+| Ascend | 2.657 | +1.838 | 2.239 | -0.193 | 2.335 | +0.966 |
+| PTO | 2.452 | +1.633 | 2.197 | -0.235 | 2.193 | +0.824 |
 
 ### Group 23 · Linear
 
@@ -631,19 +631,19 @@
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 39.498 | — | — |
-| npugraph_ex | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 39.371 | -0.127 | 1.00× |
-| Ascend | `tl_mm_18f4130e_kernel` | 1 | 38.282 | -1.216 | 1.03× |
-| PTO | `tl_mm_4dd1757b_kernel` | 1 | 38.287 | -1.212 | 1.03× |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 39.358 | — | — |
+| npugraph_ex | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 39.219 | -0.139 | 1.00× |
+| Ascend | `tl_mm_18f4130e_kernel` | 1 | 38.719 | -0.639 | 1.02× |
+| PTO | `tl_mm_4dd1757b_kernel` | 1 | 39.184 | -0.173 | 1.00× |
 
 **Cube 流水线耗时 (µs)**
 
-| 后端 | MAC | Δ MAC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 35.509 | — | 8.066 | — | 0.001 | — |
-| npugraph_ex | 35.501 | -0.008 | 7.969 | -0.097 | 0.001 | 0.000 |
-| Ascend | 35.759 | +0.250 | 12.387 | +4.321 | 0.001 | 0.000 |
-| PTO | 35.726 | +0.217 | 14.276 | +6.210 | 0.001 | 0.000 |
+| 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Eager | 35.531 | — | 22.871 | — | 8.721 | — | 0.001 | — |
+| npugraph_ex | 35.523 | -0.008 | 23.009 | +0.138 | 8.433 | -0.288 | 0.001 | 0.000 |
+| Ascend | 35.792 | +0.261 | 1.371 | -21.501 | 16.533 | +7.812 | 0.001 | 0.000 |
+| PTO | 35.927 | +0.396 | 1.612 | -21.260 | 16.348 | +7.627 | 0.001 | 0.000 |
 
 ### Group 24 · Linear
 
@@ -653,19 +653,19 @@
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 41.398 | — | — |
-| npugraph_ex | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 41.852 | +0.454 | 0.99× |
-| Ascend | `tl_mm_d0dcf733_kernel` | 1 | 40.347 | -1.051 | 1.03× |
-| PTO | `tl_mm_99057651_kernel` | 1 | 40.199 | -1.199 | 1.03× |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 41.214 | — | — |
+| npugraph_ex | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 41.335 | +0.122 | 1.00× |
+| Ascend | `tl_mm_d0dcf733_kernel` | 1 | 40.611 | -0.603 | 1.01× |
+| PTO | `tl_mm_99057651_kernel` | 1 | 40.235 | -0.978 | 1.02× |
 
 **Cube 流水线耗时 (µs)**
 
-| 后端 | MAC | Δ MAC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 37.774 | — | 14.117 | — | 0.001 | — |
-| npugraph_ex | 37.843 | +0.069 | 14.423 | +0.306 | 0.001 | 0.000 |
-| Ascend | 37.879 | +0.105 | 27.073 | +12.956 | 0.001 | 0.000 |
-| PTO | 37.975 | +0.200 | 27.887 | +13.770 | 0.001 | 0.000 |
+| 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Eager | 37.753 | — | 24.699 | — | 16.041 | — | 0.001 | — |
+| npugraph_ex | 37.787 | +0.034 | 24.802 | +0.103 | 16.031 | -0.010 | 0.001 | 0.000 |
+| Ascend | 37.971 | +0.217 | 0.616 | -24.083 | 29.504 | +13.463 | 0.001 | 0.000 |
+| PTO | 37.941 | +0.188 | 0.633 | -24.066 | 30.204 | +14.163 | 0.001 | 0.000 |
 
 ## transformer/qwen3-0_6b-prefill-bf16
 
@@ -673,10 +673,10 @@
 
 | 后端 | 主报告任务数 | 主报告耗时 (µs) | 主报告加速比 | 诊断任务数 | 诊断耗时 (µs) | 诊断加速比 | 任务序列 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| Eager | 51 | 194.879 | 1.00× | 51 | 211.683 | 1.00× | 一致 |
-| npugraph_ex | 53 | 191.475 | 1.02× | 53 | 210.781 | 1.00× | 一致 |
-| Ascend | 19 | 115.507 | 1.69× | 19 | 111.984 | 1.89× | 一致 |
-| PTO | 19 | 105.911 | 1.84× | 19 | 117.654 | 1.80× | 一致 |
+| Eager | 51 | 181.507 | 1.00× | 51 | 196.759 | 1.00× | 一致 |
+| npugraph_ex | 53 | 168.946 | 1.07× | 53 | 184.288 | 1.07× | 一致 |
+| Ascend | 19 | 93.655 | 1.94× | 19 | 99.390 | 1.98× | 一致 |
+| PTO | 19 | 93.909 | 1.93× | 19 | 98.660 | 1.99× | 一致 |
 
 **诊断任务归属（全部采集轮次）**
 
@@ -687,9 +687,9 @@
 | Ascend | 380/380 | 100.0% | ok |
 | PTO | 380/380 | 100.0% | ok |
 
-- npugraph_ex · 图输入拷贝 19.589 µs/次，计入总耗时，单独统计。
-- Ascend · 图输入拷贝 18.705 µs/次，计入总耗时，单独统计。
-- PTO · 图输入拷贝 20.303 µs/次，计入总耗时，单独统计。
+- npugraph_ex · 图输入拷贝 10.207 µs/次，计入总耗时，单独统计。
+- Ascend · 图输入拷贝 10.306 µs/次，计入总耗时，单独统计。
+- PTO · 图输入拷贝 10.355 µs/次，计入总耗时，单独统计。
 
 ### Group 01 · float + square + mean + add + rsqrt + mul + to + mul
 
@@ -706,19 +706,19 @@
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnInplaceCopy_CastAiCore_Cast` × 2<br>`aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul` × 2 | 8 | 25.409 | — | — |
-| npugraph_ex | `aclnnInplaceCopy_CastAiCore_Cast` × 2<br>`aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnInplaceRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnInplaceMul_MulAiCore_Mul` × 2 | 8 | 23.314 | -2.095 | 1.09× |
-| Ascend | `tl_cast_cast_cast_mul_sum_cast_cast_cast_mu_d77ae12d_kernel` | 1 | 4.185 | -21.224 | 6.07× |
-| PTO | `tl_cast_cast_cast_mul_sum_cast_cast_cast_mu_0a3fed5c_kernel` | 1 | 4.868 | -20.541 | 5.22× |
+| Eager | `aclnnInplaceCopy_CastAiCore_Cast` × 2<br>`aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul` × 2 | 8 | 24.194 | — | — |
+| npugraph_ex | `aclnnInplaceCopy_CastAiCore_Cast` × 2<br>`aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnInplaceRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnInplaceMul_MulAiCore_Mul` × 2 | 8 | 21.931 | -2.263 | 1.10× |
+| Ascend | `tl_cast_cast_cast_mul_sum_cast_cast_cast_mu_d77ae12d_kernel` | 1 | 4.281 | -19.913 | 5.65× |
+| PTO | `tl_cast_cast_cast_mul_sum_cast_cast_cast_mu_0a3fed5c_kernel` | 1 | 4.825 | -19.369 | 5.01× |
 
 **Vector 流水线耗时 (µs)**
 
 | 后端 | VEC | Δ VEC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 1.917 | — | 4.445 | — | 1.983 | — |
-| npugraph_ex | 2.261 | +0.344 | 3.654 | -0.791 | 1.819 | -0.164 |
-| Ascend | 0.419 | -1.499 | 0.842 | -3.603 | 0.000 | -1.983 |
-| PTO | 1.823 | -0.095 | 0.827 | -3.618 | 0.919 | -1.064 |
+| Eager | 1.943 | — | 4.470 | — | 1.991 | — |
+| npugraph_ex | 2.292 | +0.350 | 3.847 | -0.623 | 1.871 | -0.119 |
+| Ascend | 1.400 | -0.543 | 0.995 | -3.475 | 0.985 | -1.005 |
+| PTO | 1.792 | -0.150 | 0.775 | -3.695 | 0.933 | -1.057 |
 
 ### Group 02 · Linear
 
@@ -728,19 +728,19 @@
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 7.202 | — | — |
-| npugraph_ex | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 6.539 | -0.663 | 1.10× |
-| Ascend | `tl_mm_199fd140_kernel` | 1 | 6.097 | -1.105 | 1.18× |
-| PTO | `tl_mm_b4b3caac_kernel` | 1 | 6.131 | -1.071 | 1.17× |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 6.889 | — | — |
+| npugraph_ex | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 6.127 | -0.762 | 1.12× |
+| Ascend | `tl_mm_199fd140_kernel` | 1 | 6.225 | -0.665 | 1.11× |
+| PTO | `tl_mm_b4b3caac_kernel` | 1 | 6.154 | -0.735 | 1.12× |
 
 **Cube 流水线耗时 (µs)**
 
-| 后端 | MAC | Δ MAC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 1.991 | — | 4.053 | — | 0.001 | — |
-| npugraph_ex | 1.917 | -0.073 | 3.585 | -0.468 | 0.001 | 0.000 |
-| Ascend | 0.034 | -1.957 | 0.019 | -4.034 | 0.000 | -0.001 |
-| PTO | 2.211 | +0.221 | 4.440 | +0.387 | 0.001 | 0.000 |
+| 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Eager | 1.976 | — | 4.702 | — | 4.057 | — | 0.001 | — |
+| npugraph_ex | 1.923 | -0.053 | 3.961 | -0.741 | 3.469 | -0.587 | 0.001 | 0.000 |
+| Ascend | 2.176 | +0.201 | 0.626 | -4.076 | 4.361 | +0.305 | 0.001 | 0.000 |
+| PTO | 2.182 | +0.206 | 0.625 | -4.077 | 4.438 | +0.382 | 0.001 | 0.000 |
 
 ### Group 03 · view + float + square + mean + add + rsqrt + mul + to + mul + npu_rotary_mul
 
@@ -759,19 +759,19 @@
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnInplaceCopy_CastAiCore_Cast` × 2<br>`aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul` × 2<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 9 | 30.664 | — | — |
-| npugraph_ex | `aclnnInplaceCopy_CastAiCore_Cast` × 2<br>`aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnInplaceRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnInplaceMul_MulAiCore_Mul` × 2<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 9 | 26.801 | -3.863 | 1.14× |
-| Ascend | `tl_cast_cast_cast_mul_sum_cast_cast_cast_mu_4031ea61_kernel`<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 2 | 7.965 | -22.699 | 3.85× |
-| PTO | `tl_cast_cast_cast_mul_sum_cast_cast_cast_mu_8361915e_kernel`<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 2 | 7.713 | -22.951 | 3.98× |
+| Eager | `aclnnInplaceCopy_CastAiCore_Cast` × 2<br>`aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul` × 2<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 9 | 28.720 | — | — |
+| npugraph_ex | `aclnnInplaceCopy_CastAiCore_Cast` × 2<br>`aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnInplaceRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnInplaceMul_MulAiCore_Mul` × 2<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 9 | 24.650 | -4.071 | 1.17× |
+| Ascend | `tl_cast_cast_cast_mul_sum_cast_cast_cast_mu_4031ea61_kernel`<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 2 | 7.347 | -21.374 | 3.91× |
+| PTO | `tl_cast_cast_cast_mul_sum_cast_cast_cast_mu_8361915e_kernel`<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 2 | 7.052 | -21.668 | 4.07× |
 
 **Vector 流水线耗时 (µs)**
 
 | 后端 | VEC | Δ VEC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 2.743 | — | 6.291 | — | 2.619 | — |
-| npugraph_ex | 2.917 | +0.174 | 5.326 | -0.965 | 2.186 | -0.433 |
-| Ascend | 1.787 | -0.957 | 1.259 | -5.032 | 0.000 | -2.619 |
-| PTO | 1.838 | -0.905 | 1.460 | -4.831 | 0.743 | -1.876 |
+| Eager | 2.809 | — | 6.306 | — | 2.750 | — |
+| npugraph_ex | 2.961 | +0.152 | 5.479 | -0.827 | 2.253 | -0.498 |
+| Ascend | 2.021 | -0.788 | 1.658 | -4.647 | 0.802 | -1.949 |
+| PTO | 1.862 | -0.947 | 1.565 | -4.741 | 0.788 | -1.963 |
 
 ### Group 04 · Linear
 
@@ -781,19 +781,19 @@
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 6.030 | — | — |
-| npugraph_ex | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 5.369 | -0.661 | 1.12× |
-| Ascend | `tl_mm_85f87b75_kernel` | 1 | 4.079 | -1.951 | 1.48× |
-| PTO | `tl_mm_f5b87d94_kernel` | 1 | 4.169 | -1.861 | 1.45× |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 5.458 | — | — |
+| npugraph_ex | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 4.913 | -0.545 | 1.11× |
+| Ascend | `tl_mm_85f87b75_kernel` | 1 | 4.133 | -1.325 | 1.32× |
+| PTO | `tl_mm_f5b87d94_kernel` | 1 | 4.170 | -1.287 | 1.31× |
 
 **Cube 流水线耗时 (µs)**
 
-| 后端 | MAC | Δ MAC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 1.143 | — | 2.984 | — | 0.001 | — |
-| npugraph_ex | 1.126 | -0.017 | 2.673 | -0.310 | 0.001 | 0.000 |
-| Ascend | 0.000 | -1.143 | 0.000 | -2.984 | 0.000 | -0.001 |
-| PTO | 1.348 | +0.205 | 2.728 | -0.255 | 0.001 | 0.000 |
+| 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Eager | 1.140 | — | 3.383 | — | 2.761 | — | 0.001 | — |
+| npugraph_ex | 1.129 | -0.011 | 3.140 | -0.243 | 2.517 | -0.244 | 0.001 | 0.000 |
+| Ascend | 1.360 | +0.220 | 0.429 | -2.953 | 2.662 | -0.099 | 0.001 | 0.000 |
+| PTO | 1.351 | +0.211 | 0.418 | -2.964 | 2.724 | -0.037 | 0.001 | 0.000 |
 
 ### Group 05 · view + float + square + mean + add + rsqrt + mul + to + mul + npu_rotary_mul
 
@@ -812,19 +812,19 @@
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnInplaceCopy_CastAiCore_Cast` × 2<br>`aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul` × 2<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 9 | 28.471 | — | — |
-| npugraph_ex | `aclnnInplaceCopy_CastAiCore_Cast` × 2<br>`aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnInplaceRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnInplaceMul_MulAiCore_Mul` × 2<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 9 | 24.402 | -4.069 | 1.17× |
-| Ascend | `tl_cast_cast_cast_mul_sum_cast_cast_cast_mu_76821e74_kernel`<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 2 | 7.000 | -21.471 | 4.07× |
-| PTO | `tl_cast_cast_cast_mul_sum_cast_cast_cast_mu_9f186cbc_kernel`<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 2 | 6.463 | -22.008 | 4.41× |
+| Eager | `aclnnInplaceCopy_CastAiCore_Cast` × 2<br>`aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul` × 2<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 9 | 26.670 | — | — |
+| npugraph_ex | `aclnnInplaceCopy_CastAiCore_Cast` × 2<br>`aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnInplaceRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnInplaceMul_MulAiCore_Mul` × 2<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 9 | 22.303 | -4.367 | 1.20× |
+| Ascend | `tl_cast_cast_cast_mul_sum_cast_cast_cast_mu_76821e74_kernel`<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 2 | 6.682 | -19.989 | 3.99× |
+| PTO | `tl_cast_cast_cast_mul_sum_cast_cast_cast_mu_9f186cbc_kernel`<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 2 | 5.738 | -20.933 | 4.65× |
 
 **Vector 流水线耗时 (µs)**
 
 | 后端 | VEC | Δ VEC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 2.372 | — | 6.178 | — | 2.468 | — |
-| npugraph_ex | 2.457 | +0.085 | 5.019 | -1.159 | 2.370 | -0.099 |
-| Ascend | 1.922 | -0.450 | 0.948 | -5.229 | 0.000 | -2.468 |
-| PTO | 1.228 | -1.143 | 1.263 | -4.915 | 0.544 | -1.925 |
+| Eager | 2.448 | — | 6.326 | — | 2.559 | — |
+| npugraph_ex | 2.445 | -0.003 | 5.380 | -0.945 | 2.511 | -0.048 |
+| Ascend | 1.648 | -0.800 | 1.478 | -4.848 | 0.568 | -1.991 |
+| PTO | 1.250 | -1.199 | 1.411 | -4.915 | 0.561 | -1.998 |
 
 ### Group 06 · Linear
 
@@ -834,19 +834,19 @@
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 6.067 | — | — |
-| npugraph_ex | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 5.418 | -0.649 | 1.12× |
-| Ascend | `tl_mm_85f87b75_kernel` | 1 | 4.061 | -2.007 | 1.49× |
-| PTO | `tl_mm_f5b87d94_kernel` | 1 | 3.985 | -2.082 | 1.52× |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 5.429 | — | — |
+| npugraph_ex | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 5.238 | -0.191 | 1.04× |
+| Ascend | `tl_mm_85f87b75_kernel` | 1 | 4.155 | -1.273 | 1.31× |
+| PTO | `tl_mm_f5b87d94_kernel` | 1 | 4.103 | -1.325 | 1.32× |
 
 **Cube 流水线耗时 (µs)**
 
-| 后端 | MAC | Δ MAC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 1.148 | — | 3.013 | — | 0.001 | — |
-| npugraph_ex | 1.133 | -0.015 | 2.712 | -0.301 | 0.001 | 0.000 |
-| Ascend | 0.000 | -1.148 | 0.000 | -3.013 | 0.000 | -0.001 |
-| PTO | 1.330 | +0.183 | 2.756 | -0.257 | 0.001 | 0.000 |
+| 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Eager | 1.134 | — | 3.388 | — | 2.770 | — | 0.001 | — |
+| npugraph_ex | 1.176 | +0.042 | 3.373 | -0.014 | 2.745 | -0.025 | 0.001 | 0.000 |
+| Ascend | 1.378 | +0.243 | 0.398 | -2.990 | 2.846 | +0.076 | 0.001 | 0.000 |
+| PTO | 1.383 | +0.249 | 0.403 | -2.985 | 2.792 | +0.022 | 0.001 | 0.000 |
 
 ### Group 07 · view
 
@@ -882,28 +882,28 @@
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnLogicalNot_LogicalNotAiCore_LogicalNot`<br>`aclnnFlashAttentionScoreV4_TransposeAiCore_Transpose` × 3<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore`<br>`aclnnInplaceCopy_TransposeAiCore_Transpose` | 6 | 37.605 | — | — |
-| npugraph_ex | `aclnnLogicalNot_LogicalNotAiCore_LogicalNot`<br>`aclnnFlashAttentionScoreV4_TransposeAiCore_Transpose` × 3<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore`<br>`aclnnInplaceCopy_TransposeAiCore_Transpose` | 6 | 35.346 | -2.259 | 1.06× |
-| Ascend | `tl_logical_not_07b7d0af_kernel`<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 2 | 16.692 | -20.914 | 2.25× |
-| PTO | `tl_logical_not_160190b7_kernel`<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 2 | 19.849 | -17.756 | 1.89× |
+| Eager | `aclnnLogicalNot_LogicalNotAiCore_LogicalNot`<br>`aclnnFlashAttentionScoreV4_TransposeAiCore_Transpose` × 3<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore`<br>`aclnnInplaceCopy_TransposeAiCore_Transpose` | 6 | 31.543 | — | — |
+| npugraph_ex | `aclnnLogicalNot_LogicalNotAiCore_LogicalNot`<br>`aclnnFlashAttentionScoreV4_TransposeAiCore_Transpose` × 3<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore`<br>`aclnnInplaceCopy_TransposeAiCore_Transpose` | 6 | 27.538 | -4.005 | 1.15× |
+| Ascend | `tl_logical_not_07b7d0af_kernel`<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 2 | 11.628 | -19.916 | 2.71× |
+| PTO | `tl_logical_not_160190b7_kernel`<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 2 | 11.041 | -20.503 | 2.86× |
 
 **Cube 流水线耗时 (µs)**
 
-| 后端 | MAC | Δ MAC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 0.910 | — | 0.900 | — | 0.002 | — |
-| npugraph_ex | 0.912 | +0.002 | 0.907 | +0.007 | 0.002 | 0.000 |
-| Ascend | 0.000 | -0.910 | 0.000 | -0.900 | 0.000 | -0.002 |
-| PTO | 1.041 | +0.131 | 1.175 | +0.275 | 0.002 | 0.000 |
+| 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Eager | 1.063 | — | 0.574 | — | 1.079 | — | 0.002 | — |
+| npugraph_ex | 1.026 | -0.037 | 0.551 | -0.022 | 1.121 | +0.042 | 0.002 | 0.000 |
+| Ascend | 0.995 | -0.068 | 0.538 | -0.035 | 1.192 | +0.113 | 0.002 | 0.000 |
+| PTO | 1.012 | -0.050 | 0.546 | -0.028 | 1.231 | +0.152 | 0.002 | 0.000 |
 
 **Vector 流水线耗时 (µs)**
 
 | 后端 | VEC | Δ VEC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 8.025 | — | 4.067 | — | 0.700 | — |
-| npugraph_ex | 7.998 | -0.027 | 3.148 | -0.919 | 0.765 | +0.065 |
-| Ascend | 11.042 | +3.017 | 1.520 | -2.547 | 0.097 | -0.603 |
-| PTO | 1.604 | -6.421 | 0.565 | -3.502 | 1.067 | +0.367 |
+| Eager | 8.954 | — | 4.433 | — | 0.722 | — |
+| npugraph_ex | 8.354 | -0.600 | 3.172 | -1.261 | 0.785 | +0.063 |
+| Ascend | 1.732 | -7.221 | 0.671 | -3.761 | 1.192 | +0.470 |
+| PTO | 1.650 | -7.304 | 0.646 | -3.786 | 1.195 | +0.473 |
 
 ### Group 12 · Linear
 
@@ -913,19 +913,19 @@
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 8.008 | — | — |
-| npugraph_ex | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 7.566 | -0.442 | 1.06× |
-| Ascend | `tl_mm_b0e1869d_kernel` | 1 | 6.897 | -1.111 | 1.16× |
-| PTO | `tl_mm_ff0b3395_kernel` | 1 | 6.866 | -1.143 | 1.17× |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 7.625 | — | — |
+| npugraph_ex | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 7.046 | -0.579 | 1.08× |
+| Ascend | `tl_mm_b0e1869d_kernel` | 1 | 7.146 | -0.479 | 1.07× |
+| PTO | `tl_mm_ff0b3395_kernel` | 1 | 7.050 | -0.576 | 1.08× |
 
 **Cube 流水线耗时 (µs)**
 
-| 后端 | MAC | Δ MAC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 2.246 | — | 5.090 | — | 0.001 | — |
-| npugraph_ex | 2.212 | -0.034 | 4.839 | -0.251 | 0.001 | 0.000 |
-| Ascend | 0.000 | -2.246 | 0.000 | -5.090 | 0.000 | -0.001 |
-| PTO | 2.601 | +0.355 | 5.462 | +0.372 | 0.001 | 0.000 |
+| 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Eager | 2.240 | — | 2.606 | — | 5.002 | — | 0.001 | — |
+| npugraph_ex | 2.179 | -0.062 | 2.644 | +0.038 | 4.659 | -0.344 | 0.001 | 0.000 |
+| Ascend | 2.617 | +0.376 | 0.376 | -2.230 | 5.297 | +0.294 | 0.001 | 0.000 |
+| PTO | 2.618 | +0.378 | 0.390 | -2.216 | 5.616 | +0.614 | 0.001 | 0.000 |
 
 ### Group 13 · add + float + square + mean + add + rsqrt + mul + to + mul + add
 
@@ -944,19 +944,19 @@
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnAdd_AddAiCore_Add` × 2<br>`aclnnInplaceCopy_CastAiCore_Cast` × 2<br>`aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul` × 2 | 10 | 30.259 | — | — |
-| npugraph_ex | `aclnnAdd_AddAiCore_Add` × 2<br>`aclnnInplaceCopy_CastAiCore_Cast` × 2<br>`aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnInplaceRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnInplaceMul_MulAiCore_Mul` × 2 | 10 | 26.525 | -3.734 | 1.14× |
-| Ascend | `tl_cast_cast_cast_cast_add_cast_cast_cast_c_b11b56cf_kernel`<br>`tl_cast_cast_cast_cast_add_cast_cast_cast_c_2ff50c8d_kernel` | 2 | 7.728 | -22.531 | 3.92× |
-| PTO | `tl_cast_cast_cast_cast_add_cast_cast_cast_c_bd116b2d_kernel`<br>`tl_cast_cast_cast_cast_add_cast_cast_cast_c_9e71afdf_kernel` | 2 | 8.387 | -21.871 | 3.61× |
+| Eager | `aclnnAdd_AddAiCore_Add` × 2<br>`aclnnInplaceCopy_CastAiCore_Cast` × 2<br>`aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul` × 2 | 10 | 29.245 | — | — |
+| npugraph_ex | `aclnnAdd_AddAiCore_Add` × 2<br>`aclnnInplaceCopy_CastAiCore_Cast` × 2<br>`aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnInplaceRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnInplaceMul_MulAiCore_Mul` × 2 | 10 | 25.186 | -4.059 | 1.16× |
+| Ascend | `tl_cast_cast_cast_cast_add_cast_cast_cast_c_b11b56cf_kernel`<br>`tl_cast_cast_cast_cast_add_cast_cast_cast_c_2ff50c8d_kernel` | 2 | 7.614 | -21.631 | 3.84× |
+| PTO | `tl_cast_cast_cast_cast_add_cast_cast_cast_c_bd116b2d_kernel`<br>`tl_cast_cast_cast_cast_add_cast_cast_cast_c_9e71afdf_kernel` | 2 | 9.321 | -19.924 | 3.14× |
 
 **Vector 流水线耗时 (µs)**
 
 | 后端 | VEC | Δ VEC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 2.622 | — | 6.080 | — | 3.346 | — |
-| npugraph_ex | 2.806 | +0.184 | 5.343 | -0.737 | 2.841 | -0.505 |
-| Ascend | 0.681 | -1.941 | 1.273 | -4.807 | 0.000 | -3.346 |
-| PTO | 2.777 | +0.155 | 1.489 | -4.591 | 1.772 | -1.574 |
+| Eager | 2.659 | — | 6.170 | — | 3.459 | — |
+| npugraph_ex | 2.906 | +0.246 | 5.564 | -0.605 | 2.963 | -0.496 |
+| Ascend | 2.048 | -0.611 | 1.783 | -4.386 | 1.783 | -1.676 |
+| PTO | 3.365 | +0.705 | 1.553 | -4.617 | 1.851 | -1.607 |
 
 ### Group 14 · Linear + silu + mul
 
@@ -968,28 +968,28 @@
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3`<br>`aclnnSilu_SiluAiCore_Swish`<br>`aclnnMul_MulAiCore_Mul` | 3 | 14.424 | — | — |
-| npugraph_ex | `aclnnMatmul_MatMulV3Common_MatMulV3`<br>`aclnnSilu_SiluAiCore_Swish`<br>`aclnnInplaceMul_MulAiCore_Mul` | 3 | 13.013 | -1.410 | 1.11× |
-| Ascend | `tl_mm_1ce5ad41_kernel`<br>`tl_cast_cast_neg_exp_add_div_cast_cast_cast_6560235c_kernel` | 2 | 11.965 | -2.459 | 1.21× |
-| PTO | `tl_mm_781bfb8b_kernel`<br>`tl_cast_cast_neg_exp_add_div_cast_cast_cast_bb9560d5_kernel` | 2 | 12.217 | -2.206 | 1.18× |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3`<br>`aclnnSilu_SiluAiCore_Swish`<br>`aclnnMul_MulAiCore_Mul` | 3 | 14.226 | — | — |
+| npugraph_ex | `aclnnMatmul_MatMulV3Common_MatMulV3`<br>`aclnnSilu_SiluAiCore_Swish`<br>`aclnnInplaceMul_MulAiCore_Mul` | 3 | 12.903 | -1.322 | 1.10× |
+| Ascend | `tl_mm_1ce5ad41_kernel`<br>`tl_cast_cast_neg_exp_add_div_cast_cast_cast_6560235c_kernel` | 2 | 13.029 | -1.197 | 1.09× |
+| PTO | `tl_mm_781bfb8b_kernel`<br>`tl_cast_cast_neg_exp_add_div_cast_cast_cast_bb9560d5_kernel` | 2 | 12.037 | -2.189 | 1.18× |
 
 **Cube 流水线耗时 (µs)**
 
-| 后端 | MAC | Δ MAC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 2.422 | — | 4.174 | — | 0.001 | — |
-| npugraph_ex | 2.431 | +0.008 | 3.809 | -0.364 | 0.001 | 0.000 |
-| Ascend | 0.028 | -2.394 | 0.021 | -4.152 | 0.000 | -0.001 |
-| PTO | 2.994 | +0.572 | 5.100 | +0.926 | 0.001 | 0.000 |
+| 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Eager | 2.423 | — | 3.055 | — | 4.227 | — | 0.001 | — |
+| npugraph_ex | 2.418 | -0.006 | 3.010 | -0.045 | 3.903 | -0.323 | 0.001 | 0.000 |
+| Ascend | 2.903 | +0.480 | 0.712 | -2.343 | 4.447 | +0.220 | 0.001 | 0.000 |
+| PTO | 2.891 | +0.467 | 0.721 | -2.335 | 4.717 | +0.490 | 0.001 | 0.000 |
 
 **Vector 流水线耗时 (µs)**
 
 | 后端 | VEC | Δ VEC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 1.250 | — | 1.490 | — | 1.008 | — |
-| npugraph_ex | 1.288 | +0.038 | 1.592 | +0.102 | 0.730 | -0.278 |
-| Ascend | 0.273 | -0.978 | 1.723 | +0.234 | 0.000 | -1.008 |
-| PTO | 2.925 | +1.675 | 2.081 | +0.591 | 2.570 | +1.562 |
+| Eager | 1.252 | — | 1.518 | — | 1.043 | — |
+| npugraph_ex | 1.288 | +0.036 | 1.641 | +0.123 | 0.738 | -0.305 |
+| Ascend | 3.174 | +1.922 | 2.161 | +0.643 | 2.742 | +1.699 |
+| PTO | 2.933 | +1.681 | 2.130 | +0.613 | 2.606 | +1.563 |
 
 ### Group 15 · Linear
 
@@ -999,19 +999,19 @@
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 7.704 | — | — |
-| npugraph_ex | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 7.504 | -0.199 | 1.03× |
-| Ascend | `tl_mm_1ce5ad41_kernel` | 1 | 5.688 | -2.015 | 1.35× |
-| PTO | `tl_mm_781bfb8b_kernel` | 1 | 5.735 | -1.969 | 1.34× |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 7.509 | — | — |
+| npugraph_ex | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 7.187 | -0.322 | 1.04× |
+| Ascend | `tl_mm_1ce5ad41_kernel` | 1 | 5.712 | -1.798 | 1.31× |
+| PTO | `tl_mm_781bfb8b_kernel` | 1 | 5.747 | -1.762 | 1.31× |
 
 **Cube 流水线耗时 (µs)**
 
-| 后端 | MAC | Δ MAC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 2.428 | — | 3.822 | — | 0.001 | — |
-| npugraph_ex | 2.471 | +0.042 | 3.801 | -0.021 | 0.001 | 0.000 |
-| Ascend | 0.000 | -2.428 | 0.000 | -3.822 | 0.000 | -0.001 |
-| PTO | 2.840 | +0.412 | 3.943 | +0.120 | 0.001 | 0.000 |
+| 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Eager | 2.429 | — | 2.975 | — | 3.923 | — | 0.001 | — |
+| npugraph_ex | 2.444 | +0.015 | 3.065 | +0.090 | 3.737 | -0.186 | 0.001 | 0.000 |
+| Ascend | 2.818 | +0.388 | 0.736 | -2.238 | 3.834 | -0.089 | 0.001 | 0.000 |
+| PTO | 2.882 | +0.453 | 0.750 | -2.225 | 3.883 | -0.040 | 0.001 | 0.000 |
 
 ### Group 16 · Linear
 
@@ -1021,16 +1021,16 @@
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 9.840 | — | — |
-| npugraph_ex | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 9.395 | -0.444 | 1.05× |
-| Ascend | `tl_mm_d0f45704_kernel` | 1 | 10.923 | +1.083 | 0.90× |
-| PTO | `tl_mm_58806232_kernel` | 1 | 10.967 | +1.127 | 0.90× |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 9.250 | — | — |
+| npugraph_ex | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 9.058 | -0.192 | 1.02× |
+| Ascend | `tl_mm_d0f45704_kernel` | 1 | 11.132 | +1.882 | 0.83× |
+| PTO | `tl_mm_58806232_kernel` | 1 | 11.068 | +1.818 | 0.84× |
 
 **Cube 流水线耗时 (µs)**
 
-| 后端 | MAC | Δ MAC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 3.308 | — | 6.894 | — | 0.001 | — |
-| npugraph_ex | 3.269 | -0.039 | 6.475 | -0.419 | 0.001 | 0.000 |
-| Ascend | 0.076 | -3.232 | 0.076 | -6.818 | 0.000 | -0.001 |
-| PTO | 3.735 | +0.426 | 9.635 | +2.741 | 0.001 | 0.000 |
+| 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Eager | 3.273 | — | 2.475 | — | 6.628 | — | 0.001 | — |
+| npugraph_ex | 3.244 | -0.029 | 2.539 | +0.064 | 6.462 | -0.166 | 0.001 | 0.000 |
+| Ascend | 3.711 | +0.437 | 0.383 | -2.092 | 9.647 | +3.019 | 0.001 | 0.000 |
+| PTO | 3.664 | +0.390 | 0.395 | -2.079 | 9.699 | +3.072 | 0.001 | 0.000 |
