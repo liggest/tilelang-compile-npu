@@ -107,7 +107,7 @@ python -m pytest -q -m npu
 
 - 支持固定输入形状的 FP32、FP16、BF16 逐元素推理，包括算术、neg、sqrt、log、ReLU 和 SiLU 等组合表达式。输入须连续存储，且 `storage_offset() == 0`。
 - 支持比较、where、isnan、isinf、布尔张量读写和逻辑运算。[SIMD 数学函数](src/tilelang_compile_npu/codegen/simd_math.py) 支持 `erf`、`tanh`、`expm1`、`log1p`，以及通过这些算子分解的 GELU、ELU。GELU 支持默认算法和 `approximate="tanh"`，数值按浮点误差容差验证。
-- 静态连续的 int32、int64 与浮点逐元素运算共享 SIMD 分块和融合规划。支持整数加减乘、取负、绝对值、比较、最值、位运算、标量和逐元素移位、部分广播和单轴仿射 `arange`。整数支持互转、与 FP32 互转以及用整数条件选择浮点结果。int64 使用两个寄存器保存高低字，转 FP32 时 `ascend` 使用原生 `vcvt`，`pto` 使用保留舍入信息的 SIMD 序列。通用混合类型归约仍有限制。
+- 静态连续的 int32、int64 与浮点逐元素运算共享 SIMD 分块和融合规划。支持整数加减乘、取负、绝对值、比较、最值、位运算、标量和逐元素移位、部分广播和单轴仿射 `arange`。整数支持互转、与 FP32 互转以及用整数条件选择浮点结果。int64 使用两个寄存器保存高低字，转 FP32 时两个目标共用原生 `vcvt`。编译器会临时修正 TileLang 0.1.16 在 PTO 输出中生成的错误掩码，直接调用该版本的 `tilelang.compile` 编译导出的源码时仍可能遇到这个问题。通用混合类型归约仍有限制。
 - 整数 `torch.div` 指定 `rounding_mode="trunc"` 时，int32 支持逐元素除数和非零常量除数。`floor` 只在除数为非零常量时走 SIMD。int64 的这两种整除仅支持正二次幂常量。其余这些整除场景保留原生 `aten.div`，普通 `/` 返回浮点结果。
 - 常量填充、裁剪和部分 `slice_scatter`、`select_scatter` 按连续行搬运，使用 SIMD 掩码选择结果。单层掩码内可以包含逐元素生产者。静态连续、零偏移、非空的 FP32、FP16、BF16 张量可走该路径。
 - `gather` 和部分最近邻缩放将离散读取放在同一 kernel 的 SIMT 阶段，结果经 UB 交给 SIMD 阶段，支持融合后续逐元素计算。`gather` 接受同秩的 int32、int64 索引，收窄前检查边界。逐元素生成的索引可以在 UB 交给 SIMT。[索引生成、末轴 gather、非负末轴填充和 GELU](examples/typed_pointwise.py) 可以合成一个 kernel。数据源仍需物化，裁剪时先检查原始 gather 的全部索引。嵌套掩码、间接写入、冲突写入和通用原子归约未支持。详见[固定样例覆盖率](scripts/op_coverage.md)。

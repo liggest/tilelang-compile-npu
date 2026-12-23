@@ -2,6 +2,8 @@
 
 import hashlib
 import re
+from contextlib import contextmanager, nullcontext
+from threading import RLock, get_ident
 
 from torch._inductor.codecache import PyCodeCache
 
@@ -32,6 +34,46 @@ def kernel_definition(source, compile_options, label):
     return key, f"{entry}_kernel", expression
 
 
+_postproc_lock = RLock()
+
+
+@contextmanager
+def _pto_i64_cast_workaround():
+    """Work around TileLang 0.1.16's b64 mask for vcvt(si64 -> f32)."""
+    import tvm_ffi
+    from tilelang.ascend.callback import register_ascend_postproc
+    from tilelang.ascend.target import target_is_pto
+
+    # The hook is process-wide. Limit the edit to our compiling thread and
+    # preserve any existing consumer of the Ascend/PTO source callback.
+    key = "tilelang_callback_ascend_postproc"
+    owner = get_ident()
+    with _postproc_lock:
+        previous = tvm_ffi.get_global_func(key, allow_missing=True)
+
+        def postproc(code, target):
+            if get_ident() == owner and target_is_pto(target):
+                # Match only the all-lane cast of reinterpreted i64 words
+                # emitted by integer.to_float. A corrected backend is a no-op.
+                code = code.replace(
+                    ', pto.si64), pto.f32, pto.pbitcast(pto.pset_b32("PAT_ALL"), pto.mask_type("b64"))',
+                    ', pto.si64), pto.f32, pto.pset_b32("PAT_ALL")',
+                )
+            return previous(code, target) if previous is not None else code
+
+        register_ascend_postproc(postproc)
+        installed = tvm_ffi.get_global_func(key)
+        try:
+            yield
+        finally:
+            # Do not overwrite a callback installed independently meanwhile.
+            if tvm_ffi.get_global_func(key, allow_missing=True) == installed:
+                if previous is None:
+                    tvm_ffi.remove_global_func(key)
+                else:
+                    register_ascend_postproc(previous)
+
+
 def compile_kernel(
     source: str,
     caller_allocated_fast_path=False,
@@ -48,13 +90,15 @@ def compile_kernel(
     prim_func = PyCodeCache.load(source).main
     if kernel_symbol is not None:
         prim_func = prim_func.with_attr("global_symbol", kernel_symbol)
-    kernel = tilelang.compile(
-        prim_func,
-        target=target,
-        out_idx=None,
-        execution_backend=execution_backend,
-        **options,
-    )
+    pto_cast = (target == "pto" or execution_backend == "pto") and "int64x32" in source
+    with _pto_i64_cast_workaround() if pto_cast else nullcontext():
+        kernel = tilelang.compile(
+            prim_func,
+            target=target,
+            out_idx=None,
+            execution_backend=execution_backend,
+            **options,
+        )
 
     if caller_allocated_fast_path and execution_backend == "tvm_ffi":
         launch = _CallerAllocatedKernel(kernel)

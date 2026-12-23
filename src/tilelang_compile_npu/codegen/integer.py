@@ -4,7 +4,6 @@ from dataclasses import dataclass
 
 import sympy
 import torch
-from torch._inductor import config
 from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 from torch.utils._sympy.printers import PythonPrinter
 from torch.utils._sympy.value_ranges import ValueRanges, bound_sympy
@@ -107,47 +106,14 @@ def from_float(emit, value, dtype):
 def to_float(emit, value):
     if value.high is None:
         return emit("T.simd.vcvt", value.low, '"float32"')
-    if config.tilelang_options.get("target", "ascend") == "ascend":
-        # A5 vcvt writes 32 results to even lanes. Combine two halves to
-        # restore the 64-lane pointwise order before applying the tail mask.
-        halves = []
-        for words in _pair(emit, "vintlv", value.low, value.high):
-            wide = emit("T.reinterpret", words, '"int64x32"')
-            halves.append(emit("T.simd.vcvt", wide, '"float32"'))
-        pair = emit("T.simd.vdintlv", *halves)
-        return emit("T.simd.pair_get", pair, "0")
-    return _pto_int64_to_float(emit, value)
-
-
-def _pto_int64_to_float(emit, value):
-    # TileLang 0.1.16 emits an invalid b64 mask for PTO vcvt(s64, f32).
-    # Normalize each signed 64-bit value to a signed 32-bit significand.
-    # Preserve a sticky low bit so vcvt rounds ties correctly, then restore
-    # the power-of-two scale.
-    low, high = value.low, value.high
-
-    def vec(op, *args):
-        return emit(f"T.simd.{op}", *args, "mask")
-
-    def bits(reg, dtype="int32"):
-        return emit("T.reinterpret", reg, f'"{dtype}x64"')
-
-    # high ^ sign(low) is zero exactly when the value fits int32.
-    # Otherwise shift by floor(log2(abs(upper))) + 2 to retain 30-31 bits.
-    # ROUND_Z prevents values just below a power of two crossing it.
-    upper = vec("vxor", high, vec("vshrs", low, "31"))
-    as_float = emit("T.simd.vcvt", upper, '"float32"', 'round="ROUND_Z"')
-    exponent = vec("vshrs", bits(vec("vabs", as_float)), "23")
-    right = vec("vmins", vec("vmaxs", vec("vadds", exponent, "-125"), "0"), "32")
-    left = vec("vsub", _word(emit, 32), right)
-    # A5 logical shifts by 32 return zero, including at the endpoints.
-    lo = bits(vec("vshr", bits(low, "uint32"), right))
-    retained = vec("vor", vec("vshl", high, left), lo)
-    discarded = vec("vshl", low, left)
-    sticky = emit("T.simd.vcmps", discarded, "0", "mask", 'op="ne"', predicate=True)
-    rounded = vec("vor", retained, emit("T.simd.vdup", "1", '"int32"', sticky))
-    scale = bits(vec("vshls", vec("vadds", right, "127"), "23"), "float32")
-    return vec("vmul", emit("T.simd.vcvt", rounded, '"float32"'), scale)
+    # A5 vcvt writes 32 results to even lanes. Combine two halves to
+    # restore the 64-lane pointwise order before applying the tail mask.
+    halves = []
+    for words in _pair(emit, "vintlv", value.low, value.high):
+        wide = emit("T.reinterpret", words, '"int64x32"')
+        halves.append(emit("T.simd.vcvt", wide, '"float32"'))
+    pair = emit("T.simd.vdintlv", *halves)
+    return emit("T.simd.pair_get", pair, "0")
 
 
 def _operands(emit, left, right):

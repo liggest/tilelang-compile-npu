@@ -179,19 +179,21 @@ def test_mixed_types_match_eager(target, dtype):
     assert "torch.ops.aten." not in wrapper
 
 
-@pytest.mark.parametrize("target", ["ascend", "pto"])
-def test_int64_conversion_groups(offline_codegen, target):
+def test_int64_conversion_groups(offline_codegen):
     def model(x):
         return (x.long() + 3).float()
 
-    wrapper = offline_codegen(model, (torch.empty(97),), target)
+    args = (torch.empty(97),)
+    wrapper = offline_codegen(model, args, "ascend")
     (source,) = wrapper_kernels(wrapper).values()
+    (pto_source,) = wrapper_kernels(offline_codegen(model, args, "pto")).values()
+    assert pto_source == source
     assert source.count("with T.SimdVF(") == 1
     assert "T.SimtVF(" not in source
     assert "torch.ops.aten." not in wrapper
     assert source.count('"int64", round="ROUND_Z"') == 2
-    # The PTO emitter currently inserts an invalid b64 mask for s64 -> f32.
-    assert source.count('"int64x32"') == (2 if target == "ascend" else 0)
+    assert source.count('"int64x32"') == 2
+    assert source.count("T.simd.vcvt(") == 4
 
 
 @pytest.mark.npu
