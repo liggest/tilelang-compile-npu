@@ -106,7 +106,10 @@ python -m pytest -q -m npu
 ## 实现状态与限制
 
 - 支持固定输入形状的 FP32、FP16、BF16 逐元素推理，包括算术、neg、sqrt、log、ReLU 和 SiLU 等组合表达式。输入须连续存储，且 `storage_offset() == 0`。
-- 支持比较、where、isnan、isinf、布尔张量读写和逻辑运算。`&`、`|`、`^`、`~` 仅支持布尔操作数。
+- 支持比较、where、isnan、isinf、布尔张量读写和逻辑运算。支持 `erf`、`tanh`、`expm1`、`log1p`，以及通过这些算子分解的 GELU、ELU。GELU 支持默认算法和 `approximate="tanh"`，数值按浮点误差容差验证。
+- 静态连续的 int32、int64 张量支持加、减、乘、取负、整数类型互转和部分广播。布尔及上述整数均支持 `&`、`|`、`^`、`~`。可由单轴仿射索引生成整数 `arange`，支持负步长。整数比较、移位、除法和通用浮点转整数仍有限制。
+- `gather` 和常量填充支持连续、零偏移、非空的 FP32、FP16、BF16 输入。`gather` 接受同秩的 int32 或 int64 索引，取值须在对应轴内。常量填充可同时裁剪。模板范围外保留原生调用。
+- 部分 `slice_scatter`、`select_scatter` 和最近邻缩放可用单层掩码或间接读取实现，每个线程独占一个输出元素。通用冲突写入和原子归约仍未支持。详见[固定样例覆盖率](scripts/op_coverage.md)。
 - 支持 Python 数值常量、零维 Tensor 和末维一维 bias 广播；支持空输出和不足一个 tile 的尾块。
 - 支持逐元素计算链融合和多输出。连续 reshape 前后按相同顺序读写的逐元素操作也可以融合。
 - 支持连续输入上宽度 2 至 4096 的末轴 FP32 求和、最大值和最小值归约，可融合 RMSNorm、LayerNorm、softmax 和 log_softmax 的同行计算。宽度超过 4096 时，支持单个连续 FP32 输入的末轴求和、最大值、最小值和部分 softmax 计算。
