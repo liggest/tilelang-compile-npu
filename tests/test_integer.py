@@ -21,6 +21,7 @@ def _calculate(x, y):
         -7 - x,
         (x + 2) * -3,
         (x & -9) | (x ^ 5),
+        ((x - x) + y) ^ (x * 0 + x),
     )
 
 
@@ -30,7 +31,7 @@ def _range(x):
 
 
 def _column(x, bias):
-    column = torch.arange(x.shape[-1], dtype=x.dtype, device=x.device)
+    column = torch.arange(-9, x.shape[-1] - 9, dtype=x.dtype, device=x.device)
     return (x + column) ^ bias, (x.int() - bias.int()).long()
 
 
@@ -50,7 +51,7 @@ def test_integer_source_and_device_lowering(
     assert source.count("with T.SimtVF(") == 1
     assert "if lane < 7611:" in source
     assert "for tile in T.serial(2)" in source
-    assert "T.reinterpret(" in source
+    assert 'T.Cast("uint' in source
     assert "torch.ops.aten." not in wrapper
     with determine_target(target, return_object=True):
         lower(

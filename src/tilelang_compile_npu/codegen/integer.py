@@ -50,6 +50,7 @@ class IntegerKernel(DefaultHandler):
         self.removed_buffers = set()
         self.values = {}
         self.loaded = {}
+        self._axis_values = set()
         self.compute = IndentedBuffer()
         self._dense_reads = []
         self._registers = 0
@@ -175,9 +176,11 @@ class IntegerKernel(DefaultHandler):
         for value in (step, offset, step * (extent - 1), offset + step * (extent - 1)):
             self.constant(value, dtype)
         lane = PythonPrinter().doprint(coord)
-        return self._emit(
+        value = self._emit(
             f'T.Cast("{INTEGER_DTYPES[dtype]}", {lane}) * {step} + {offset}', dtype
         )
+        self._axis_values.add(value)
+        return value
 
     def _binary(self, op, a, b):
         if a.dtype != b.dtype:
@@ -196,8 +199,13 @@ class IntegerKernel(DefaultHandler):
             a, b = b, a
 
         def unsigned(value):
-            if value.literal is None:
+            # TVM rejects an unsigned cast if it proves a negative range bound.
+            # Bitcast only live loop coordinates. Arithmetic may fold to a literal
+            # and PTODSL cannot bitcast constants.
+            if value in self._axis_values:
                 return f'T.reinterpret({value.name}, "u{ty}")'
+            if value.literal is None:
+                return f'T.Cast("u{ty}", {value.name})'
             if abs(value.literal) > torch.iinfo(dtype).max:
                 raise NotImplementedError(
                     "TileLang cannot encode unsigned sign-bit literals"
