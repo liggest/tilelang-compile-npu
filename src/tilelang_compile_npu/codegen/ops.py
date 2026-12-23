@@ -429,6 +429,14 @@ class TileLangOpsHandler(DefaultHandler):
         return self.logical_xor(left, right)
 
     def bitwise_not(self, value):
-        if isinstance(value, IntegerValue):
-            return self.bitwise_xor(value, -1)
+        if isinstance(value, IntegerLiteral):
+            return IntegerLiteral(~value.value, value.dtype)
+        if isinstance(value, IntegerVector):
+            low = self._emit("T.simd.vnot", value.low, "mask")
+            high = (
+                self._emit("T.simd.vnot", value.high, "mask")
+                if value.high is not None
+                else None
+            )
+            return IntegerVector(low, high)
         return self.logical_not(value)

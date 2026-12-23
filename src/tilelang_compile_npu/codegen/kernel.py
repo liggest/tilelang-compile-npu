@@ -57,7 +57,7 @@ class _VectorProgram:
     def record(self, name, args, *, predicate):
         self.operands[name] = tuple(arg for arg in args if arg in self.operands)
 
-    def render(self, ops, stores):
+    def render(self, ops, stores, *, unavailable=()):
         needed = set()
 
         def use(name):
@@ -72,6 +72,8 @@ class _VectorProgram:
         for name, args in reversed(self.operands.items()):
             if name in needed:
                 needed.update(args)
+        if not needed.isdisjoint(unavailable):
+            raise NotImplementedError("TileLang cannot stage dependent indirect reads")
         body = IndentedBuffer()
         for expression, name in self.registers.items():
             if name in needed:
@@ -109,6 +111,7 @@ class TileLangKernel:
         self.indirect_loads = IndentedBuffer()
         self.program = _VectorProgram()
         self.staged = {}
+        self.pre_read = None
         self.results = []
         self.stores = IndentedBuffer()
         self.index = sympy.Symbol("tilelang_index", integer=True, nonnegative=True)
@@ -169,6 +172,11 @@ class TileLangKernel:
             value = body()
         finally:
             self.read_mask = None
+        if mask in self.staged:
+            # An indirect read already materialized this predicate for SIMT.
+            # Reuse it in the consumer instead of recomputing its coordinates.
+            tile, _ = self.staged[mask]
+            mask = self.ops.load_vector(f"{tile}[offset]", torch.bool)
         return self.ops.where(mask, value, other)
 
     def load(self, name, index):
@@ -393,6 +401,18 @@ class TileLangKernel:
             handler = IndirectReads(self) if body.indirect_var_ranges else self.ops
             with V.set_ops_handler(handler):
                 body(loop_indices(sizes, self.index), [])
+        if self.staged:
+            # Validate during the scheduler's fusion probe. A gather whose
+            # indices depend on another gather needs a separate kernel.
+            unavailable = {
+                reg if isinstance(reg, str) else reg.name
+                for (_, access), (_, reg) in self.loaded.items()
+                if isinstance(access, IndirectAccess)
+            }
+            inputs = [(tile, value) for value, (tile, _) in self.staged.items()]
+            self.pre_read = self.program.render(
+                self.ops, inputs, unavailable=unavailable
+            )
         self._replayed = True
 
     def _plan_direct_copy(self) -> TransposePlan | None:
@@ -607,14 +627,13 @@ class TileLangKernel:
             with source.indent():
                 source.splice(self.initializations)
         source.splice(self.loads)
-        if self.staged:
-            inputs = [(tile, value) for value, (tile, _) in self.staged.items()]
-            self._render_simd(source, plan, inputs)
+        if self.pre_read is not None:
+            self._render_simd(source, plan, self.pre_read)
         source.splice(self.indirect_loads)
-        self._render_simd(source, plan, self.results)
+        self._render_simd(source, plan, self.program.render(self.ops, self.results))
         source.splice(self.stores)
 
-    def _render_simd(self, source, plan, stores):
+    def _render_simd(self, source, plan, body):
         source.writeline("with T.SimdVF():")
         with source.indent():
             source.writeline(
@@ -628,4 +647,4 @@ class TileLangKernel:
                 source.writeline(
                     f"mask = T.simd.update_mask(T.min({self.block_size}, valid - offset), 32)"
                 )
-                source.splice(self.program.render(self.ops, stores))
+                source.splice(body)

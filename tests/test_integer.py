@@ -50,6 +50,7 @@ def test_integer_source_and_device_lowering(
     assert source.count("with T.SimdVF(") == 1
     assert "T.SimtVF(" not in source
     assert "T.simd.vxor(" in source
+    assert "T.simd.vnot(" in source
     assert "T.simd.vmul(" in source
     if dtype == torch.int64:
         assert "T.simd.vaddc(" in source
@@ -281,3 +282,16 @@ def test_nonfinite_float_to_int_matches_npu(target):
         torch.testing.assert_close(actual, expected, rtol=0, atol=0)
     assert "T.SimtVF(" not in wrapper
     assert "torch.ops.aten." not in wrapper
+
+
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_bitwise_registers_and_predicate_masks(offline_codegen, dtype):
+    def model(x, y):
+        a, b = x > 0, y < 0
+        return ~x, x & y, x | y, x ^ y, ~a, a & b, a | b, a ^ b
+
+    x = torch.empty(77, dtype=dtype)
+    (source,) = wrapper_kernels(offline_codegen(model, (x, x), "ascend")).values()
+    for op in ("not", "and", "or", "xor"):
+        assert f"T.simd.v{op}(" in source
+        assert f"T.simd.p{op}(" in source

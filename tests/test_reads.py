@@ -238,7 +238,7 @@ def test_masked_gather_stages_the_index_once(offline_codegen, itype):
     (source,) = wrapper_kernels(wrapper).values()
     before, after = source.split("with T.SimtVF(")
     read, result = after.split("with T.SimdVF(")
-    assert before.count("T.simd.vci(") == 1
+    assert source.count("T.simd.vci(") == 1
     assert "T.simd.vxor(" in before and "T.simd.vxor(" not in after
     assert "if local < valid and " in read and "[local] != 0:" in read
     assert read.index("[local] != 0:") < read.index("raw_coord0 = ")
@@ -316,3 +316,14 @@ def test_masked_raw_indices_and_pipelined_tiles(target):
         assert "T.Pipelined(" in source
         assert source.count("T.SimtVF(") == 1
         torch.testing.assert_close(actual, model(x, ids), rtol=0, atol=0)
+
+
+def test_gather_using_gathered_indices_keeps_two_read_phases(offline_codegen):
+    def model(x, table, ids):
+        indices = torch.gather(table, 1, ids).long()
+        return torch.gather(x, 1, indices)
+
+    args = (torch.empty(3, 8), torch.empty(3, 7), torch.empty(3, 6, dtype=torch.int64))
+    kernels = wrapper_kernels(offline_codegen(model, args, "ascend"))
+    assert len(kernels) == 2
+    assert all(src.count("T.SimtVF(") == 1 for src in kernels.values())

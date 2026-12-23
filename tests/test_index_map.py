@@ -71,3 +71,27 @@ def test_index_maps_match_eager(fn, shapes, dtype, target):
         assert ("T.SimtVF(" in source) == (fn is resize)
         assert "torch.ops.aten." not in wrapper
         torch.testing.assert_close(actual.cpu(), fn(*inputs).cpu(), atol=0, rtol=0)
+
+
+@pytest.mark.npu
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+def test_bilinear_stages_computed_indices(target):
+    def model(x):
+        return torch.nn.functional.interpolate(
+            x, size=(16, 16), mode="bilinear", align_corners=False
+        )
+
+    tlcn.install()
+    x = torch.randn(2, 4, 8, 8, device="npu")
+    compiled = torch.compile(
+        model,
+        fullgraph=True,
+        dynamic=False,
+        options={"npu_backend": "tilelang", "tilelang_options": {"target": target}},
+    )
+    with torch.inference_mode(), config.patch(force_disable_caches=True):
+        actual, (wrapper,) = run_and_get_code(compiled, x)
+        (source,) = wrapper_kernels(wrapper).values()
+        assert source.count("T.SimdVF(") == 2
+        assert "T.SimtVF(" in source
+        torch.testing.assert_close(actual, model(x), rtol=1e-5, atol=1e-6)
