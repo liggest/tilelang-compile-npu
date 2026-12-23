@@ -31,6 +31,8 @@ FUNCTIONS = (
 def test_math_fuses_with_a_pointwise_consumer(offline_codegen, target, fn):
     wrapper = offline_codegen(lambda x: fn(x) + x, (torch.empty(2, 65),), target)
     source = single_kernel_source(wrapper)
+    assert "T.SimdVF(" in source
+    assert "T.SimtVF(" not in source
     assert "T.simd.vsel(" in source
     assert "T.simd.vadd(" in source
 
@@ -47,8 +49,10 @@ def _samples(dtype):
             1e-10,
             1e-7,
             0.125,
+            0.41,
             0.5,
             1.0,
+            1.00295997,
             4.0,
             88.72,
             torch.finfo(dtype).max,
