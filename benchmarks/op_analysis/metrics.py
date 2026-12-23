@@ -3,7 +3,10 @@
 import math
 from collections import Counter, defaultdict
 
-UNITS = {"aic": ("mac", "fixpipe", "mte2", "mte3"), "aiv": ("vec", "mte2", "mte3")}
+UNITS = {
+    "aic": ("mac", "fixpipe", "mte1", "mte2", "mte3", "scalar"),
+    "aiv": ("vec", "mte2", "mte3", "scalar"),
+}
 
 
 def number(value):

@@ -15,6 +15,7 @@ def pipe_columns():
     for core, units in UNITS.items():
         for unit in units:
             columns.setdefault(unit.upper(), []).append(f"{core}_{unit}")
+    columns["SCALAR"] = columns.pop("SCALAR")
     return columns
 
 
@@ -128,7 +129,7 @@ def render_table(analysis):
         "",
         "加速比 = 同一测例或组内的 Eager kernel 总耗时 / 该后端 kernel 总耗时。耗时先汇总再取三位小数。",
         "",
-        "MTE2、MTE3 分别合计 Cube 和 Vector 的同名流水线耗时。— 表示不适用，N/A 表示数据缺失。",
+        "MTE2、MTE3、SCALAR 分别合计 Cube 和 Vector 的同名流水线耗时。— 表示不适用，N/A 表示数据缺失。",
     ]
     for case, data in analysis["cases"].items():
         lines.extend(case_table(case, data))

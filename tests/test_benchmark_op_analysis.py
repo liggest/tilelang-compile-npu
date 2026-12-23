@@ -101,9 +101,12 @@ def test_pipeline_uses_time_columns_and_keeps_missing_distinct_from_zero():
                 "aic_mac_time(us)": "0.4",
                 "aic_fixpipe_time(us)": "0.3",
                 "aic_fixpipe_ratio": "0.9",
+                "aic_mte1_time(us)": "0.6",
                 "aic_mte2_time(us)": "0.2",
+                "aic_scalar_time(us)": "0.5",
                 "aiv_vec_time(us)": "0",
                 "aiv_mte2_time(us)": "1",
+                "aiv_scalar_time(us)": "0.3",
             },
         },
         {
@@ -115,6 +118,10 @@ def test_pipeline_uses_time_columns_and_keeps_missing_distinct_from_zero():
     assert result["aic_mac"] == {"applicable": 1, "measured": 1, "us": 0.2}
     assert result["aic_fixpipe"] == {"applicable": 1, "measured": 1, "us": 0.15}
     assert "aiv_fixpipe" not in result
+    assert result["aic_mte1"] == {"applicable": 1, "measured": 1, "us": 0.3}
+    assert "aiv_mte1" not in result
+    assert result["aic_scalar"]["us"] == 0.25
+    assert pipe_time(result, ("aic_scalar", "aiv_scalar")) == "N/A"
     assert result["aiv_vec"]["us"] == 0
     assert result["aiv_mte2"] == {"applicable": 2, "measured": 1, "us": None}
     assert pipe_time(result, ("aiv_vec",)) == "0.000"
@@ -125,7 +132,9 @@ def test_pipeline_uses_time_columns_and_keeps_missing_distinct_from_zero():
     del tasks[0]["pmu"]["aic_fixpipe_time(us)"]
     assert pipe_time(pipeline(tasks, 1), ("aic_fixpipe",)) == "N/A"
     tasks[0]["pmu"]["aiv_total_cycles"] = "0"
-    assert pipeline(tasks[:1], 1)["aiv_vec"]["applicable"] == 0
+    cube_only = pipeline(tasks[:1], 1)
+    assert cube_only["aiv_vec"]["applicable"] == 0
+    assert pipe_time(cube_only, ("aic_scalar", "aiv_scalar")) == "0.500"
     tasks[0]["pmu"]["aic_total_cycles"] = "0"
     assert pipeline(tasks[:1], 1)["aiv_vec"]["us"] is None
 
@@ -152,6 +161,7 @@ def run_data(edges):
                             "aiv_vec_time(us)": str(us / 2),
                             "aiv_mte2_time(us)": "0",
                             "aiv_mte3_time(us)": "0",
+                            "aiv_scalar_time(us)": "0.125",
                         },
                     )
                 )
@@ -204,8 +214,10 @@ def test_operator_table_uses_kernel_names_and_subtotals_for_multirow_backends():
                     {
                         "aic_mac_time(us)": "0.5",
                         "aic_fixpipe_time(us)": "0.125",
+                        "aic_mte1_time(us)": "0.08",
                         "aic_mte2_time(us)": "0.1",
                         "aic_mte3_time(us)": "0.2",
+                        "aic_scalar_time(us)": "0.25",
                     }
                 )
             task["pmu"]["aiv_mte2_time(us)"] = "0.3"
@@ -213,28 +225,29 @@ def test_operator_table_uses_kernel_names_and_subtotals_for_multirow_backends():
     data = compare(runs)
     data["totals"] = totals(report, "test", runs)
     detailed = render({"cases": {"test": data}}, include_artifacts=False)
-    assert "| MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE2 |" in detailed
-    assert "| Triton | 0.500 | -0.500 | 0.125 | -0.125 |" in detailed
+    assert "| MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE1 | Δ MTE1 | MTE2 |" in detailed
+    assert detailed.count("| SCALAR | Δ SCALAR |") == 2
+    assert "| Triton | 0.500 | -0.500 | 0.125 | -0.125 | 0.080 | -0.080 |" in detailed
     table = render_table({"cases": {"test": data}})
     assert "| 后端 | 算子个数 | kernel 总耗时 (μs) | 加速比 |" in table
     assert (
-        "| 后端 | 算子 | kernel(μs) | 加速比 | MAC(μs) | FIXPIPE(μs) | MTE2(μs) | MTE3(μs) | VEC(μs) |"
+        "| 后端 | 算子 | kernel(μs) | 加速比 | MAC(μs) | FIXPIPE(μs) | MTE1(μs) | MTE2(μs) | MTE3(μs) | VEC(μs) | SCALAR(μs) |"
         in table
     )
     assert "| Eager | 3 | 6.000 | 1.00x |" in table and "99.000" not in table
     assert "| Triton | 2 | 3.000 | 2.00x |" in table
     assert table.count("### ") == 1
     assert table.splitlines()[-10:] == [
-        "| Eager | `aclnnMm_MatMul` × 2 | 3.000 |  | 1.000 | 0.250 | 0.200 | 0.400 | — |",
-        "| Eager | `aclnnRelu_Relu` | 3.000 |  | — | — | 0.300 | 0.400 | 1.500 |",
-        "| Eager | 单算子汇总 | 6.000 | 1.00x | 1.000 | 0.250 | 0.500 | 0.800 | 1.500 |",
-        "| Triton | `same` | 1.000 |  | 0.500 | 0.125 | 0.100 | 0.200 | — |",
-        "| Triton | `same` | 2.000 |  | — | — | 0.300 | 0.400 | 1.000 |",
-        "| Triton | Triton 汇总 | 3.000 | 2.00x | 0.500 | 0.125 | 0.400 | 0.600 | 1.000 |",
-        "| TileLang Ascend | `tl_first` | 1.000 |  | — | — | 0.300 | 0.400 | 0.500 |",
-        "| TileLang Ascend | `tl_second` | 2.000 |  | — | — | 0.300 | 0.400 | 1.000 |",
-        "| TileLang Ascend | TileLang Ascend 汇总 | 3.000 | 2.00x | — | — | 0.600 | 0.800 | 1.500 |",
-        "| TileLang PTO | `same` | 4.000 | 1.50x | 0.500 | 0.125 | 0.400 | 0.600 | 2.000 |",
+        "| Eager | `aclnnMm_MatMul` × 2 | 3.000 |  | 1.000 | 0.250 | 0.160 | 0.200 | 0.400 | — | 0.500 |",
+        "| Eager | `aclnnRelu_Relu` | 3.000 |  | — | — | — | 0.300 | 0.400 | 1.500 | 0.125 |",
+        "| Eager | 单算子汇总 | 6.000 | 1.00x | 1.000 | 0.250 | 0.160 | 0.500 | 0.800 | 1.500 | 0.625 |",
+        "| Triton | `same` | 1.000 |  | 0.500 | 0.125 | 0.080 | 0.100 | 0.200 | — | 0.250 |",
+        "| Triton | `same` | 2.000 |  | — | — | — | 0.300 | 0.400 | 1.000 | 0.125 |",
+        "| Triton | Triton 汇总 | 3.000 | 2.00x | 0.500 | 0.125 | 0.080 | 0.400 | 0.600 | 1.000 | 0.375 |",
+        "| TileLang Ascend | `tl_first` | 1.000 |  | — | — | — | 0.300 | 0.400 | 0.500 | 0.125 |",
+        "| TileLang Ascend | `tl_second` | 2.000 |  | — | — | — | 0.300 | 0.400 | 1.000 | 0.125 |",
+        "| TileLang Ascend | TileLang Ascend 汇总 | 3.000 | 2.00x | — | — | — | 0.600 | 0.800 | 1.500 | 0.250 |",
+        "| TileLang PTO | `same` | 4.000 | 1.50x | 0.500 | 0.125 | 0.080 | 0.400 | 0.600 | 2.000 | 0.375 |",
     ]
 
 
@@ -290,8 +303,8 @@ def save_run(root):
         )
         csv = (
             "Task ID,Stream ID,Device_id,Name,Accelerator Core,Start Time(us),Duration(us),"
-            "aiv_vec_time(us),aiv_mte2_time(us),aiv_mte3_time(us)\n"
-            f"8,61,4,same,AI_VECTOR_CORE,110,{duration},0.2,0.5,0.1\n"
+            "aiv_vec_time(us),aiv_mte2_time(us),aiv_mte3_time(us),aiv_scalar_time(us)\n"
+            f"8,61,4,same,AI_VECTOR_CORE,110,{duration},0.2,0.5,0.1,0.4\n"
         )
         (path / "kernel_details.csv").write_text(csv)
         (path.parent / "kernel_details.csv").write_text(csv)
@@ -458,7 +471,7 @@ def test_offline_partial_export_retains_available_measurements(tmp_path):
     assert data["runs"]["pto"]["status"] == "partial"
     assert "0/1 applicable" in (tmp_path / "op_analysis.md").read_text()
     assert (
-        "| 2.000 | 3.00x | — | — | 0.500 | 0.100 | N/A |"
+        "| 2.000 | 3.00x | — | — | — | 0.500 | 0.100 | N/A | 0.400 |"
         in (tmp_path / "op_table.md").read_text()
     )
     (path / "trace_view.json").unlink()
