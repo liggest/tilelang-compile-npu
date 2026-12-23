@@ -145,19 +145,28 @@ def plan_matmul(
         same_storage and rhs_transposed and m == n <= tile_m and tile_m == tile_n
     )
     simt_threads = None
-    # For many tiny products the cost of staging a padded Cube tile dominates.
-    # Use independent short dot products at <= 1/8 output tile utilization,
-    # once each Cube core would otherwise process at least 16 matrices.
+    # SIMT avoids staging a padded Cube tile for many tiny products.
+    # With a shared load, an eight-stage Cube pipeline pays off even at
+    # large batches once there are about 256 multiplies per matrix.
     if (
         batch is not None
         and max_vector_blocks > 0
         and dtype == torch.float32
-        and batch >= 16 * max_blocks
         and m * n <= 32
-        and k <= 16
+        and k <= CUBE_BLOCK
+        and (not shared_l1 or m * n * k < CUBE_BLOCK**2)
     ):
-        simt_threads = 512
-        blocks = min(ceildiv(batch * m * n, simt_threads), int(max_vector_blocks))
+        threads = 512
+        vector_tiles = ceildiv(batch * m * n, threads)
+        min_rounds = 16
+        if k == CUBE_BLOCK:
+            # A full K tile favors pipelined Cube, especially with one L1
+            # load. Crossing the single-pass SIMT limit also adds a serial
+            # VF iteration, so wait for more Cube rounds to amortize it.
+            min_rounds = 64 if shared_l1 or vector_tiles > max_vector_blocks else 32
+        if batch >= min_rounds * max_blocks:
+            simt_threads = threads
+            blocks = min(vector_tiles, int(max_vector_blocks))
     return MatmulPlan(
         m,
         n,

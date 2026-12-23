@@ -67,6 +67,13 @@ def test_bmm_keeps_2d_fusion_stages_separate(offline_codegen):
 @pytest.mark.parametrize(
     "batch,m,k,n,simt",
     [
+        (448, 4, 8, 4, True),
+        (448, 2, 16, 2, False),
+        (512, 4, 13, 7, True),
+        (512, 6, 16, 4, False),
+        (896, 8, 16, 4, True),  # One pass on 56 Vector cores.
+        (897, 8, 16, 4, False),
+        (1792, 8, 16, 4, True),
         (1024, 4, 13, 7, True),
         (256, 4, 13, 7, False),
         (1024, 8, 16, 8, False),
@@ -80,6 +87,27 @@ def test_simt_bmm_requires_many_short_underfilled_products(
     ((_, source),) = wrapper_kernels(offline_codegen(torch.bmm, args, "pto")).items()
     assert ("T.SimtVF(" in source) == simt
     assert ("T.gemm(" in source) != simt
+
+
+@pytest.mark.parametrize(
+    "batch,m,k,shared,simt",
+    [
+        (1024, 5, 16, False, True),
+        (1024, 5, 16, True, False),
+        (1024, 5, 12, True, False),
+        (4096, 4, 16, True, False),
+        (4096, 3, 16, True, True),
+    ],
+)
+def test_bmm_accounts_for_shared_cube_loads(offline_codegen, batch, m, k, shared, simt):
+    x = torch.empty(batch, m, k)
+    if shared:
+        fn, args = gram, (x,)
+    else:
+        fn, args = torch.bmm, (x, torch.empty_like(x).transpose(1, 2))
+    ((_, source),) = wrapper_kernels(offline_codegen(fn, args, "pto")).items()
+    assert ("T.SimtVF(" in source) == simt
+    assert ("T.copy(a_l1, b_l0)" in source) == (shared and not simt)
 
 
 @pytest.mark.parametrize("case", ["batch-stride", "offset"])
@@ -111,7 +139,9 @@ def test_bmm_fallback(offline_codegen, case):
         (3, 16, 513, 16, "gram", torch.bfloat16, "cube"),
         (256, 5, 16, 5, "gram", torch.float32, "cube"),
         (365, 5, 16, 5, "gram", torch.float32, "cube"),
-        (1024, 5, 16, 5, "gram", torch.float32, "simt"),
+        (1024, 5, 16, 5, "gram", torch.float32, "cube"),
+        (1024, 5, 12, 5, "gram", torch.float32, "cube"),
+        (1024, 3, 9, 3, "gram", torch.float32, "simt"),
         (1025, 4, 13, 7, "dense", torch.float32, "simt"),
         (2049, 5, 9, 4, "transposed", torch.float32, "simt"),
         (61, 8, 13, 32, "dense", torch.float32, "cube"),
