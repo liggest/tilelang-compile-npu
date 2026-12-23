@@ -105,6 +105,23 @@ class CpuSimd:
         assert precision in (None, "exact")
         return self.binary(torch.div, left, right, mask)
 
+    def vabs(self, value, mask):
+        self.active(mask)
+        self.vector(value)
+        return torch.where(mask, value.abs(), 0.0)
+
+    def vcmp(self, left, right, mask, *, op):
+        self.active(mask)
+        self.vector(left)
+        self.vector(right)
+        return getattr(torch, op)(left, right) & mask
+
+    def vsel(self, left, right, condition):
+        self.active(condition)
+        self.vector(left)
+        self.vector(right)
+        return torch.where(condition, left, right)
+
     def vneg(self, value, mask):
         self.active(mask)
         self.vector(value)

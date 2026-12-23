@@ -12,6 +12,26 @@ from torch._inductor.ops_handler import DefaultHandler
 
 from .indexing import FLOAT_DTYPES, SIMD_DTYPES
 
+# Ascending powers of x in expm1(x) / x and of x**2 in erf(x) / x.
+_EXPM1_SMALL = tuple(1 / math.factorial(n) for n in range(1, 9))
+_ERF_SMALL = tuple(
+    2 / math.sqrt(math.pi) * (-1) ** n / (math.factorial(n) * (2 * n + 1))
+    for n in range(11)
+)
+# Interpolate log(erfc(x)) + x**2 at the nine Chebyshev roots on [1, 4].
+# Center the power basis at 2.5 to keep the Horner evaluation well conditioned.
+_LOG_ERFC_SCALED = (
+    -1.5568152727272633,
+    -0.3526806742244914,
+    0.056106296389328875,
+    -0.010858541642882948,
+    0.002165303549211077,
+    -0.0004201225235534637,
+    7.729137611734857e-05,
+    -1.3315014394243439e-05,
+    1.6371514230762603e-06,
+)
+
 
 @dataclass
 class PackedVector:
@@ -215,6 +235,53 @@ class TileLangOpsHandler(DefaultHandler):
     def log(self, value):
         # NPU eager log flushes positive FP32 subnormals to zero.
         return self._unary("vln", value, precision="ftz_true")
+
+    def _polynomial(self, x, coefficients):
+        result = coefficients[-1]
+        for coefficient in reversed(coefficients[:-1]):
+            result = self.add(self.mul(result, x), coefficient)
+        return result
+
+    def expm1(self, value):
+        x = self.as_fp32(value)
+        # exp(x) can round to 1 for nonzero x. The Taylor remainder on
+        # |x| <= 1/2 is bounded by exp(1/2) * |x|**9 / 9!.
+        local = self.mul(x, self._polynomial(x, _EXPM1_SMALL))
+        return self.where(self.le(self.abs(x), 0.5), local, self.add(self.exp(x), -1.0))
+
+    def log1p(self, value):
+        x = self.as_fp32(value)
+        # Correct log(u) for the rounding in u = 1 + x. Preserve x when the
+        # sum rounded to one (including -0) and avoid inf/inf for +infinity.
+        u = self.add(x, 1.0)
+        ratio = self.truediv(x, self.add(u, -1.0))
+        result = self.mul(self.log(u), ratio)
+        return self.where(
+            self.eq(u, 1.0), x, self.where(self.eq(u, math.inf), u, result)
+        )
+
+    def tanh(self, value):
+        x = self.as_fp32(value)
+        # Keep the exponential argument nonpositive. Around zero the odd
+        # series avoids cancellation and carries the sign of a zero input.
+        a = self.abs(x)
+        e = self.exp(self.mul(a, -2.0))
+        magnitude = self.truediv(self.sub(1.0, e), self.add(e, 1.0))
+        outer = self.where(self.lt(x, 0.0), self.neg(magnitude), magnitude)
+        local = self._polynomial(self.square(x), (1.0, -1 / 3, 2 / 15, -17 / 315))
+        return self.where(self.le(a, 0.125), self.mul(x, local), outer)
+
+    def erf(self, value):
+        x = self.as_fp32(value)
+        # erf(4) rounds to 1 in FP32. Clamping also keeps the tail formula
+        # finite at infinity. Near zero use the odd series directly.
+        a = self.minimum(self.abs(x), 4.0)
+        square = self.square(a)
+        local = self.mul(x, self._polynomial(square, _ERF_SMALL))
+        correction = self._polynomial(self.add(a, -2.5), _LOG_ERFC_SCALED)
+        magnitude = self.sub(1.0, self.exp(self.sub(correction, square)))
+        outer = self.where(self.lt(x, 0.0), self.neg(magnitude), magnitude)
+        return self.where(self.le(a, 1.0), local, outer)
 
     def sigmoid(self, value):
         return self.reciprocal(self.add(self.exp(self.sub(0.0, value)), 1.0))
