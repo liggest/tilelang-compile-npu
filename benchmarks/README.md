@@ -22,8 +22,8 @@ python -m benchmarks.run --suite pointwise --suite residual --device 0
 | [examples](examples/README.md) | 40 个测例，复用 [examples/](../examples/README.md) 的模型函数 | [报告](examples/report.md) |
 | [pointwise](pointwise/README.md) | 20 个逐元素、广播和融合测例 | [报告](pointwise/report.md) |
 | [residual](residual/README.md) | 六步融合模型 | [报告](residual/report.md) · [算子分析](residual/op_analysis.md) |
-| [dlrm](dlrm/README.md) | 预测用户是否会点击推荐内容的深度学习模型 | [报告](dlrm/report.md) · [算子分析](dlrm/op_analysis.md) |
-| [transformer](transformer/README.md) | CLIP ViT-B/32 编码器层和 Qwen3-0.6B 解码器层 | [报告](transformer/report.md) |
+| [dlrm](dlrm/README.md) | 预测用户是否会点击推荐内容的深度学习模型 | [报告](dlrm/report.md) · [算子表格](dlrm/op_table.md) · [算子分析](dlrm/op_analysis.md) |
+| [transformer](transformer/README.md) | CLIP ViT-B/32 编码器层和 Qwen3-0.6B 解码器层 | [报告](transformer/report.md) · [算子表格](transformer/op_table.md) · [算子分析](transformer/op_analysis.md) |
 
 ## 常规测量口径
 
@@ -55,20 +55,19 @@ python -m benchmarks.run --suite pointwise --suite residual --device 0
 
 ## 算子组和流水线分析
 
-使用 `--op-analysis` 可在常规测量后自动生成算子分析报告。以下命令用内置测例检查各后端是否将加法和 ReLU 融合为一个 kernel。
+使用 `--op-table`（或 `--op-analysis`）查看各后端的算子融合情况和性能差异。
 
 ```bash
 python -m benchmarks.run --suite pointwise --case add_relu_n1024 \
-    --op-analysis --output-dir tmp/results/add-relu
+    --op-table --output-dir tmp/results/add-relu
 ```
 
-脚本先测量模型的整体性能，生成 `report.md`，再单独采集算子级数据，生成 `op_analysis.md`。两份报告都在 `tmp/results/add-relu/` 下。
+- `op_table.md` 按测例和融合组对比各后端的 kernel 耗时、流水线耗时和相对 Eager 的加速比。
+- `op_analysis.md` 提供算子来源、任务序列和流水线明细。
 
-先检查 `op_analysis.md` 对照表中的“任务序列”。如果显示“不一致”，请换一个 `--output-dir` 重新运行上面的命令。若复测后仍不一致，先排查报告标出的第一处 kernel 差异，暂不对比该后端的两份结果。
+两份报告使用单独采集的诊断数据，耗时可能与 `report.md` 略有差异。若 `op_analysis.md` 显示任务序列不一致，请换一个输出目录复测后再对比。各流水线可并行，耗时不能直接相加。
 
-任务序列一致后，可按算子组比较各后端的 kernel、设备耗时和加速比（Eager 耗时 / 后端耗时）。Cube 和 Vector 的各流水线可并行，耗时不能直接相加。
-
-如需离线分析，保留完整运行目录，执行 `python -m benchmarks.op_analysis tmp/results/add-relu`。该命令只用已有数据重新生成 `op_analysis.md` 和 `op_analysis.json`，不会重新测量。
+保留完整运行目录后，可用 `python -m benchmarks.op_analysis tmp/results/add-relu` 离线重新生成报告。
 
 ## ACLGraph 对照
 

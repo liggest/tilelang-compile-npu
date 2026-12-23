@@ -10,7 +10,9 @@ python -m benchmarks.run --suite transformer --case qwen3-0_6b-prefill --trace
 python -m benchmarks.run --suite transformer --case qwen3-0_6b-prefill-bf16
 ```
 
-[四后端实测报告](report.md)。当前环境下，Triton-Ascend 的 BF16 结果未通过零容差检查，最大绝对误差为 0.03125。包含该测例的命令会返回非零状态，其他后端的结果仍会写入报告。
+[四后端实测报告](report.md) · [算子分析表格](op_table.md) · [算子组和流水线分析](op_analysis.md)
+
+当前环境下，Triton-Ascend 的 BF16 结果未通过零容差检查，最大绝对误差为 0.03125。包含该测例的命令会返回非零状态，其他后端的结果仍会写入报告。
 
 ## 模型来源和计算范围
 

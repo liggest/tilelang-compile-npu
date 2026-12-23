@@ -10,7 +10,7 @@ python -m benchmarks.run --suite dlrm --case dot-b256 --trace
 python -m benchmarks.run --suite dlrm --op-analysis
 ```
 
-[四后端实测报告](report.md) · [算子组和流水线分析](op_analysis.md)
+[四后端实测报告](report.md) · [算子分析表格](op_table.md) · [算子组和流水线分析](op_analysis.md)
 
 ## 模型和输入
 
