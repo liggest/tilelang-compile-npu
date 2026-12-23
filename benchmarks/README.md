@@ -22,6 +22,7 @@ python -m benchmarks.run --suite pointwise --suite residual --device 0
 | [examples](examples/README.md) | 40 个测例，复用 [examples/](../examples/README.md) 的模型函数 | [报告](examples/report.md) |
 | [pointwise](pointwise/README.md) | 20 个逐元素、广播和融合测例 | [报告](pointwise/report.md) |
 | [residual](residual/README.md) | 六步融合模型 | [报告](residual/report.md) · [算子分析](residual/op_analysis.md) |
+| [classification](classification/README.md) | 三层 FP32 分类器，每批 256 个样本 | [报告](classification/report.md) |
 | [dlrm](dlrm/README.md) | 预测用户是否会点击推荐内容的深度学习模型 | [报告](dlrm/report.md) · [算子表格](dlrm/op_table.md) · [算子分析](dlrm/op_analysis.md) |
 | [transformer](transformer/README.md) | CLIP ViT-B/32 编码器层和 Qwen3-0.6B 解码器层 | [报告](transformer/report.md) · [算子表格](transformer/op_table.md) · [算子分析](transformer/op_analysis.md) |
 
