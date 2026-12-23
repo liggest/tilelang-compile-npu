@@ -46,9 +46,42 @@ def register_vector_lowerings():
 
         return lower
 
+    aten = torch.ops.aten
+    div_ops = (aten.div.Tensor_mode, aten.div.Scalar_mode)
+    native_tensor, native_scalar = (
+        lowering.fallback_handler(op, add_to_fallback_set=False) for op in div_ops
+    )
+
+    def lower_div(op):
+        default = lowering.lowerings[op]
+
+        def lower(x, y, *, rounding_mode=None):
+            if (
+                rounding_mode in ("trunc", "floor")
+                and isinstance(x, ir.TensorBox)
+                and x.get_dtype() in (torch.int32, torch.int64)
+                and lowering.is_integer_type(y)
+            ):
+                # No i64 vector divide. FloorDiv by zero has device-specific
+                # results, so only inline floor for known nonzero divisors.
+                if type(y) is int:
+                    power_of_two = y > 0 and y.bit_count() == 1
+                    if y == 0 or (x.get_dtype() == torch.int64 and not power_of_two):
+                        return native_scalar(x, y, rounding_mode=rounding_mode)
+                elif isinstance(y, ir.TensorBox) and (
+                    rounding_mode == "floor"
+                    or torch.int64 in (x.get_dtype(), y.get_dtype())
+                ):
+                    return native_tensor(x, y, rounding_mode=rounding_mode)
+            return default(x, y, rounding_mode=rounding_mode)
+
+        return lower
+
+    for op in div_ops:
+        lowering.lowerings[op] = lower_div(op)
+
     # Keep the eager implementations for exponent selection near log2/ceil
     # boundaries and for exact powers of two in scale decoding.
-    aten = torch.ops.aten
     scale_ops = (aten.log2.default, aten.ceil.default, aten.exp2.default)
     lowering.lowerings[convert] = lower_convert
     for op in scale_ops:
@@ -123,5 +156,5 @@ def register_vector_lowerings():
     for op in variance_ops:
         lowering.lowerings[op] = lower_variance(op)
     install_device_lowering_dispatch(
-        (convert, *scale_ops, *sqrt_ops, *row_ops, *variance_ops)
+        (convert, *div_ops, *scale_ops, *sqrt_ops, *row_ops, *variance_ops)
     )

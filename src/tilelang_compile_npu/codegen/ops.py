@@ -249,7 +249,15 @@ class TileLangOpsHandler(DefaultHandler):
         return self.mul(value, value)
 
     def truediv(self, left, right):
-        return self._binary("vdiv", left, right)
+        return self._emit(
+            "T.simd.vdiv", self.as_fp32(left), self.as_fp32(right), "mask"
+        )
+
+    def floordiv(self, left, right):
+        return integer.divide(self._emit, left, right, floor=True)
+
+    def truncdiv(self, left, right):
+        return integer.divide(self._emit, left, right, floor=False)
 
     def reciprocal(self, value):
         return self.truediv(1.0, value)
@@ -395,6 +403,12 @@ class TileLangOpsHandler(DefaultHandler):
 
     and_ = logical_and
     or_ = logical_or
+
+    def bitwise_left_shift(self, left, right):
+        return integer.shift(self._emit, "vshl", left, right)
+
+    def bitwise_right_shift(self, left, right):
+        return integer.shift(self._emit, "vshr", left, right)
 
     # PyTorch overloads &, |, ^ and ~ for integers and bool. Integers
     # operate on every bit of a data register. Boolean values already live

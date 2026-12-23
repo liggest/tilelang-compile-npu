@@ -188,6 +188,112 @@ def binary(emit, op, left, right, mask="mask"):
     )
 
 
+def shift(emit, op, value, amount):
+    """Match the NPU count rules before applying signed SIMD word shifts."""
+
+    def vec(name, *args):
+        return emit(f"T.simd.{name}", *args, "mask")
+
+    def word(name, reg, count):
+        if isinstance(count, int):
+            return vec(name + "s", reg, str(count))
+        return vec(name, reg, count)
+
+    if isinstance(amount, IntegerLiteral) and amount.value < 2**31:
+        # An eager Python shift count is int64, even with an int32 input.
+        x = as_integer(emit, value, amount.dtype)
+        n = amount.value & 63 if op == "vshl" else max(0, amount.value)
+        if n == 0:
+            return x
+        if x.high is None:
+            if op == "vshl" and n >= 32:
+                return IntegerVector(_word(emit, 0))
+            return IntegerVector(word(op, x.low, min(n, 31)))
+        if n >= 32:
+            if op == "vshl":
+                return IntegerVector(_word(emit, 0), word(op, x.low, n - 32))
+            return IntegerVector(
+                word(op, x.high, min(n - 32, 31)), word(op, x.high, 31)
+            )
+        cross = 32 - n
+    else:
+        x, y = _operands(emit, value, amount)
+        if op == "vshl":
+            n = vec("vand", y.low, _word(emit, 31 if x.high is None else 63))
+        elif x.high is None:
+            n = vec("vmaxs", y.low, "0")
+        else:
+            # CANN tests the full sign, then uses the low 32 bits as a signed count.
+            neg = emit("T.simd.vcmps", y.high, "0", "mask", 'op="lt"', predicate=True)
+            n = emit("T.simd.vsel", _word(emit, 0), y.low, neg)
+        if x.high is None:
+            return IntegerVector(vec(op, x.low, n))
+        cross = vec("vsub", _word(emit, 32), n)
+
+    # As in CANN ShiftL/ShiftR, a negative SIMD count reverses direction.
+    # This moves bits across the word boundary even when n >= 32.
+    unsigned = emit("T.reinterpret", x.low, '"uint32x64"')
+
+    def logical_right(count):
+        return emit("T.reinterpret", word("vshr", unsigned, count), '"int32x64"')
+
+    high = word(op, x.high, n)
+    if op == "vshl":
+        low = word(op, x.low, n)
+        high = vec("vor", high, logical_right(cross))
+    else:
+        low = vec("vor", logical_right(n), word("vshl", x.high, cross))
+        if not isinstance(n, int):
+            high = vec("vor", high, logical_right(vec("vadds", n, "32")))
+    return IntegerVector(low, high)
+
+
+def divide(emit, left, right, *, floor):
+    if not isinstance(left, IntegerValue) and not isinstance(right, IntegerValue):
+        name = "floordiv" if floor else "truncdiv"
+        raise NotImplementedError(f"TileLang SIMD requires integers for ops.{name}")
+
+    scalar = right.value if isinstance(right, IntegerLiteral) else None
+    if scalar == 0 or (floor and scalar is None):
+        raise NotImplementedError(
+            "TileLang requires native division for a possible zero divisor"
+        )
+    if scalar is not None and scalar > 0 and scalar.bit_count() == 1:
+        # Arithmetic shift rounds down. Bias negatives before shifting to truncate.
+        if scalar == 1:
+            return left
+        if not floor:
+            neg = compare(emit, "lt", left, 0)
+            bias = binary(emit, "vsel", IntegerLiteral(scalar - 1, right.dtype), 0, neg)
+            left = binary(emit, "vadd", left, bias)
+        return shift(
+            emit,
+            "vshr",
+            left,
+            IntegerLiteral(scalar.bit_length() - 1, right.dtype),
+        )
+
+    a, b = _operands(emit, left, right)
+    if a.high is not None:
+        raise NotImplementedError(
+            "TileLang SIMD requires a power of two for int64 division"
+        )
+    quotient = emit("T.simd.vdiv", a.low, b.low, "mask")
+    if floor:
+        # For unlike signs, subtract one iff division left a remainder.
+        product = emit("T.simd.vmul", quotient, b.low, "mask")
+        sign = 'op="lt"' if scalar > 0 else 'op="gt"'
+        neg = emit("T.simd.vcmps", a.low, "0", "mask", sign, predicate=True)
+        adjust = emit("T.simd.vcmp", product, a.low, neg, 'op="ne"', predicate=True)
+        one = emit("T.simd.vdup", "1", '"int32"', adjust)
+        quotient = emit("T.simd.vsub", quotient, one, "mask")
+    elif scalar is None:
+        # ascend and pto vdiv disagree on zero. NPU TruncateDiv returns -1.
+        zero = emit("T.simd.vcmps", b.low, "0", "mask", 'op="eq"', predicate=True)
+        quotient = emit("T.simd.vsel", _word(emit, -1), quotient, zero)
+    return IntegerVector(quotient)
+
+
 def compare(emit, op, left, right):
     a, b = _operands(emit, left, right)
 
