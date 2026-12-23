@@ -4,15 +4,21 @@ import math
 from collections import defaultdict
 
 from .formatting import LABELS, fmt, op_name
-from .metrics import summary
+from .metrics import UNITS, summary
 
 BACKENDS = {**LABELS, "ascend": "TileLang Ascend", "pto": "TileLang PTO"}
-PIPES = (
-    ("aic_mac",),
-    ("aic_mte2", "aiv_mte2"),
-    ("aic_mte3", "aiv_mte3"),
-    ("aiv_vec",),
-)
+
+
+def pipe_columns():
+    """Keep the detailed report's units, combining same-name pipes across cores."""
+    columns = {}
+    for core, units in UNITS.items():
+        for unit in units:
+            columns.setdefault(unit.upper(), []).append(f"{core}_{unit}")
+    return columns
+
+
+PIPES = pipe_columns()
 
 
 def pipe_time(pipeline, keys):
@@ -33,7 +39,7 @@ def row(backend, name, result, speedup):
     if result is None:
         cells.extend(["N/A"] * len(PIPES))
     else:
-        cells.extend(pipe_time(result["pipeline"], keys) for keys in PIPES)
+        cells.extend(pipe_time(result["pipeline"], keys) for keys in PIPES.values())
     return "| " + " | ".join(cells) + " |"
 
 
@@ -73,8 +79,9 @@ def group_table(index, group, nodes, runs):
     yield ""
     yield f"### 第 {index:02} 组 · {' + '.join(map(op_name, ops))}"
     yield ""
-    yield "| 后端 | 算子 | kernel(μs) | 加速比 | MAC(μs) | MTE2(μs) | MTE3(μs) | VEC(μs) |"
-    yield "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |"
+    headings = " | ".join(f"{name}(μs)" for name in PIPES)
+    yield f"| 后端 | 算子 | kernel(μs) | 加速比 | {headings} |"
+    yield "| --- | --- | ---: | ---: |" + " ---: |" * len(PIPES)
 
     for backend in BACKENDS:
         if backend in results and runs[backend]["status"] != "error":
