@@ -6,7 +6,7 @@
 | --- | --- |
 | [minimal_add](../../examples/minimal_add.py) | 1024、1025 和 1,048,576 个元素的向量加法 |
 | [pointwise](../../examples/pointwise.py) | 广播与 ReLU、SiLU、QuickGELU、掩码平方根，以及展平后缩放的单输出和双输出版本 |
-| [typed_pointwise](../../examples/typed_pointwise.py) | int32 移位和整除后用掩码选择 expm1 结果，以及 int64 索引生成、gather、常量填充与 GELU 的组合 |
+| [mixed_type](../../examples/mixed_type.py) | int32 移位和整除后用掩码选择 expm1 结果，以及 int64 索引生成、gather、常量填充与 GELU 的组合 |
 | [rowwise](../../examples/rowwise.py) | 按行求和、最小值、分组绝对值最大值、RMSNorm、LayerNorm、softmax、log_softmax，以及同时返回最大值和分母的 32,769 列 softmax |
 | [transpose](../../examples/transpose.py) | BF16 三维张量转置、转置后合并注意力头 |
 | [horizontal_fusion](../../examples/horizontal_fusion.py) | 共享输入的逐元素分支、多路行归约、逐元素与行归约混合分支 |

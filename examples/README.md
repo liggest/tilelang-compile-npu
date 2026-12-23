@@ -32,11 +32,11 @@ python examples/pointwise.py --op flatten-only --width 129 --target ascend
 
 ## 整数、掩码与间接读取
 
-[typed_pointwise.py](typed_pointwise.py) 包含两个示例。`unpack_scores` 从 int32 数据中移位提取字段，整除得到分组，再用布尔条件选择浮点 `expm1` 结果。`gather_gelu` 用 int64 列号和输入生成索引，按行读取并填充两侧，最后执行默认 GELU。两个示例都使用非对齐的行宽，便于检查尾块。
+[mixed_type.py](mixed_type.py) 包含两个示例。`unpack_scores` 从 int32 数据中移位提取字段，整除得到分组，再用布尔条件选择浮点 `expm1` 结果。`gather_gelu` 用 int64 列号和输入生成索引，按行读取并填充两侧，最后执行默认 GELU。两个示例都使用非对齐的行宽，便于检查尾块。
 
 ```bash
-python examples/typed_pointwise.py --target ascend
-python examples/typed_pointwise.py --target pto
+python examples/mixed_type.py --target ascend
+python examples/mixed_type.py --target pto
 ```
 
 ## 按行计算

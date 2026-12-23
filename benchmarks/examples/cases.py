@@ -171,10 +171,10 @@ SUITE = Suite(
             "examples.pointwise:masked_sqrt", masked_sqrt_inputs, FP32_TOLERANCE
         ),
         "unpack-scores": Case(
-            "examples.typed_pointwise:unpack_scores", unpack_inputs, FP32_TOLERANCE
+            "examples.mixed_type:unpack_scores", unpack_inputs, FP32_TOLERANCE
         ),
         "gather-gelu": Case(
-            "examples.typed_pointwise:gather_gelu", gather_inputs, FP32_TOLERANCE
+            "examples.mixed_type:gather_gelu", gather_inputs, FP32_TOLERANCE
         ),
         "flatten": Case(
             "examples.pointwise:flatten_with_features",

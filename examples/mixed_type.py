@@ -1,6 +1,6 @@
 """Run mixed integer and floating-point expressions on NPU.
 
-Run: python examples/typed_pointwise.py --target ascend
+Run: python examples/mixed_type.py --target ascend
 """
 
 import argparse
