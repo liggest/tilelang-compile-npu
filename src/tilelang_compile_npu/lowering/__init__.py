@@ -6,6 +6,7 @@ from .embedding_bag import register_embedding_bag_lowering
 from .indexing import register_index_lowerings
 from .layer_norm import register_layer_norm_precision
 from .matmul import register_matmul_lowerings
+from .reads import register_read_lowerings
 from .vector import register_vector_lowerings
 
 
@@ -14,6 +15,7 @@ def register_lowerings():
     register_concat_lowering()
     register_embedding_bag_lowering()
     register_index_lowerings()
+    register_read_lowerings()
     register_matmul_lowerings()
     register_layer_norm_precision()
     register_vector_lowerings()
