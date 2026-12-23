@@ -341,6 +341,40 @@ def test_custom_op_case_uses_the_aclgraph_example():
     )
 
 
+def test_classification_trains_reproducibly_inside_inference_mode():
+    state = torch.random.get_rng_state()
+    cases = load_cases(select_suites(("classification",), discover_suites()))
+    case = cases["classification/mlp-b256"]
+    from benchmarks.classification.cases import sample_data
+
+    def build():
+        return case.build(generator=torch.Generator().manual_seed(42), device="cpu")
+
+    threads = torch.get_num_threads()
+    try:
+        torch.set_num_threads(1)
+        with torch.inference_mode():
+            model, (batch,) = build()
+            repeat, (other,) = build()
+            logits = model(batch)
+            torch.testing.assert_close(logits, repeat(other), rtol=0, atol=0)
+        _, (expected, labels) = sample_data(torch.Generator().manual_seed(42))
+        (fresh,) = case.make_inputs(
+            generator=torch.Generator().manual_seed(43), device="cpu"
+        )
+    finally:
+        torch.set_num_threads(threads)
+
+    assert torch.equal(state, torch.random.get_rng_state())
+    assert not model.training
+    assert sum(p.numel() for p in model.parameters()) == 17616
+    assert batch.shape == (256, 64) and batch.dtype == torch.float32
+    assert logits.shape == (256, 16)
+    assert torch.equal(batch, expected) and torch.equal(batch, other)
+    assert (logits.argmax(1) == labels).float().mean() > 0.95
+    assert not torch.equal(batch, fresh)
+
+
 def test_dlrm_cases_share_reproducible_inputs_and_preserve_cpu_rng():
     state = torch.random.get_rng_state()
     cases = load_cases(select_suites(("dlrm",), discover_suites()))
