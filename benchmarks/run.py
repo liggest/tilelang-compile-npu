@@ -172,7 +172,12 @@ def render_report(report, *, include_artifacts=True):
     if errors:
         lines.extend(["", "## Errors", "", *errors])
     if report.get("op_analysis"):
-        lines.extend(["", "[Operator groups and pipeline timings](op_analysis.md)"])
+        lines.extend(
+            [
+                "",
+                "[Operator tables](op_table.md) · [Operator groups and pipeline timings](op_analysis.md)",
+            ]
+        )
     if include_artifacts:
         lines.extend(["", "[Raw results and environment](report.json)"])
     return "\n".join(lines) + "\n"
@@ -340,8 +345,9 @@ def main(argv=None):
     )
     parser.add_argument(
         "--op-analysis",
+        "--op-table",
         action="store_true",
-        help="Collect marked profiles and compare operator groups and pipeline timings",
+        help="Collect marked profiles and write op_analysis.md and op_table.md",
     )
     parser.add_argument(
         "--aclgraph",
@@ -401,7 +407,7 @@ def main(argv=None):
             parser.error(f"--output-dir is not a directory: {args.output_dir}")
         reserved = ["workers", "artifacts", "report.md", "report.json"]
         if args.op_analysis:
-            reserved.extend(["op_analysis.md", "op_analysis.json"])
+            reserved.extend(["op_analysis.md", "op_analysis.json", "op_table.md"])
         for name in reserved:
             if (args.output_dir / name).exists() or (
                 args.output_dir / name

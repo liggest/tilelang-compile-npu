@@ -8,15 +8,9 @@ from pathlib import Path
 from benchmarks.run import write_json
 
 from .correlate import load_profile
+from .formatting import LABELS, fmt, op_name
 from .metrics import UNITS, compare
-
-LABELS = {
-    "eager": "Eager",
-    "npugraph_ex": "npugraph_ex",
-    "triton": "Triton",
-    "ascend": "Ascend",
-    "pto": "PTO",
-}
+from .table import render_table
 
 
 def analyze(directory):
@@ -37,6 +31,7 @@ def analyze(directory):
         data["totals"] = totals(report, case, runs)
     write_json(directory / "op_analysis.json", analysis)
     (directory / "op_analysis.md").write_text(render(analysis), encoding="utf-8")
+    (directory / "op_table.md").write_text(render_table(analysis), encoding="utf-8")
     for case, data in analysis["cases"].items():
         for backend, run in data["runs"].items():
             if run.get("sequence", {}).get("matches") is False:
@@ -50,13 +45,8 @@ def analyze(directory):
                     flush=True,
                 )
     print(f"Operator analysis saved in {directory / 'op_analysis.md'}", flush=True)
+    print(f"Operator tables saved in {directory / 'op_table.md'}", flush=True)
     return analysis
-
-
-def fmt(value, *, delta=False):
-    if value is None:
-        return "N/A"
-    return f"{value:+.3f}" if delta and abs(value) >= 0.0005 else f"{value:z.3f}"
 
 
 def pipe_table(results, core, units):
@@ -207,17 +197,8 @@ def coverage_table(case, data, *, include_artifacts):
     return lines
 
 
-OP_NAMES = {
-    "linear": "Linear",
-    "sigmoid": "Sigmoid",
-    "relu": "ReLU",
-    "embedding_bag": "EmbeddingBag",
-}
-
-
 def source_description(node):
-    name = OP_NAMES.get(node["target"], node["target"])
-    parts = [f"- {name}"]
+    parts = [f"- {op_name(node)}"]
     if node["modules"]:
         parts.append(f"模块 `{node['modules'][-1]}`")
     parts.append(f"FX 节点 `{node['id']}`")
@@ -236,7 +217,7 @@ def source_description(node):
 def group_tables(index, group, nodes, runs):
     results = group["backends"]
     ops = [nodes[s] for s in group["sources"]]
-    title = " + ".join(OP_NAMES.get(n["target"], n["target"]) for n in ops)
+    title = " + ".join(map(op_name, ops))
     lines = [
         "",
         f"### Group {index:02} · {title}",

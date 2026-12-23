@@ -7,7 +7,8 @@ import pytest
 
 from benchmarks.op_analysis.correlate import correlate, ns
 from benchmarks.op_analysis.metrics import compare, pipeline
-from benchmarks.op_analysis.report import analyze, render
+from benchmarks.op_analysis.report import analyze, render, totals
+from benchmarks.op_analysis.table import pipe_time, render_table
 from benchmarks.run import main, render_report
 
 
@@ -98,6 +99,7 @@ def test_pipeline_uses_time_columns_and_keeps_missing_distinct_from_zero():
                 "aic_total_cycles": "100",
                 "aiv_total_cycles": "20",
                 "aic_mac_time(us)": "0.4",
+                "aic_mte2_time(us)": "0.2",
                 "aiv_vec_time(us)": "0",
                 "aiv_mte2_time(us)": "1",
             },
@@ -111,6 +113,8 @@ def test_pipeline_uses_time_columns_and_keeps_missing_distinct_from_zero():
     assert result["aic_mac"] == {"applicable": 1, "measured": 1, "us": 0.2}
     assert result["aiv_vec"]["us"] == 0
     assert result["aiv_mte2"] == {"applicable": 2, "measured": 1, "us": None}
+    assert pipe_time(result, ("aiv_vec",)) == "0.000"
+    assert pipe_time(result, ("aic_mte2", "aiv_mte2")) == "N/A"
     tasks[0]["pmu"]["aiv_total_cycles"] = "0"
     assert pipeline(tasks[:1], 1)["aiv_vec"]["applicable"] == 0
     tasks[0]["pmu"]["aic_total_cycles"] = "0"
@@ -164,6 +168,61 @@ def test_transitive_groups_count_split_and_shared_tasks_once():
     assert len(eager["task_ids"]) == len(set(eager["task_ids"])) == 8
     assert runs["eager"]["sites"]["a"]["us"] == 3
     assert runs["pto"]["sites"]["bc"]["sources"] == ["b", "c"]
+
+
+def test_operator_table_uses_kernel_names_and_subtotals_for_multirow_backends():
+    runs = {
+        "eager": run_data({"a": [2, 1], "b": [3], "c": [], "d": []}),
+        "triton": run_data({"a": [1], "ab": [2]}),
+        "ascend": run_data({"ab": [1, 2]}),
+        "pto": run_data({"ab": [4]}),
+    }
+    report = {"profile_calls": 2, "runs": {}}
+    for backend, run in runs.items():
+        run["timing_valid"] = True
+        regular = {"task_count": 12, "sum_per_call_us": 99}
+        report["runs"][backend] = {"cases": {"test": {"kernel": regular}}}
+        for task in run["tasks"]:
+            if backend == "eager":
+                task["name"] = {"a": "aclnnMm_MatMul", "b": "aclnnRelu_Relu"}[
+                    task["site"]
+                ]
+            elif backend == "ascend":
+                task["name"] = "tl_first" if task["duration_us"] == 1 else "tl_second"
+            if task["site"] == "a" or backend == "pto":
+                task["core"] = "MIX_AIC" if backend == "pto" else "AI_CORE"
+                task["pmu"].update(
+                    {
+                        "aic_mac_time(us)": "0.5",
+                        "aic_mte2_time(us)": "0.1",
+                        "aic_mte3_time(us)": "0.2",
+                    }
+                )
+            task["pmu"]["aiv_mte2_time(us)"] = "0.3"
+            task["pmu"]["aiv_mte3_time(us)"] = "0.4"
+    data = compare(runs)
+    data["totals"] = totals(report, "test", runs)
+    table = render_table({"cases": {"test": data}})
+    assert "| 后端 | 算子个数 | kernel 总耗时 (μs) | 加速比 |" in table
+    assert (
+        "| 后端 | 算子 | kernel(μs) | 加速比 | MAC(μs) | MTE2(μs) | MTE3(μs) | VEC(μs) |"
+        in table
+    )
+    assert "| Eager | 3 | 6.000 | 1.00x |" in table and "99.000" not in table
+    assert "| Triton | 2 | 3.000 | 2.00x |" in table
+    assert table.count("### ") == 1
+    assert table.splitlines()[-10:] == [
+        "| Eager | `aclnnMm_MatMul` × 2 | 3.000 |  | 1.000 | 0.200 | 0.400 | — |",
+        "| Eager | `aclnnRelu_Relu` | 3.000 |  | — | 0.300 | 0.400 | 1.500 |",
+        "| Eager | 单算子汇总 | 6.000 | 1.00x | 1.000 | 0.500 | 0.800 | 1.500 |",
+        "| Triton | `same` | 1.000 |  | 0.500 | 0.100 | 0.200 | — |",
+        "| Triton | `same` | 2.000 |  | — | 0.300 | 0.400 | 1.000 |",
+        "| Triton | Triton 汇总 | 3.000 | 2.00x | 0.500 | 0.400 | 0.600 | 1.000 |",
+        "| TileLang Ascend | `tl_first` | 1.000 |  | — | 0.300 | 0.400 | 0.500 |",
+        "| TileLang Ascend | `tl_second` | 2.000 |  | — | 0.300 | 0.400 | 1.000 |",
+        "| TileLang Ascend | TileLang Ascend 汇总 | 3.000 | 2.00x | — | 0.600 | 0.800 | 1.500 |",
+        "| TileLang PTO | `same` | 4.000 | 1.50x | 0.500 | 0.400 | 0.600 | 2.000 |",
+    ]
 
 
 def test_partial_mapping_conserves_time_and_does_not_invent_speedups():
@@ -275,6 +334,10 @@ def test_graph_analysis_links_recording_to_replays_and_separates_input_copy(tmp_
     assert result["groups"][0]["backends"]["pto"]["us"] == 2
     assert "graph_capture" in run["tasks"][1]["evidence"]
     assert "图输入拷贝" in (tmp_path / "op_analysis.md").read_text()
+    table = (tmp_path / "op_table.md").read_text()
+    assert "图输入拷贝 1.000 μs 仅计入总表" in table
+    assert "| TileLang PTO | 2 | 3.000 | 2.00x |" in table
+    assert "| TileLang PTO | `same` | 2.000 | 3.00x |" in table
 
     trace[-1]["args"]["connection_id"] = 404
     (path / "trace_view.json").write_text(json.dumps(trace))
@@ -293,7 +356,12 @@ def test_offline_cli_no_torch_or_npu_and_deterministic_replay(tmp_path):
     rendered = (tmp_path / "op_analysis.md").read_text()
     assert "加速比" in rendered and "| 2.000 | -4.000 | 3.00× |" in rendered
     saved = (tmp_path / "op_analysis.json").read_bytes()
+    table = (tmp_path / "op_table.md").read_text()
+    assert "单算子汇总" not in table
+    assert "| Eager | `same` | 6.000 | 1.00x |" in table
+    assert render_table(json.loads(saved)) == table
     analyze(tmp_path)
+    assert (tmp_path / "op_table.md").read_text() == table
     assert (tmp_path / "op_analysis.json").read_bytes() == saved
     assert (tmp_path / "report.json").read_bytes() == before
 
@@ -330,6 +398,9 @@ def test_compiled_sequence_mismatch_keeps_diagnostic_timings_separate(tmp_path):
     rendered = (tmp_path / "op_analysis.md").read_text()
     assert "| PTO | 2 | 8.000 | 0.75× | 1 | 2.000 | 3.00× | **不一致**" in rendered
     assert "无法解释主报告" in rendered and "`old`" in rendered
+    table = (tmp_path / "op_table.md").read_text()
+    assert "| TileLang PTO | 1 | 2.000 |" in table
+    assert "诊断与常规任务序列不一致" in table
     regular.write_text(f"{header}\n{row}\n{row}\n")
     case = analyze(tmp_path)["cases"]["suite/case"]
     assert case["runs"]["pto"]["sequence"] == {"matches": False, "index": 1}
@@ -373,6 +444,10 @@ def test_offline_partial_export_retains_available_measurements(tmp_path):
     assert result["pipeline"]["aiv_mte2"]["us"] == 0.5
     assert data["runs"]["pto"]["status"] == "partial"
     assert "0/1 applicable" in (tmp_path / "op_analysis.md").read_text()
+    assert (
+        "| 2.000 | 3.00x | — | 0.500 | 0.100 | N/A |"
+        in (tmp_path / "op_table.md").read_text()
+    )
     (path / "trace_view.json").unlink()
     data = analyze(tmp_path)["cases"]["suite/case"]
     assert data["runs"]["pto"]["coverage"]["unmatched_us"] == 2
@@ -387,6 +462,9 @@ def test_offline_partial_export_retains_available_measurements(tmp_path):
         analyze(tmp_path)["cases"]["suite/case"]["runs"]["pto"]["errors"][0]
         == "compiler failed"
     )
+    table = (tmp_path / "op_table.md").read_text()
+    assert "| TileLang PTO | N/A | N/A | N/A |" in table
+    assert "TileLang PTO 诊断失败" in table
 
 
 def test_both_workers_bypass_persisted_graphs(tmp_path, monkeypatch):
@@ -511,8 +589,9 @@ def test_case_options_reach_both_inductor_compilers(monkeypatch, backend, aclgra
             assert diagnostic[0]["tilelang_options"]["target"] == backend
 
 
+@pytest.mark.parametrize("flag", ["--op-analysis", "--op-table"])
 def test_regular_results_are_saved_before_diagnostics_even_on_worker_crash(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, flag
 ):
     monkeypatch.setattr("benchmarks.run.shutil.which", lambda _: "/bin/msprof")
     monkeypatch.setattr("benchmarks.run.BACKENDS", {"eager": "Eager"})
@@ -546,13 +625,15 @@ def test_regular_results_are_saved_before_diagnostics_even_on_worker_crash(
                 "add_relu_n1024",
                 "--output-dir",
                 str(tmp_path),
-                "--op-analysis",
+                flag,
             ]
         )
         == 0
     )
     assert "3.000" in (tmp_path / "report.md").read_text()
     assert "op_analysis.md" in (tmp_path / "report.md").read_text()
+    assert "(op_table.md)" in (tmp_path / "report.md").read_text()
+    assert "| Eager | N/A | N/A |" in (tmp_path / "op_table.md").read_text()
     assert "exited with code -9" in (tmp_path / "op_analysis.md").read_text()
     report = json.loads((tmp_path / "report.json").read_text())
     static = render_report(report, include_artifacts=False)
@@ -566,6 +647,10 @@ def test_eager_sequence_and_graph_mismatches_block_comparison(tmp_path):
     case = analyze(tmp_path)["cases"]["suite/case"]
     assert "sequences differ" in case["runs"]["eager"]["errors"][0]
     assert "speedup" not in case["groups"][0]["backends"]["pto"]
+    assert (
+        "| TileLang PTO | `same` | 2.000 | N/A |"
+        in (tmp_path / "op_table.md").read_text()
+    )
     meta = path / "compile_metadata.json"
     data = json.loads(meta.read_text())
     data["nodes"][0]["modules"] = ["other.layer"]
@@ -635,13 +720,16 @@ def test_grouped_embedding_bag_provenance_only_includes_live_tables():
     assert not info["unknown_origins"]
 
 
-def test_ordinary_runs_cannot_be_analyzed_or_overwritten(tmp_path, monkeypatch):
+@pytest.mark.parametrize("filename", ["op_analysis.json", "op_table.md"])
+def test_ordinary_runs_cannot_be_analyzed_or_overwritten(
+    tmp_path, monkeypatch, filename
+):
     (tmp_path / "report.json").write_text("{}")
     with pytest.raises(ValueError, match="--op-analysis"):
         analyze(tmp_path)
     output = tmp_path / "custom"
     output.mkdir()
-    (output / "op_analysis.json").write_text("previous")
+    (output / filename).write_text("previous")
     monkeypatch.setattr("benchmarks.run.shutil.which", lambda _: "/bin/msprof")
     with pytest.raises(SystemExit, match="2"):
         main(
@@ -655,4 +743,4 @@ def test_ordinary_runs_cannot_be_analyzed_or_overwritten(tmp_path, monkeypatch):
                 str(output),
             ]
         )
-    assert (output / "op_analysis.json").read_text() == "previous"
+    assert (output / filename).read_text() == "previous"
