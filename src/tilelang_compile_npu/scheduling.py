@@ -10,6 +10,7 @@ from torch.utils._ordered_set import OrderedSet
 
 from .candidate import candidate_group, candidate_source
 from .codegen import fusion
+from .codegen.index_map import IndexMapKernel
 from .codegen.indexing import INTEGER_DTYPES
 from .codegen.integer import IntegerKernel
 from .codegen.kernel import TileLangKernel
@@ -186,7 +187,10 @@ class TileLangScheduling(BaseScheduling):
                 force_serial=force_serial or tuple(nodes) in self._serial_rows,
                 **options,
             )
-        if group.get_nodes()[0].node.get_dtype() in INTEGER_DTYPES:
+        nodes = group.get_nodes()
+        if len(nodes) == 1 and IndexMapKernel.accepts(nodes[0]):
+            return IndexMapKernel(group, max_blocks=cores)
+        if nodes[0].node.get_dtype() in INTEGER_DTYPES:
             return IntegerKernel(
                 group,
                 max_blocks=cores,

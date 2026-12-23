@@ -37,6 +37,8 @@ class Value:
 class IntegerKernel(DefaultHandler):
     """An integer lane owns one output element, including fused local results."""
 
+    dtypes = INTEGER_DTYPES
+
     def __init__(self, group, *, max_blocks, eliminated_buffers=()):
         self.group = group
         self.max_blocks = max_blocks
@@ -71,7 +73,7 @@ class IntegerKernel(DefaultHandler):
 
     def _access(self, name, index):
         return plan_access(
-            V.graph, name, index, self.index, self.output_shape, dtypes=INTEGER_DTYPES
+            V.graph, name, index, self.index, self.output_shape, dtypes=self.dtypes
         )
 
     def load(self, name, index):
@@ -248,7 +250,7 @@ class IntegerKernel(DefaultHandler):
         if not V.graph.is_inference:
             raise NotImplementedError("TileLang supports inference graphs only")
         nodes = self.group.get_nodes()
-        self.output_shape = static_shape(nodes[0].node, dtypes=INTEGER_DTYPES)
+        self.output_shape = static_shape(nodes[0].node, dtypes=self.dtypes)
         self.numel = prod(self.output_shape)
         if self.numel:
             tiles = ceildiv(self.numel, _THREADS)
@@ -264,8 +266,6 @@ class IntegerKernel(DefaultHandler):
                 if (
                     reductions
                     or prod(sizes) != self.numel
-                    or body.subblocks
-                    or body.indirect_var_ranges
                     or node.has_aliasing_or_mutation()
                     or not isinstance(
                         node.node.get_layout(), (ir.FixedLayout, ir.FlexibleLayout)
@@ -290,7 +290,7 @@ class IntegerKernel(DefaultHandler):
             for arg, name in zip(argdefs, self.call_args, strict=True)
         ]
         parameters = ", ".join(
-            f'{arg}: T.Tensor({access.shape}, "{INTEGER_DTYPES[access.dtype]}")'
+            f'{arg}: T.Tensor({access.shape}, "{self.dtypes[access.dtype]}")'
             for arg, access in bindings
         )
         source = IndentedBuffer()
