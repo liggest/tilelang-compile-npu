@@ -25,6 +25,23 @@ def masked_sqrt_inputs(*, generator, device):
     return x.to(device), enabled.to(device)
 
 
+def unpack_inputs(*, generator, device):
+    import torch
+
+    shape = (256, 1021)
+    packed = torch.randint(256, shape, dtype=torch.int32, generator=generator)
+    scores = torch.randn(shape, generator=generator) / 16
+    return packed.to(device), scores.to(device)
+
+
+def gather_inputs(*, generator, device):
+    import torch
+
+    x = torch.randn((256, 67), generator=generator)
+    bits = torch.randint(-100, 100, (256, 1021), generator=generator)
+    return x.to(device), bits.to(device)
+
+
 def binary_fraction_inputs(*shapes):
     # Match the examples and keep sums exact across different reduction orders.
     def make_inputs(*, generator, device):
@@ -152,6 +169,12 @@ SUITE = Suite(
         ),
         "masked-sqrt": Case(
             "examples.pointwise:masked_sqrt", masked_sqrt_inputs, FP32_TOLERANCE
+        ),
+        "unpack-scores": Case(
+            "examples.typed_pointwise:unpack_scores", unpack_inputs, FP32_TOLERANCE
+        ),
+        "gather-gelu": Case(
+            "examples.typed_pointwise:gather_gelu", gather_inputs, FP32_TOLERANCE
         ),
         "flatten": Case(
             "examples.pointwise:flatten_with_features",

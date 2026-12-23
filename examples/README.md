@@ -30,6 +30,15 @@ python examples/pointwise.py --op flatten-only --width 129 --target ascend
 
 `--width` 为正整数。所有逐元素示例均可通过 `--dtype float32|float16|bfloat16` 指定浮点输入类型，布尔掩码保持不变。低精度时保留逐算子舍入，与 NPU eager 对照。
 
+## 整数、掩码与间接读取
+
+[typed_pointwise.py](typed_pointwise.py) 包含两个示例。`unpack_scores` 从 int32 数据中移位提取字段，整除得到分组，再用布尔条件选择浮点 `expm1` 结果。`gather_gelu` 用 int64 列号和输入生成索引，按行读取并填充两侧，最后执行默认 GELU。两个示例都使用非对齐的行宽，便于检查尾块。
+
+```bash
+python examples/typed_pointwise.py --target ascend
+python examples/typed_pointwise.py --target pto
+```
+
 ## 按行计算
 
 [rowwise.py](rowwise.py) 将输入的最后一维视为一行，各行独立计算。`sum` 和 `amin` 分别求每行的和与最小值，`rmsnorm`、`layer-norm`、`softmax` 和 `log-softmax` 保留每行的长度。`softmax-stats` 还会返回每行的最大值和归一化分母。
