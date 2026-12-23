@@ -1,92 +1,220 @@
-"""SIMT reads with one checked source coordinate per output element."""
+"""Stage only runtime-addressed loads in SIMT, leaving their users in SIMD."""
 
+from dataclasses import dataclass
 from math import prod
 
-from torch._inductor.utils import IndentedBuffer, ceildiv
+import sympy
+import torch
+from torch._inductor.ops_handler import WrapperHandler
+from torch._inductor.virtualized import V
+from torch.utils._sympy.functions import FloorDiv, ModularIndexing
+from torch.utils._sympy.printers import PythonPrinter
+from torch.utils._sympy.value_ranges import ValueRanges, bound_sympy
+
+from .indexing import FLOAT_DTYPES, INTEGER_DTYPES, Access, plan_access, static_shape
 
 
-def _coordinates(shape, lane):
-    return [
-        f"({lane} // {prod(shape[axis + 1 :])}) % {size}"
-        for axis, size in enumerate(shape)
-    ]
+@dataclass(frozen=True)
+class _Coordinate:
+    expr: str
+    dtype: torch.dtype
 
 
-def read_source(
-    shape,
-    output,
-    dtype,
-    max_blocks,
-    *,
-    axis=None,
-    index_dtype=None,
-    offsets=(),
-    fill=0.0,
-):
-    """Translate dense output coordinates to a padded or indirectly indexed input."""
-    threads = 128
-    count = prod(output)
-    tiles = ceildiv(count, threads)
-    blocks = min(max_blocks, tiles)
-    args = [f'X: T.Tensor({shape}, "{dtype}")']
-    if axis is not None:
-        args.append(f'I: T.Tensor({output}, "{index_dtype}")')
-    args.append(f'Y: T.Tensor({output}, "{dtype}")')
-    source = IndentedBuffer()
-    source.splice(f"""
-        import tilelang.ascend.language as T
+@dataclass(frozen=True)
+class _Index:
+    expr: str
+    size: int
+    check: bool
+    wrap_neg: bool
 
-        @T.prim_func
-        def main({", ".join(args)}):
-            with T.Kernel({blocks}) as block:
-                for tile in T.serial({ceildiv(tiles, blocks)}):
-                    with T.SimtVF(threads={threads}):
-                        for thread in T.Parallel({threads}):
-                            lane = (tile * {blocks} + block) * {threads} + thread
-                            if lane < {count}:
-    """)
-    with source.indent(6):
-        coords = []
-        for i, expr in enumerate(_coordinates(output, "lane")):
-            source.writeline(f"d{i} = {expr}")
-            coords.append(f"d{i}")
-        dst = ", ".join(coords)
-        if axis is not None:
-            # Check in the original index dtype before narrowing to an address.
-            source.writeline(f"idx = I[{dst}]")
-            valid = f"0 <= idx and idx < {shape[axis]}"
-            coords[axis] = 'T.Cast("int32", idx)'
-        else:
-            checks = []
-            for i, offset in enumerate(offsets):
-                if offset:
-                    coords[i] = f"d{i} - ({offset})"
-                if offset > 0:
-                    checks.append(f"d{i} >= {offset}")
-                if output[i] > shape[i] + offset:
-                    checks.append(f"d{i} < {shape[i] + offset}")
-            valid = " and ".join(checks)
-        read = f"Y[{dst}] = X[{', '.join(coords)}]"
-        if valid:
-            source.writeline(f"if {valid}:")
-            with source.indent():
-                source.writeline(read)
-            # Leave no uninitialized lanes even before a failed gather is reported.
-            source.writeline("else:")
-            with source.indent():
-                source.writeline(f'Y[{dst}] = T.Cast("{dtype}", {fill!r})')
-        else:
-            source.writeline(read)
-    if axis is not None:
-        # PTO cannot lower traps inside a SIMT VF. Guard the load above too,
-        # independently of this check, so a bad index can never escape into GM.
-        check = ", ".join(_coordinates(output, "pos"))
-        with source.indent(2):
-            source.splice(f"""
-                for group in T.serial({ceildiv(count, blocks)}):
-                    pos = group * {blocks} + block
-                    if pos < {count}:
-                        idx = I[{check}]
-                        T.device_assert({valid}, no_stack_info=True)
-            """)
-    return source.getvalue()
+
+@dataclass(frozen=True, kw_only=True)
+class IndirectAccess(Access):
+    address: str
+    indices: tuple[tuple[str, _Index], ...]
+
+    @property
+    def checked(self):
+        return any(idx.check for _, idx in self.indices)
+
+    def render(self, loads, flat, tile, tile_size):
+        """Stage a tile in UB, guarding every GM read before narrowing indices."""
+        invalid = f"{tile}_invalid"
+        if self.checked:
+            loads.writeline(f"{invalid}[0] = 0")
+        loads.writeline(f"with T.SimtVF(threads={tile_size}):")
+        with loads.indent():
+            loads.writeline(f"for local in T.Parallel({tile_size}):")
+            with loads.indent():
+                loads.writeline(
+                    f'{tile}[local] = T.Cast("{FLOAT_DTYPES[self.dtype]}", 0.0)'
+                )
+                loads.writeline("if local < valid:")
+                with loads.indent():
+                    loads.writeline("lane = base + local")
+                    checks, checked, coords = [], [], []
+                    for name, idx in self.indices:
+                        raw = f"raw_{name}"
+                        loads.writeline(f"{raw} = {idx.expr}")
+                        if idx.wrap_neg:
+                            loads.writeline(
+                                f"{raw}_adj = T.if_then_else({raw} < 0, {raw} + {idx.size}, {raw})"
+                            )
+                            raw += "_adj"
+                        coords.append((name, raw))
+                        checks.append(f"0 <= {raw} and {raw} < {idx.size}")
+                        if idx.check:
+                            checked.append(checks[-1])
+                    loads.writeline(f"if {' and '.join(checks)}:")
+                    with loads.indent():
+                        for name, raw in coords:
+                            loads.writeline(f'{name} = T.Cast("int32", {raw})')
+                        loads.writeline(f"{tile}[local] = {flat}[{self.address}]")
+                    # Traps are only legal outside a SIMT VF in PTO. Invalid
+                    # lanes report through one per-tile flag, avoiding a second
+                    # serial scan of the index tensor.
+                    if checked:
+                        loads.writeline(
+                            "else:"
+                            if checked == checks
+                            else f"elif not ({' and '.join(checked)}):"
+                        )
+                        with loads.indent():
+                            loads.writeline(f"T.atomic_max({invalid}[0], 1)")
+        if self.checked:
+            loads.writeline(f"T.device_assert({invalid}[0] == 0, no_stack_info=True)")
+
+
+def _address(expr, lane, numel, count, indices):
+    """Prove that a flattened read stays in its input and fits int32."""
+    expr = sympy.sympify(expr)
+    ranges = {lane: ValueRanges(0, numel - 1)}
+    ranges.update(
+        {symbol: ValueRanges(0, idx.size - 1) for symbol, idx in indices.items()}
+    )
+    magnitude = 0
+    for term, coeff in expr.as_coefficients_dict().items():
+        if not coeff.is_Integer or not (
+            term == 1
+            or term in ranges
+            or (
+                isinstance(term, (FloorDiv, ModularIndexing))
+                and term.args[0] == lane
+                and all(v.is_Integer and 0 < v < 2**31 for v in term.args[1:])
+            )
+        ):
+            raise NotImplementedError("TileLang requires affine read coordinates")
+        magnitude += abs(coeff) * bound_sympy(term, ranges).upper
+    bounds = bound_sympy(expr, ranges)
+    if magnitude >= 2**31 or bounds.lower < 0 or bounds.upper >= count:
+        raise NotImplementedError("TileLang cannot prove indirect read bounds")
+    return PythonPrinter().doprint(
+        expr.subs(lane, sympy.Symbol("lane", integer=True, nonnegative=True))
+    )
+
+
+def _is_index_input(node):
+    """Keep values used by the pointwise expression on the SIMD path."""
+    return bool(node.users) and all(
+        (user.op == "call_module" and user.target.startswith("set_indirect"))
+        or (
+            user.op == "call_method"
+            and user.target in ("mul", "to_dtype")
+            and _is_index_input(user)
+        )
+        for user in node.users
+    )
+
+
+class IndirectReads(WrapperHandler):
+    """Keep index expressions scalar until an indirect load reaches a SIMD user."""
+
+    def __init__(self, kernel):
+        super().__init__(kernel.ops)
+        self.kernel = kernel
+        self.indices = {}
+        self.pending_checks = set()
+
+    def index_expr(self, expr, dtype):
+        if dtype != torch.float32 or not _is_index_input(V.interpreter.current_node):
+            return self._inner.index_expr(expr, dtype)
+        k = self.kernel
+        expr = _address(expr, k.index, k.numel, 2**31, {})
+        return _Coordinate(f'T.Cast("float32", {expr})', dtype)
+
+    def mul(self, a, b):
+        if isinstance(a, _Coordinate) and type(b) is float:
+            return _Coordinate(f"({a.expr} * {b!r})", a.dtype)
+        return self._inner.mul(a, b)
+
+    def to_dtype(self, x, dtype, src_dtype=None, use_compute_types=True):
+        if isinstance(x, _Coordinate) and dtype in INTEGER_DTYPES:
+            return _Coordinate(f'T.Cast("{INTEGER_DTYPES[dtype]}", {x.expr})', dtype)
+        return self._inner.to_dtype(x, dtype, src_dtype, use_compute_types)
+
+    def indirect_indexing(self, x, size, check=True, wrap_neg=True):
+        if (
+            not isinstance(x, _Coordinate)
+            or x.dtype not in INTEGER_DTYPES
+            or not isinstance(size, (int, sympy.Integer))
+            or not 0 < size < 2**31
+        ):
+            raise NotImplementedError(
+                "TileLang requires bounded integer read coordinates"
+            )
+        symbol = sympy.Symbol(
+            f"coord{len(self.indices)}", integer=True, nonnegative=True
+        )
+        self.indices[symbol] = _Index(x.expr, int(size), check, wrap_neg)
+        if check and size == 1:
+            # Inductor folds a singleton axis to address zero. The checked
+            # gather still has to reject indices other than zero.
+            self.pending_checks.add(symbol)
+        return symbol
+
+    def load(self, name, index):
+        k = self.kernel
+        index = sympy.sympify(index)
+        symbols = index.free_symbols | self.pending_checks
+        coords = {s: i for s, i in self.indices.items() if s in symbols}
+        if not coords:
+            # One index buffer can also occur in an unrelated SIMD expression.
+            if not _is_index_input(V.interpreter.current_node):
+                return self._inner.load(name, index)
+            access = plan_access(
+                V.graph, name, index, k.index, k.output_shape, dtypes=INTEGER_DTYPES
+            )
+            if name in k.values or access.kind not in ("dense", "scalar"):
+                raise NotImplementedError(
+                    "TileLang indirect indices must be dense inputs"
+                )
+            flat = k._buffer(name, access)
+            return _Coordinate(
+                f"{flat}[{'0' if access.kind == 'scalar' else 'lane'}]", access.dtype
+            )
+        self.pending_checks.clear()
+        buffer = V.graph.get_buffer(name)
+        shape = static_shape(buffer, dtypes=FLOAT_DTYPES)
+        if (
+            name in k.values
+            or V.graph.graph_input_storage_offsets.get(name, 0) != 0
+            or not 0 < max(prod(shape), k.numel) < 2**31
+        ):
+            raise NotImplementedError(
+                "TileLang requires bounded, zero-offset indirect inputs"
+            )
+        access = IndirectAccess(
+            "indirect",
+            shape,
+            prod(shape),
+            buffer.get_dtype(),
+            address=_address(index, k.index, k.numel, prod(shape), coords),
+            indices=tuple((str(s), i) for s, i in coords.items()),
+        )
+        key = name, access
+        if key not in k.loaded:
+            flat = k._buffer(name, access)
+            tile = f"{flat}_indirect{len(k.loaded)}_ub"
+            reg = self._inner.load_vector(f"{tile}[offset]", access.dtype)
+            k.loaded[key] = tile, reg
+        return k.loaded[key][1]

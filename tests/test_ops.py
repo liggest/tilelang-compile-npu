@@ -445,7 +445,7 @@ def test_constants_are_literals_until_an_operation_needs_a_register():
     assert_fp32_equal(actual, torch.full((64,), -6.0))
 
 
-@pytest.mark.parametrize("dtype", [torch.float64, torch.int64, torch.bool])
+@pytest.mark.parametrize("dtype", [torch.float64, torch.int16, torch.bool])
 def test_unsupported_constant_dtypes_are_rejected(dtype):
     with pytest.raises(NotImplementedError, match="constants"):
         OpsHarness().ops.constant(1, dtype)
@@ -457,7 +457,7 @@ def test_unsupported_constant_dtypes_are_rejected(dtype):
         ("sin", ("input",)),
         ("floordiv", ("input", "other")),
         ("to_dtype", ("input", torch.float64)),
-        ("to_dtype", ("input", torch.float32, torch.int32)),
+        ("to_dtype", ("input", torch.float32, torch.int16)),
         ("pow", ("input", "other")),
     ],
 )

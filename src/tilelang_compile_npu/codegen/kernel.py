@@ -12,11 +12,13 @@ from torch._inductor.utils import IndentedBuffer
 from torch._inductor.virtualized import V
 
 from .indexing import (
+    COLUMN,
     FLOAT_DTYPES,
     ROW,
     SCALE_GROUP_SIZE,
     SIMD_DTYPES,
     TILE_DTYPES,
+    _split_flat_index,
     dense_view,
     flat_view,
     loop_indices,
@@ -25,6 +27,7 @@ from .indexing import (
     static_shape,
     static_sizes,
 )
+from .integer import index_vector
 from .ops import TileLangOpsHandler
 from .pointwise_plan import (
     MAX_TILE_SIZE,
@@ -35,11 +38,12 @@ from .pointwise_plan import (
     plan_transpose,
     scalar_load,
 )
+from .reads import IndirectAccess, IndirectReads
 from .resources import LANES
 
 
 class TileLangKernel:
-    """One kernel owns its arguments, typed UB tiles and 64 FP32 compute lanes."""
+    """Replay pointwise graphs in 64 SIMD lanes, staging indirect reads via SIMT."""
 
     # SIMD registers stay 256 bytes; one DMA tile may hold several registers.
     block_size = LANES
@@ -74,8 +78,14 @@ class TileLangKernel:
         self.buffers = {}
         self.values = {}
         self.loaded = {}
+        self.preserve_rows = False
+        self.in_mask = False
         self.ops = TileLangOpsHandler(
-            emit=self.emit_compute, load=self.load, store=self.store
+            emit=self.emit_compute,
+            load=self.load,
+            store=self.store,
+            index_expr=self.index_expr,
+            masked=self.masked,
         )
 
     @property
@@ -97,6 +107,31 @@ class TileLangKernel:
         parameter = self.args.output(name) if output else self.args.input(name)
         return f"{parameter}_flat"
 
+    def index_expr(self, expr, dtype):
+        expr = V.graph.sizevars.simplify_with_ranges(
+            sympy.sympify(expr), {self.index: self.numel}
+        )
+        width = self.output_shape[-1] if self.output_shape else 1
+        if not expr.is_Integer and not expr.is_polynomial(self.index):
+            expr = _split_flat_index(expr, self.index, width)
+            expr = V.graph.sizevars.simplify_with_ranges(
+                expr, {ROW: self.numel // width, COLUMN: width}
+            )
+            self.preserve_rows = True
+        return index_vector(self.ops, expr, dtype, self.index, self.numel, width=width)
+
+    def masked(self, mask, body, other):
+        # Keep all reads in the masked subblock bounded, including any
+        # inlined pointwise producer. Select the fill after its computation.
+        if self.in_mask:
+            raise NotImplementedError("TileLang requires one level of read masks")
+        self.in_mask = True
+        try:
+            value = body()
+        finally:
+            self.in_mask = False
+        return self.ops.where(mask, value, other)
+
     def load(self, name, index):
         original_name = name
         name, index = resolve_non_owning_access(V.graph, name, index)
@@ -117,6 +152,7 @@ class TileLangKernel:
             self.index,
             self.output_shape,
             dtypes=SIMD_DTYPES,
+            masked=self.in_mask,
             allow_flat_bias=(
                 name == original_name
                 and self.mutation_target is None
@@ -176,13 +212,26 @@ class TileLangKernel:
     def _load_tile(self, item: PointwiseInput, plan: PointwisePlan):
         access, tile, invariant = item.access, item.tile, item.invariant
         flat = f"{self.args.input(item.name)}_flat"
+        if isinstance(access, IndirectAccess):
+            access.render(self.loads, flat, tile, plan.tile_size)
+            return
+        if access.kind == "masked":
+            start = f"({access.row_slice.render_start()}) + column"
+            self.loads.writeline(f"T.fill({tile}, 0.0)")
+            self.loads.writeline(f"if 0 <= {start} and {start} < {access.numel}:")
+            with self.loads.indent():
+                length = f"T.min(valid, {access.numel} - ({start}))"
+                self.loads.writeline(
+                    f"T.copy({flat}[{start}:{start} + {length}], {tile}[:{length}])"
+                )
+            return
         if access.kind == "bias" and plan.pack_bias_rows:
             self._load_packed_bias(flat, access, tile)
             return
         scalar = scalar_load(access)
-        # A byte load unpacks only its own lane and vcmps masks the tail.
-        # Neither target supports T.fill on uint8 buffers.
-        if access.dtype != torch.bool and (
+        # Inactive integer lanes are masked or discarded at the final DMA.
+        # The unsigned byte buffers used for booleans cannot use T.fill.
+        if access.dtype in FLOAT_DTYPES and (
             not invariant or scalar or access.numel < plan.tile_size
         ):
             init = self.prologue if invariant else self.initializations
@@ -211,6 +260,8 @@ class TileLangKernel:
         )
 
     def store(self, name, index, value, mode=None):
+        if self.in_mask:
+            raise NotImplementedError("TileLang requires unconditional writes")
         if mode is not None:
             raise NotImplementedError(f"TileLang does not implement store mode {mode}")
         base, index = resolve_non_owning_access(V.graph, name, index)
@@ -252,7 +303,7 @@ class TileLangKernel:
             return
         flat = self._buffer(name, access, output=True)
         tile = f"{self.args.output(name)}_ub"
-        self.compute.writeline(self.ops.render_vector_store(f"{tile}[offset]", value))
+        self.compute.splice(self.ops.render_vector_store(f"{tile}[offset]", value))
         self.stores.writeline(
             f"T.copy({tile}[:valid], {flat}[{start}:{start} + valid])"
         )
@@ -296,14 +347,15 @@ class TileLangKernel:
                 raise NotImplementedError(
                     "TileLang requires one common pointwise domain"
                 )
-            if body.subblocks or body.indirect_var_ranges:
+            if body.indirect_var_ranges and body.subblocks:
                 raise NotImplementedError(
-                    "TileLang does not implement masked or indirect indexing"
+                    "TileLang cannot stage indirect reads inside a masked subblock"
                 )
             if node.node.get_mutation_names() and self.mutation_target is None:
                 raise NotImplementedError("TileLang does not implement mutation")
             self._dense_reads.append(set())
-            with V.set_ops_handler(self.ops):
+            handler = IndirectReads(self) if body.indirect_var_ranges else self.ops
+            with V.set_ops_handler(handler):
                 body(loop_indices(sizes, self.index), [])
         self._replayed = True
 
@@ -361,6 +413,7 @@ class TileLangKernel:
                 dense_reads=tuple(map(frozenset, self._dense_reads)),
                 max_blocks=self.max_blocks,
                 allow_packing=self.mutation_target is None,
+                preserve_rows=self.preserve_rows,
                 ub_capacity_bytes=self.ub_capacity_bytes,
             )
         return self._plan
@@ -402,6 +455,13 @@ class TileLangKernel:
 
     def _render_pointwise(self, plan: PointwisePlan):
         width, tile_step = plan.width, plan.tile_step
+        origins = tuple(
+            dict.fromkeys(
+                item.access.row_slice.render_start()
+                for item in plan.inputs
+                if item.access.kind == "masked"
+            )
+        )
         tiles_per_row, tile_count = plan.tiles_per_row, plan.tile_count
         grid, rounds = plan.grid, plan.rounds
         for allocation in plan.ub.allocations:
@@ -409,6 +469,11 @@ class TileLangKernel:
                 f"{allocation.name} = T.alloc_shared(({allocation.elements},), "
                 f'"{TILE_DTYPES[allocation.dtype]}")'
             )
+            if allocation.dtype == torch.int64:
+                self.allocations.writeline(
+                    f"{allocation.name}_words = T.view({allocation.name}, "
+                    f'({2 * allocation.elements},), dtype="int32")'
+                )
         for item in plan.inputs:
             self._load_tile(item, plan)
         argdefs, self.call_args, _, _ = self.args.python_argdefs()
@@ -447,33 +512,76 @@ class TileLangKernel:
                     source.writeline(f"if tile < {tile_count}:")
                     with source.indent():
                         source.writeline(f"row = tile // {tiles_per_row}")
-                        source.writeline(
-                            f"column = tile % {tiles_per_row} * {tile_step}"
-                        )
-                        source.writeline(f"base = row * {width} + column")
-                        source.writeline(
-                            f"valid = T.min({tile_step}, {width} - column)"
-                        )
-                        if (
-                            width % tile_step or tile_step < plan.tile_size
-                        ) and self.initializations.getvalue():
-                            source.writeline(f"if valid < {plan.tile_size}:")
-                            with source.indent():
-                                source.splice(self.initializations)
-                        source.splice(self.loads)
-                        source.writeline("with T.SimdVF():")
-                        with source.indent():
+                        if not origins:
                             source.writeline(
-                                f"for vector in T.serial(T.ceildiv(valid, {self.block_size})):"
+                                f"column = tile % {tiles_per_row} * {tile_step}"
                             )
-                            with source.indent():
-                                source.writeline(f"offset = vector * {self.block_size}")
-                                if self.has_bias:
-                                    value = "0" if plan.pack_bias_rows else "offset"
-                                    source.writeline(f"bias_offset = {value}")
-                                source.writeline(
-                                    f"mask = T.simd.update_mask(T.min({self.block_size}, valid - offset), 32)"
-                                )
-                                source.splice(self.compute)
-                        source.splice(self.stores)
+                            source.writeline(f"base = row * {width} + column")
+                            source.writeline(
+                                f"valid = T.min({tile_step}, {width} - column)"
+                            )
+                            self._render_vectors(source, plan)
+                        else:
+                            self._render_masked_tiles(source, plan, origins)
         return source.getvalue()
+
+    def _render_masked_tiles(self, source, plan, origins):
+        # A load that straddles address zero cannot DMA its valid suffix to
+        # an unaligned UB offset. Cut at each source allocation's left edge.
+        # Each piece starts at UB[0], including when a bias has a different
+        # origin from the main input. Right edges clip the DMA length instead.
+        source.writeline(f"begin = tile % {plan.tiles_per_row} * {plan.tile_step}")
+        source.writeline(f"end = T.min(begin + {plan.tile_step}, {plan.width})")
+        # Sort the distinct cuts using scalar min/max, keeping the VF free
+        # of loop-carried scalar state. Equal cuts yield an empty piece.
+        cuts = []
+        for i, origin in enumerate(origins):
+            value = f"cut{i}"
+            source.writeline(f"{value} = T.min(end, T.max(begin, -({origin})))")
+            for j, previous in enumerate(cuts):
+                lo, hi = f"lo{i}_{j}", f"hi{i}_{j}"
+                source.writeline(f"{lo} = T.min({previous}, {value})")
+                source.writeline(f"{hi} = T.max({previous}, {value})")
+                cuts[j], value = lo, hi
+            cuts.append(value)
+
+        def select(points):
+            expr = points[-1]
+            for i in reversed(range(len(points) - 1)):
+                expr = f"T.if_then_else(part == {i}, {points[i]}, {expr})"
+            return expr
+
+        source.writeline(f"for part in T.serial({len(cuts) + 1}):")
+        with source.indent():
+            source.writeline(f"column = {select(['begin', *cuts])}")
+            source.writeline(f"valid = {select([*cuts, 'end'])} - column")
+            source.writeline("if valid > 0:")
+            with source.indent():
+                source.writeline(f"base = row * {plan.width} + column")
+                self._render_vectors(source, plan)
+
+    def _render_vectors(self, source, plan):
+        if self.initializations.getvalue() and (
+            plan.width % plan.tile_step
+            or plan.tile_step < plan.tile_size
+            or any(item.access.kind == "masked" for item in plan.inputs)
+        ):
+            source.writeline(f"if valid < {plan.tile_size}:")
+            with source.indent():
+                source.splice(self.initializations)
+        source.splice(self.loads)
+        source.writeline("with T.SimdVF():")
+        with source.indent():
+            source.writeline(
+                f"for vector in T.serial(T.ceildiv(valid, {self.block_size})):"
+            )
+            with source.indent():
+                source.writeline(f"offset = vector * {self.block_size}")
+                if self.has_bias:
+                    value = "0" if plan.pack_bias_rows else "offset"
+                    source.writeline(f"bias_offset = {value}")
+                source.writeline(
+                    f"mask = T.simd.update_mask(T.min({self.block_size}, valid - offset), 32)"
+                )
+                source.splice(self.compute)
+        source.splice(self.stores)

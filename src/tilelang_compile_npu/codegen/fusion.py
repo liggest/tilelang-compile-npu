@@ -101,12 +101,7 @@ def _pointwise_domain(node: BaseSchedulerNode):
     if prod(sizes) != prod(shape):
         return None
     body = node._body
-    if (
-        body is None
-        or body.sizes != (sizes, ())
-        or body.subblocks
-        or body.indirect_var_ranges
-    ):
+    if body is None or body.sizes != (sizes, ()):
         return None
     if any(
         not isinstance(dep, dependencies.MemoryDep) or dep.mode is not None

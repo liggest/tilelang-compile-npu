@@ -13,7 +13,6 @@ from torch._inductor import config, lowering
 from torch._inductor.utils import run_and_get_code
 
 import tilelang_compile_npu as tlcn
-from tilelang_compile_npu.codegen.reads import read_source
 from tilelang_compile_npu.lowering.reads import register_read_lowerings
 
 
@@ -34,16 +33,35 @@ def test_read_dispatch_preserves_upstream_cpu(monkeypatch):
     )
 
 
-@pytest.mark.parametrize("invalid", [-1, 3, 2**32, -(2**32)])
-def test_bad_index_never_loads_data_before_the_device_assert(invalid):
+@pytest.mark.parametrize(
+    "size,invalid", [(1, 1), (3, -1), (3, 3), (3, 2**32), (3, -(2**32))]
+)
+def test_bad_index_never_loads_data_before_the_device_assert(
+    offline_codegen, size, invalid
+):
     # Replay the exact emitted control flow without invalidating the NPU stream.
-    source = read_source((3,), (3,), "float32", 1, axis=0, index_dtype="int64")
+    wrapper = offline_codegen(
+        lambda x, i: torch.gather(x, 0, i),
+        (torch.empty(size), torch.empty(3, dtype=torch.int64)),
+        "ascend",
+    )
+    (source,) = wrapper_kernels(wrapper).values()
     tree = ast.parse(source)
     tree.body.pop(0)
     runtime = CpuTileLang()
     runtime.SimtVF = lambda **kwargs: nullcontext()
     runtime.Parallel = range
-    runtime.Cast = lambda dtype, value: int(value) % (2**32)
+    runtime.alloc_shared = lambda shape, dtype: torch.empty(
+        shape, dtype=getattr(torch, dtype)
+    )
+    runtime.atomic_max = lambda dst, val: dst.fill_(max(dst, val))
+
+    def cast(dtype, value):
+        if dtype == "int32":
+            assert 0 <= value < size
+        return int(value)
+
+    runtime.Cast = cast
 
     def check(valid, no_stack_info):
         if not valid:
@@ -52,10 +70,12 @@ def test_bad_index_never_loads_data_before_the_device_assert(invalid):
     runtime.device_assert = check
     namespace = {"T": runtime}
     exec(compile(tree, "<checked gather>", "exec"), namespace)
-    result = torch.full((3,), -1.0)
     with pytest.raises(IndexError, match="gather out of bounds"):
-        namespace["main"](torch.arange(1, 4), torch.tensor([2, invalid, 0]), result)
-    assert result.tolist() == [3.0, 0.0, 1.0]
+        namespace["main"](
+            torch.tensor([size - 1, invalid, 0]),
+            torch.arange(size, dtype=torch.float32),
+            torch.empty(3),
+        )
 
 
 def _gather(x, index):
@@ -72,21 +92,41 @@ def test_gather_guards_before_narrowing(offline_codegen, target, itype):
     args = (torch.empty(7, 13, 5), torch.empty(6, 127, 4, dtype=itype))
     wrapper = offline_codegen(_gather, args, target)
     (source,) = wrapper_kernels(wrapper).values()
-    assert "# TileLang compute: gather" in wrapper
-    assert "if lane < 3048:" in source
-    assert source.index("if 0 <= idx and idx < 13:") < source.index(
-        'T.Cast("int32", idx)'
+    assert "if local < valid:" in source
+    assert source.index("if 0 <= raw_coord0 and raw_coord0 < 13:") < source.index(
+        'T.Cast("int32", raw_coord0)'
     )
-    assert "T.device_assert(0 <= idx and idx < 13," in source
+    assert "T.atomic_max(" in source
+    assert "T.device_assert(" in source
+    assert "T.serial(valid)" not in source
+
+
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+@pytest.mark.parametrize(
+    "fn",
+    [
+        lambda x, i: torch.gather(x, -2, i).relu(),
+        lambda x, i: torch.gather(x, -2, i) + 1,
+    ],
+)
+def test_gather_feeds_simd_in_one_kernel(offline_codegen, target, fn):
+    args = (torch.empty(7, 13, 5), torch.empty(6, 127, 4, dtype=torch.int64))
+    wrapper = offline_codegen(fn, args, target)
+    (source,) = wrapper_kernels(wrapper).values()
+    assert "torch.ops.aten." not in wrapper
+    assert source.count("T.SimtVF(") == source.count("T.SimdVF(") == 1
+    assert source.index("T.SimtVF(") < source.index("T.SimdVF(")
+    assert "T.simd.vrelu(" in source or "T.simd.vadds(" in source
+    assert source.count("T.copy(") == 1
 
 
 def test_pad_checks_the_padded_axes_and_skips_cropped_edges(offline_codegen):
     wrapper = offline_codegen(_pad, (torch.empty(2, 5, 7),), "ascend")
     (source,) = wrapper_kernels(wrapper).values()
-    assert "# TileLang compute: constant_pad_nd" in wrapper
-    assert "if d1 >= 1 and d2 >= 2 and d2 < 9:" in source
-    assert "X[d0, d1 - (1), d2 - (2)]" in source
-    assert 'T.Cast("float32", -1.25)' in source
+    assert "T.SimdVF(" in source and "T.SimtVF(" not in source
+    assert "T.simd.vsel(" in source
+    assert "T.copy(" in source and "T.min(valid," in source
+    assert "-1.25" in source
 
 
 @pytest.mark.parametrize(
@@ -140,14 +180,16 @@ def _compile(fn, target):
 @pytest.mark.parametrize(
     "shape,output,dim,dtype,itype",
     [
+        ((1,), (137,), 0, torch.float32, torch.int64),
         ((37,), (137,), 0, torch.float32, torch.int64),
         ((7, 13, 5), (6, 19, 4), -2, torch.float16, torch.int32),
         ((129, 65), (128, 71), 1, torch.bfloat16, torch.int64),
+        ((128, 700), (128, 987), 1, torch.float32, torch.int64),
     ],
 )
 def test_gather_runtime_indices(target, shape, output, dim, dtype, itype):
     def model(x, index):
-        return torch.gather(x, dim, index)
+        return torch.gather(x, dim, index).relu()
 
     x = torch.randn(shape, dtype=dtype, device="npu")
     ids = torch.randint(shape[dim], output, dtype=itype)
@@ -156,7 +198,8 @@ def test_gather_runtime_indices(target, shape, output, dim, dtype, itype):
     with torch.inference_mode(), config.patch(force_disable_caches=True):
         compiled = _compile(model, target)
         actual, (wrapper,) = run_and_get_code(compiled, x, ids)
-        assert "# TileLang compute: gather" in wrapper
+        (source,) = wrapper_kernels(wrapper).values()
+        assert "T.device_assert(" in source and "T.simd.vrelu(" in source
         torch.testing.assert_close(actual, model(x, ids), atol=0, rtol=0)
         with torch.compiler.set_stance("fail_on_recompile"):
             ids.copy_(ids.roll(1))
@@ -173,7 +216,10 @@ def test_pad_and_crop_with_pointwise_producer(target, dtype):
     x = torch.randn(3, 7, 9, dtype=dtype, device="npu")
     with torch.inference_mode(), config.patch(force_disable_caches=True):
         actual, (wrapper,) = run_and_get_code(_compile(model, target), x)
-        assert "# TileLang compute: constant_pad_nd" in wrapper
+        (src,) = wrapper_kernels(wrapper).values()
+        assert (
+            "T.simd.vrelu(" in src and "T.simd.vadd" in src and "T.SimtVF(" not in src
+        )
         torch.testing.assert_close(actual, model(x), atol=0, rtol=0)
 
 
@@ -192,8 +238,11 @@ def test_generated_indices_feed_checked_reads_and_gelu(target):
     with torch.inference_mode(), config.patch(force_disable_caches=True):
         compiled = _compile(model, target)
         actual, (wrapper,) = run_and_get_code(compiled, x, bits)
-        assert "# TileLang compute: gather" in wrapper
-        assert "# TileLang compute: constant_pad_nd" in wrapper
+        kernels = wrapper_kernels(wrapper)
+        assert len(kernels) == 3
+        assert all("T.SimdVF(" in source for source in kernels.values())
+        assert sum("T.SimtVF(" in source for source in kernels.values()) == 1
+        assert "T.device_assert(" in wrapper
         assert "T.simd.vsel(" in wrapper
         assert "torch.ops.aten." not in wrapper
         torch.testing.assert_close(actual, model(x, bits), rtol=1e-6, atol=1e-6)
@@ -202,3 +251,20 @@ def test_generated_indices_feed_checked_reads_and_gelu(target):
             torch.testing.assert_close(
                 compiled(x, bits), model(x, bits), rtol=1e-6, atol=1e-6
             )
+
+
+@pytest.mark.npu
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+@pytest.mark.parametrize("padding", [(0, 3), (2, 1)])
+def test_pad_broadcast_inputs_and_consumer(target, padding):
+    def model(x, bias, after):
+        return torch.nn.functional.pad(x + bias, padding, value=-0.25) + after
+
+    # The source allocation and broadcast bias hit column zero at different
+    # rows. A split tile must also shift the post-pad bias by the same amount.
+    args = tuple(torch.randn(shape, device="npu") for shape in ((5, 67), (67,), (70,)))
+    with torch.inference_mode(), config.patch(force_disable_caches=True):
+        actual, (wrapper,) = run_and_get_code(_compile(model, target), *args)
+        (source,) = wrapper_kernels(wrapper).values()
+        assert "T.SimdVF(" in source and "T.SimtVF(" not in source
+        torch.testing.assert_close(actual, model(*args), atol=0, rtol=0)

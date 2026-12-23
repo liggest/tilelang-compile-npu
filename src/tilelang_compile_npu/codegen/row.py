@@ -15,7 +15,7 @@ from torch._inductor.virtualized import V
 from .indexing import (
     COLUMN,
     ROW,
-    SIMD_DTYPES,
+    ROW_DTYPES,
     TILE_DTYPES,
     RowSlice,
     flat_view,
@@ -437,7 +437,7 @@ class TileLangRowKernel:
         if buffer is None:
             ir_buffer = graph.get_buffer(name)
             buffer = self.buffers[name] = RowBuffer(
-                name, static_shape(ir_buffer, dtypes=SIMD_DTYPES), ir_buffer.get_dtype()
+                name, static_shape(ir_buffer, dtypes=ROW_DTYPES), ir_buffer.get_dtype()
             )
         numel = prod(buffer.shape)
         if numel > torch.iinfo(torch.int32).max:
@@ -596,7 +596,7 @@ class TileLangRowKernel:
         buffers = self.buffers
         argdefs, self.call_args, _, _ = self.args.python_argdefs()
         parameters = ", ".join(
-            f'{arg.name}: T.Tensor({buffers[name].shape}, "{SIMD_DTYPES[buffers[name].dtype]}")'
+            f'{arg.name}: T.Tensor({buffers[name].shape}, "{ROW_DTYPES[buffers[name].dtype]}")'
             for arg, name in zip(argdefs, self.call_args, strict=True)
         )
         source = IndentedBuffer()

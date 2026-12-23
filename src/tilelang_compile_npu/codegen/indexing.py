@@ -19,7 +19,8 @@ FLOAT_DTYPES = {
     torch.bfloat16: "bfloat16",
 }
 INTEGER_DTYPES = {torch.int32: "int32", torch.int64: "int64"}
-SIMD_DTYPES = {**FLOAT_DTYPES, torch.bool: "bool"}
+ROW_DTYPES = {**FLOAT_DTYPES, torch.bool: "bool"}
+SIMD_DTYPES = {**ROW_DTYPES, **INTEGER_DTYPES}
 # PyTorch stores each boolean in one byte. SIMD operates on a uint8 view
 # of that storage while the function signature keeps the original dtype.
 TILE_DTYPES = {**FLOAT_DTYPES, **INTEGER_DTYPES, torch.bool: "uint8"}
@@ -198,6 +199,7 @@ def plan_access(
     *,
     dtypes=None,
     allow_flat_bias=False,
+    masked=False,
 ) -> Access:
     """Recognize flat dense, broadcasts and contiguous reads within each tile row.
 
@@ -273,15 +275,28 @@ def plan_access(
                 )
             ):
                 return Access("block_scale", shape, numel, dtype)
+        split = _split_flat_index(index, linear_index, width)
         row_slice = plan_row_slice(
             graph.sizevars,
-            _split_flat_index(index, linear_index, width),
+            split,
             output_numel // width,
             width,
             numel,
         )
         if row_slice is not None:
             return Access("row_slice", shape, numel, dtype, row_slice)
+        if masked and dtype in FLOAT_DTYPES:
+            # The mask can exclude part of a row. Keep the unit stride proof
+            # but clip the DMA to the allocation before evaluating the VF.
+            start = graph.sizevars.simplify_with_ranges(
+                split - COLUMN, {ROW: output_numel // width, COLUMN: width}
+            )
+            if start.free_symbols <= {ROW}:
+                bounds = bound_sympy(
+                    start, {ROW: ValueRanges(0, output_numel // width - 1)}
+                )
+                if -(2**31) < bounds.lower and bounds.upper + width < 2**31:
+                    return Access("masked", shape, numel, dtype, RowSlice(start, 1))
     raise NotImplementedError(
         f"TileLang unsupported index or broadcast: {name}[{index}], "
         f"shape={shape}, output_shape={output_shape}"

@@ -7,6 +7,7 @@ import torch
 from torch._inductor.utils import ceildiv
 
 from .indexing import FLOAT_DTYPES, ROW, SCALE_GROUP_SIZE, Access, loop_indices
+from .reads import IndirectAccess
 from .resources import DMA_ALIGNMENT, LANES, UBAllocation, UBUsage
 
 MAX_TILE_SIZE = 1024
@@ -64,6 +65,7 @@ def plan_pointwise(
     max_blocks: int,
     allow_packing: bool,
     ub_capacity_bytes: int | None,
+    preserve_rows: bool = False,
 ) -> PointwisePlan:
     """Distribute whole DMA tiles across cores without adding a round."""
     numel = prod(output_shape)
@@ -74,13 +76,17 @@ def plan_pointwise(
     widths = {
         access.numel if access.kind == "bias" else output_shape[-1]
         for access in accesses
-        if access.kind not in ("dense", "scalar")
+        if access.kind not in ("dense", "scalar", "indirect")
     }
+    if preserve_rows:
+        widths.add(output_shape[-1])
     if len(widths) > 1:
         raise NotImplementedError("TileLang requires a common pointwise row width")
     width = next(iter(widths), numel)
     packed = (
         allow_packing
+        and not preserve_rows
+        and not any(a.dtype == torch.int64 for a in accesses)
         and "bias" in kinds
         and kinds <= {"dense", "scalar", "bias"}
         and width > 0
@@ -117,13 +123,19 @@ def plan_pointwise(
         for name, access, tile in reads:
             bias = access.kind == "bias"
             invariant = access.kind == "scalar" or (
-                bias and (packed or access.numel <= tile_step)
+                bias and "masked" not in kinds and (packed or access.numel <= tile_step)
             )
             inputs.append(PointwiseInput(name, access, tile, invariant))
             elements = LANES if scalar_load(access) or (packed and bias) else tile_size
             allocations.append(
                 UBAllocation(tile, elements, access.dtype, 1 if invariant else versions)
             )
+            if isinstance(access, IndirectAccess) and access.checked:
+                allocations.append(
+                    UBAllocation(
+                        f"{tile}_invalid", DMA_ALIGNMENT // 4, torch.int32, versions
+                    )
+                )
         allocations.extend(
             UBAllocation(tile, tile_size, access.dtype, versions)
             for _, access, tile in writes

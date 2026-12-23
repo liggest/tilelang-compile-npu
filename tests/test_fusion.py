@@ -32,6 +32,7 @@ from torch._inductor.virtualized import V
 from torch.fx.experimental.proxy_tensor import make_fx
 
 from tilelang_compile_npu.codegen.fusion import can_fuse_vertical, private_buffers
+from tilelang_compile_npu.codegen.kernel import TileLangKernel
 from tilelang_compile_npu.codegen.row import TileLangRowKernel
 from tilelang_compile_npu.lowering.matmul import matmul_template
 from tilelang_compile_npu.scheduling import TileLangScheduling
@@ -145,6 +146,34 @@ def test_native_scheduler_fuses_three_distinct_loop_bodies():
         assert len({id(node._body) for node in nodes}) == 3
         assert private_buffers(fused) == {"buf0", "buf1"}
         assert isinstance(scheduler.name_to_buf["buf2"].users[0].node, OutputNode)
+
+
+@pytest.mark.parametrize(
+    "model, nodes, indirect",
+    [
+        (lambda x, i: x + (i ^ 3).float(), 3, False),
+        (lambda x, i: torch.gather(x, 1, i).relu(), 2, True),
+        (lambda x, i: torch.nn.functional.pad(x, (2, 1)) + 0.5, 2, False),
+    ],
+)
+def test_typed_pointwise_scheduler_eliminates_intermediates(model, nodes, indirect):
+    inputs = [torch.randn(5, 67), torch.randint(0, 67, (5, 67))]
+    # Force distinct LoopBodies so this test cannot pass from FX inlining.
+    with native_graph(model, inputs, fuse=True, scheduling=TileLangScheduling) as (
+        _,
+        scheduler,
+    ):
+        (group,) = scheduler.nodes
+        assert isinstance(group, FusedSchedulerNode)
+        assert len(group.get_nodes()) == nodes
+        kernel = TileLangKernel(
+            group, max_blocks=8, eliminated_buffers=private_buffers(group)
+        )
+        source = kernel.codegen()
+        assert len(kernel.removed_buffers) == nodes - 1
+        assert kernel.removed_buffers.isdisjoint(kernel.call_args)
+        assert source.count("T.SimdVF(") == 1
+        assert source.count("T.SimtVF(") == int(indirect)
 
 
 @pytest.mark.parametrize("fuse", [False, True])

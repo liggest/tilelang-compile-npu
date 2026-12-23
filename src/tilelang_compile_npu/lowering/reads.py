@@ -1,4 +1,4 @@
-"""Checked, read-only copies on static dense NPU tensors."""
+"""Preserve Inductor pointwise reads and fall back for unsupported layouts."""
 
 from functools import partial
 from math import isfinite, prod
@@ -9,50 +9,7 @@ from torch._inductor import ir
 from torch._inductor.virtualized import V
 
 from ..codegen.indexing import FLOAT_DTYPES
-from ..codegen.reads import read_source
 from .indexing import _contiguous_shape, _storage_buffer
-
-
-class ReadBuffer(ir.ExternKernelOut):
-    def __init__(self, inputs, shape, output, **kwargs):
-        self.source_shape = shape
-        self.output_shape = output
-        self.read_options = kwargs
-        x = inputs[0]
-        super().__init__(
-            ir.FixedLayout(x.get_device(), x.get_dtype(), list(output)), inputs
-        )
-
-    def codegen(self, wrapper):
-        device = self.get_device()
-        backend = V.graph.scheduler.get_backend(device)
-        cores = torch.npu.get_device_properties(device.index).vector_core_num
-        source = read_source(
-            self.source_shape,
-            self.output_shape,
-            FLOAT_DTYPES[self.get_dtype()],
-            cores,
-            **self.read_options,
-        )
-        name = "gather" if len(self.inputs) == 2 else "constant_pad_nd"
-        args = [tensor.codegen_reference() for tensor in self.inputs]
-        wrapper.generate_tilelang_call(
-            source, backend.compile_options, self, (name,), [*args, self.get_name()]
-        )
-
-
-def _create(inputs, shape, output, **options):
-    # Leave room for the rounded-up, grid-stride lane and address arithmetic.
-    if (
-        min(output) < 1
-        or max(prod(shape), prod(output)) > torch.iinfo(torch.int32).max // 2
-    ):
-        return None
-    for tensor in inputs:
-        layout = tensor.get_layout()
-        if isinstance(layout, ir.FlexibleLayout):
-            tensor.freeze_layout_with_exact_strides(layout.stride)
-    return ir.TensorBox.create(ReadBuffer(inputs, shape, output, **options))
 
 
 def _gather(x, dim, index, *, sparse_grad=False):
@@ -77,13 +34,17 @@ def _gather(x, dim, index, *, sparse_grad=False):
     dim %= len(shape)
     if any(n > shape[d] for d, n in enumerate(output) if d != dim):
         return None
-    return _create(
-        [data, ids],
-        shape,
-        output,
-        axis=dim,
-        index_dtype="int64" if ids.get_dtype() == torch.int64 else "int32",
-    )
+    # Preserve the upstream Pointwise and its checked indirect_indexing.
+    # The scheduler can inline subsequent operations into the same LoopBody.
+    from torch._inductor import lowering
+
+    if max(prod(shape), prod(output)) > torch.iinfo(torch.int32).max // 2:
+        return None
+    for tensor in (data, ids):
+        layout = tensor.get_layout()
+        if isinstance(layout, ir.FlexibleLayout):
+            tensor.freeze_layout_with_exact_strides(layout.stride)
+    return lowering.gather(x, dim, index, sparse_grad=sparse_grad)
 
 
 def _constant_pad_nd(x, pad, value=0):
@@ -96,23 +57,44 @@ def _constant_pad_nd(x, pad, value=0):
         or len(pad) % 2
     ):
         return None
-    x.realize()
+    from torch._inductor import lowering
+
+    # Inline regular pointwise producers in the masked subblock. A checked
+    # indirect read must run even where the pad crops its result.
     data = _storage_buffer(x)
-    shape = _contiguous_shape(data)
-    if shape is None or len(pad) > 2 * len(shape):
+    if isinstance(data, ir.Pointwise):
+        if any(dep.is_indirect() for dep in data.get_reads()):
+            x.realize()
+            data = _storage_buffer(x)
+    if isinstance(data, ir.Pointwise):
+        shape = data.get_size()
+    else:
+        shape = _contiguous_shape(data)
+    if not shape or len(pad) > 2 * len(shape):
         return None
-    # Padding pairs start at the innermost dimension. A negative side crops.
-    if not all(isinstance(p, (int, sympy.Integer)) for p in pad):
+    if not all(isinstance(p, (int, sympy.Integer)) for p in (*shape, *pad)):
         return None
-    sides = list(map(int, pad))
-    left = [0] * len(shape)
-    output = list(shape)
-    for i, (low, high) in enumerate(zip(sides[::2], sides[1::2], strict=True), 1):
-        if shape[-i] + min(low, 0) + min(high, 0) < 0:
+    output = list(map(int, shape))
+    for i, (low, high) in enumerate(zip(pad[::2], pad[1::2], strict=True), 1):
+        if output[-i] + min(low, 0) + min(high, 0) < 0:
             return None
-        left[-i] = low
-        output[-i] += low + high
-    return _create([data], shape, tuple(output), offsets=left, fill=float(value))
+        output[-i] += int(low + high)
+    if min(output) < 1 or max(prod(shape), prod(output)) > 2**30 - 1:
+        return None
+    if not any(pad):
+        return lowering.clone(x)
+    # The default lowering rewrites right-only padding as a concatenation.
+    # Use Inductor's masked boundary condition for every direction so a
+    # producer and its consumers can stay in a single pointwise LoopBody.
+    offsets = [0] * (len(shape) - len(pad) // 2) + list(reversed(pad[::2]))
+    load = lowering.constant_boundary_condition(x, float(value), dim=len(pad) // 2)
+
+    def padded(index):
+        return load([i - offset for i, offset in zip(index, offsets, strict=True)])
+
+    return ir.Pointwise.create(
+        device=x.get_device(), dtype=x.get_dtype(), inner_fn=padded, ranges=output
+    )
 
 
 def register_read_lowerings():

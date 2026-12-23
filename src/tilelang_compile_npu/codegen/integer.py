@@ -1,324 +1,250 @@
-"""Replay static integer pointwise LoopBodies as scalar SIMT expressions."""
+"""Integer register operations for the shared 64-lane SIMD ops handler."""
 
-import operator
 from dataclasses import dataclass
-from math import prod
 
 import sympy
 import torch
-from torch._inductor import ir
-from torch._inductor.codegen.common import KernelArgs
-from torch._inductor.ops_handler import DefaultHandler
-from torch._inductor.utils import IndentedBuffer, ceildiv
-from torch._inductor.virtualized import V
 from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 from torch.utils._sympy.printers import PythonPrinter
+from torch.utils._sympy.value_ranges import ValueRanges, bound_sympy
 
-from .indexing import INTEGER_DTYPES, flat_view, loop_indices, plan_access, static_shape
-
-_BINARY_OPS = {
-    "+": operator.add,
-    "-": operator.sub,
-    "*": operator.mul,
-    "&": operator.and_,
-    "|": operator.or_,
-    "^": operator.xor,
-}
-_THREADS = 128
+from .indexing import COLUMN, INTEGER_DTYPES, ROW
 
 
 @dataclass(frozen=True)
-class Value:
-    name: str
+class IntegerVector:
+    """64 signed values. Int64 stores its low and high words in separate registers."""
+
+    low: str
+    high: str | None = None
+
+    @property
+    def dtype(self):
+        return torch.int64 if self.high is not None else torch.int32
+
+
+@dataclass(frozen=True)
+class IntegerLiteral:
+    """Keep a literal's type even if neither operand is a register yet."""
+
+    value: int
     dtype: torch.dtype
-    literal: int | None = None
 
 
-class IntegerKernel(DefaultHandler):
-    """An integer lane owns one output element, including fused local results."""
+IntegerValue = IntegerLiteral | IntegerVector
 
-    dtypes = INTEGER_DTYPES
 
-    def __init__(self, group, *, max_blocks, eliminated_buffers=()):
-        self.group = group
-        self.max_blocks = max_blocks
-        self.private = frozenset(eliminated_buffers)
-        self.index = sympy.Symbol("lane", integer=True, nonnegative=True)
-        self.args = KernelArgs()
-        self.call_args = []
-        self.buffers = {}
-        self.removed_buffers = set()
-        self.values = {}
-        self.loaded = {}
-        self._axis_values = set()
-        self.compute = IndentedBuffer()
-        self._dense_reads = []
-        self._registers = 0
-        self._planned = False
+def _pair(emit, op, *args):
+    pair = emit(f"T.simd.{op}", *args)
+    return tuple(emit("T.simd.pair_get", pair, str(i)) for i in range(2))
 
-    def _default(self, name, args, kwargs):
-        raise NotImplementedError(
-            f"TileLang integer SIMT does not implement ops.{name}"
+
+def _words(pointer):
+    tile, offset = pointer.removesuffix("]").split("[")
+    return f"{tile}_words", f"2 * ({offset})"
+
+
+def load_integer(emit, pointer, dtype, broadcast):
+    if dtype == torch.int32:
+        dist = ('"BRC_B32"',) if broadcast else ()
+        return IntegerVector(emit("T.simd.vld", pointer, *dist))
+    tile, offset = _words(pointer)
+    if broadcast:
+        return IntegerVector(
+            emit("T.simd.vld", f"{tile}[{offset}]", '"BRC_B32"'),
+            emit("T.simd.vld", f"{tile}[{offset} + 1]", '"BRC_B32"'),
         )
+    return IntegerVector(*_pair(emit, "vld2", f"{tile}[{offset}]", '"DINTLV_B32"'))
 
-    def _emit(self, expression, dtype):
-        name = f"v{self._registers}"
-        self._registers += 1
-        self.compute.writeline(f"{name} = {expression}")
-        return Value(name, dtype)
 
-    def _buffer(self, name, access, *, output=False):
-        self.buffers[name] = access
-        param = self.args.output(name) if output else self.args.input(name)
-        return f"{param}_flat"
+def store_integer(emit, pointer, value):
+    if value.high is None:
+        return f"T.simd.vsts({pointer}, {value.low}, mask)"
+    tile, offset = _words(pointer)
+    # PTO has no vst2 lowering. Each UB tile holds a whole number of
+    # 64-element vectors. Only valid elements are copied back to GM.
+    a, b = _pair(emit, "vintlv", value.low, value.high)
+    return (
+        f"T.simd.vsts({tile}[{offset}], {a})\nT.simd.vsts({tile}[{offset} + 64], {b})"
+    )
 
-    def _access(self, name, index):
-        return plan_access(
-            V.graph, name, index, self.index, self.output_shape, dtypes=self.dtypes
+
+def _word(emit, value):
+    signed = (int(value) + 2**31) % 2**32 - 2**31
+    return emit("T.simd.vdup", str(signed), '"int32"', "mask")
+
+
+def as_integer(emit, value, dtype):
+    if isinstance(value, IntegerLiteral):
+        value = value.value
+    if type(value) is int:
+        return IntegerVector(
+            _word(emit, value),
+            _word(emit, value >> 32) if dtype == torch.int64 else None,
         )
-
-    def load(self, name, index):
-        access = self._access(name, index)
-        if name in self.values:
-            if access.kind != "dense" and self.numel != 1:
-                raise NotImplementedError(
-                    "TileLang integer fusion requires same-index reads"
-                )
-            return self.values[name]
-        if access.kind == "dense":
-            self._dense_reads[-1].add(name)
-            address = "lane"
-        elif access.kind == "scalar":
-            address = "0"
-        elif access.kind == "bias":
-            address = f"lane % {access.numel}"
-        elif access.kind == "row_scalar":
-            address = f"lane // {self.output_shape[-1]}"
-        else:
-            raise NotImplementedError(
-                "TileLang integer SIMT requires dense or broadcast inputs"
-            )
-        key = name, address
-        if key not in self.loaded:
-            self.loaded[key] = self._emit(
-                f"{self._buffer(name, access)}[{address}]", access.dtype
-            )
-        return self.loaded[key]
-
-    def store(self, name, index, value, mode=None):
-        access = self._access(name, index)
-        if mode is not None or not (
-            access.kind == "dense" or (self.numel == 1 and access.kind == "scalar")
-        ):
-            raise NotImplementedError(
-                "TileLang integer SIMT requires direct dense stores"
-            )
-        value = self.to_dtype(value, access.dtype)
-        self.values[name] = value
-        if name in self.private:
-            self.removed_buffers.add(name)
-            return
-        flat = self._buffer(name, access, output=True)
-        self.compute.writeline(f"{flat}[lane] = {value.name}")
-
-    def constant(self, value, dtype):
-        if dtype not in INTEGER_DTYPES or not isinstance(value, (int, sympy.Integer)):
-            raise NotImplementedError(
-                "TileLang integer SIMT requires integer constants"
-            )
-        info = torch.iinfo(dtype)
-        if not info.min <= value <= info.max:
-            raise NotImplementedError("TileLang integer constant is out of range")
-        return Value(f"T.{INTEGER_DTYPES[dtype]}({value})", dtype, int(value))
-
-    def _wrapped_constant(self, value, dtype):
-        info = torch.iinfo(dtype)
-        return self.constant((value - info.min) % (1 << info.bits) + info.min, dtype)
-
-    def to_dtype(self, x, dtype, src_dtype=None, use_compute_types=True):
-        if dtype not in INTEGER_DTYPES or src_dtype not in (None, x.dtype):
-            raise NotImplementedError("TileLang integer SIMT requires integer casts")
-        if x.dtype == dtype:
-            return x
-        if x.literal is not None:
-            return self._wrapped_constant(x.literal, dtype)
-        return self._emit(f'T.Cast("{INTEGER_DTYPES[dtype]}", {x.name})', dtype)
-
-    def index_expr(self, expr, dtype):
-        # Match an affine sequence over one original (possibly flattened) axis.
-        # Widen the coordinate before applying a 64-bit step or origin.
-        if dtype not in INTEGER_DTYPES:
-            raise NotImplementedError("TileLang integer index requires int32 or int64")
-        expr = V.graph.sizevars.simplify_with_ranges(
-            sympy.sympify(expr), {self.index: self.numel}
-        )
-        if expr.is_Integer:
-            return self.constant(expr, dtype)
-        offset, body = expr.as_coeff_Add()
-        step, coord = body.as_coeff_Mul()
-        if coord == self.index:
-            extent = self.numel
-        elif (
-            isinstance(coord, (FloorDiv, ModularIndexing))
-            and coord.args[0] == self.index
-            and all(
-                v.is_Integer and 0 < v <= torch.iinfo(torch.int32).max
-                for v in coord.args[1:]
-            )
-        ):
-            extent = ceildiv(self.numel, int(coord.args[1]))
-            if isinstance(coord, ModularIndexing):
-                extent = min(extent, int(coord.args[2]))
-        else:
-            raise NotImplementedError(
-                "TileLang integer SIMT requires affine axis indices"
-            )
-        for value in (step, offset, step * (extent - 1), offset + step * (extent - 1)):
-            self.constant(value, dtype)
-        lane = PythonPrinter().doprint(coord)
-        value = self._emit(
-            f'T.Cast("{INTEGER_DTYPES[dtype]}", {lane}) * {step} + {offset}', dtype
-        )
-        self._axis_values.add(value)
+    if not isinstance(value, IntegerVector):
+        raise NotImplementedError("TileLang expected integer vector operands")
+    if value.dtype == dtype:
         return value
+    if dtype == torch.int32:
+        return IntegerVector(value.low)
+    # Arithmetic right shift sign-extends each 32-bit lane.
+    return IntegerVector(value.low, emit("T.simd.vshrs", value.low, "31", "mask"))
 
-    def _binary(self, op, a, b):
-        if a.dtype != b.dtype:
-            raise NotImplementedError(
-                "TileLang integer binary operands require one dtype"
-            )
-        dtype = a.dtype
-        ty = INTEGER_DTYPES[dtype]
-        if a.literal is not None and b.literal is not None:
-            return self._wrapped_constant(_BINARY_OPS[op](a.literal, b.literal), dtype)
-        if op in ("&", "|", "^"):
-            return self._emit(f"{a.name} {op} {b.name}", dtype)
-        # Signed overflow is undefined in device C++. Compute modulo 2**bits
-        # and convert to the signed representation only after each operation.
-        if a.literal is not None and op in ("+", "*"):
-            a, b = b, a
 
-        def unsigned(value):
-            # TVM rejects an unsigned cast if it proves a negative range bound.
-            # Bitcast only live loop coordinates. Arithmetic may fold to a literal
-            # and PTODSL cannot bitcast constants.
-            if value in self._axis_values:
-                return f'T.reinterpret({value.name}, "u{ty}")'
-            if value.literal is None:
-                return f'T.Cast("u{ty}", {value.name})'
-            if abs(value.literal) > torch.iinfo(dtype).max:
-                raise NotImplementedError(
-                    "TileLang cannot encode unsigned sign-bit literals"
-                )
-            return f"T.u{ty}({abs(value.literal)})"
+def from_float(emit, value, dtype):
+    if dtype == torch.int32:
+        return IntegerVector(emit("T.simd.vcvt", value, '"int32"', 'round="ROUND_Z"'))
+    # Widening vcvt takes even or odd lanes. Duplicating the lanes first
+    # gives two contiguous sets of 32 int64 values, ready for deinterleaving.
+    words = []
+    for half in _pair(emit, "vintlv", value, value):
+        wide = emit("T.simd.vcvt", half, '"int64"', 'round="ROUND_Z"')
+        words.append(emit("T.reinterpret", wide, '"int32x64"'))
+    return IntegerVector(*_pair(emit, "vdintlv", *words))
 
-        x, y = unsigned(a), unsigned(b)
-        if a.literal is not None and a.literal < 0:
-            # -k - y = -(y + k); folding 0u - k first is invalid in TVM.
-            return self._emit(f'T.Cast("{ty}", T.u{ty}(0) - ({y} + {x}))', dtype)
-        if b.literal is not None and b.literal < 0:
-            if op == "*":
-                x = f"(T.u{ty}(0) - {x})"
-            else:
-                op = "-" if op == "+" else "+"
-        return self._emit(f'T.Cast("{ty}", {x} {op} {y})', dtype)
 
-    def add(self, a, b):
-        return self._binary("+", a, b)
+def to_float(emit, value):
+    if value.high is None:
+        return emit("T.simd.vcvt", value.low, '"float32"')
+    # TileLang 0.1.16 emits an invalid b64 mask for PTO vcvt(s64, f32).
+    # Normalize each signed 64-bit value to a signed 32-bit significand.
+    # Preserve a sticky low bit so vcvt rounds ties correctly, then restore
+    # the power-of-two scale. Small values use the direct signed conversion.
+    low, high = value.low, value.high
 
-    def sub(self, a, b):
-        return self._binary("-", a, b)
+    def vec(op, *args):
+        return emit(f"T.simd.{op}", *args, "mask")
 
-    def mul(self, a, b):
-        return self._binary("*", a, b)
+    def bits(reg, dtype="int32"):
+        return emit("T.reinterpret", reg, f'"{dtype}x64"')
 
-    def neg(self, x):
-        return self.sub(self.constant(0, x.dtype), x)
+    small = emit(
+        "T.simd.vcmp", high, vec("vshrs", low, "31"), "mask", 'op="eq"', predicate=True
+    )
+    # Let shift = floor(log2(high ^ sign)) + 2, or 1 for 0/-1 high.
+    # Rounding toward zero keeps exponents exact immediately below powers
+    # of two. Both shift-1 and 32-shift are in [0, 31].
+    magnitude = vec("vxor", high, vec("vshrs", high, "31"))
+    as_float = emit("T.simd.vcvt", magnitude, '"float32"', 'round="ROUND_Z"')
+    exponent = vec("vshrs", bits(as_float), "23")
+    right = vec("vmaxs", vec("vadds", exponent, "-126"), "0")
+    left = vec("vsub", _word(emit, 31), right)
+    low_half = bits(vec("vshrs", bits(low, "uint32"), "1"))
+    retained = vec("vor", vec("vshl", high, left), vec("vshr", low_half, right))
+    discarded = vec("vshl", low, left)
+    sticky = emit("T.simd.vcmps", discarded, "0", "mask", 'op="ne"', predicate=True)
+    rounded = vec("vor", retained, emit("T.simd.vdup", "1", '"int32"', sticky))
+    scale = bits(vec("vshls", vec("vadds", right, "128"), "23"), "float32")
+    large = vec("vmul", emit("T.simd.vcvt", rounded, '"float32"'), scale)
+    return emit("T.simd.vsel", emit("T.simd.vcvt", low, '"float32"'), large, small)
 
-    def bitwise_and(self, a, b):
-        return self._binary("&", a, b)
 
-    def bitwise_or(self, a, b):
-        return self._binary("|", a, b)
+def _operands(emit, left, right):
+    dtype = left.dtype if isinstance(left, IntegerValue) else right.dtype
+    if isinstance(left, IntegerValue) and isinstance(right, IntegerValue):
+        if left.dtype != right.dtype:
+            raise NotImplementedError("TileLang requires an explicit integer promotion")
+    return as_integer(emit, left, dtype), as_integer(emit, right, dtype)
 
-    def bitwise_xor(self, a, b):
-        return self._binary("^", a, b)
 
-    def bitwise_not(self, x):
-        # PTODSL's SIMT runtime values lack the unary invert operator.
-        return self.bitwise_xor(x, self.constant(-1, x.dtype))
+def binary(emit, op, left, right, mask="mask"):
+    a, b = _operands(emit, left, right)
+    if a.high is None:
+        return IntegerVector(emit("T.simd." + op, a.low, b.low, mask))
+    if op in ("vmin", "vmax"):
+        mask = compare(emit, "lt" if op == "vmin" else "gt", a, b)
+        op = "vsel"
+    if op in ("vadd", "vsub"):
+        carry, low = _pair(emit, op + "c", a.low, b.low, mask)
+        _, high = _pair(emit, op + "cs", a.high, b.high, carry, mask)
+        return IntegerVector(low, high)
+    if op == "vmul":
+        # Expand modulo 2**64. The high*high term vanishes and the
+        # widening low*low product must interpret both words as unsigned.
+        x = emit("T.reinterpret", a.low, '"uint32x64"')
+        y = emit("T.reinterpret", b.low, '"uint32x64"')
+        lo, hi = _pair(emit, "vmull", x, y, mask)
+        low = emit("T.reinterpret", lo, '"int32x64"')
+        high = emit("T.reinterpret", hi, '"int32x64"')
+        for x, y in ((a.low, b.high), (a.high, b.low)):
+            high = emit("T.simd.vadd", high, emit("T.simd.vmul", x, y, mask), mask)
+        return IntegerVector(low, high)
+    if op not in ("vand", "vor", "vxor", "vsel"):
+        raise NotImplementedError(f"TileLang unsupported integer operation {op}")
+    return IntegerVector(
+        emit("T.simd." + op, a.low, b.low, mask),
+        emit("T.simd." + op, a.high, b.high, mask),
+    )
 
-    def has_shared_dense_input(self, split):
-        left = set().union(*self._dense_reads[:split])
-        return any(not left.isdisjoint(reads) for reads in self._dense_reads[split:])
 
-    def plan(self):
-        if self._planned:
-            return self
-        if not V.graph.is_inference:
-            raise NotImplementedError("TileLang supports inference graphs only")
-        nodes = self.group.get_nodes()
-        self.output_shape = static_shape(nodes[0].node, dtypes=self.dtypes)
-        self.numel = prod(self.output_shape)
-        if self.numel:
-            tiles = ceildiv(self.numel, _THREADS)
-            self.blocks = min(self.max_blocks, tiles)
-            self.rounds = ceildiv(tiles, self.blocks)
-            if self.numel >= 2**31 or self.rounds * self.blocks * _THREADS > 2**31:
-                raise NotImplementedError(
-                    "TileLang integer SIMT requires int32 addresses"
-                )
-            for node in nodes:
-                sizes, reductions = node.get_ranges()
-                body = node._body
-                if (
-                    reductions
-                    or prod(sizes) != self.numel
-                    or node.has_aliasing_or_mutation()
-                    or not isinstance(
-                        node.node.get_layout(), (ir.FixedLayout, ir.FlexibleLayout)
-                    )
-                ):
-                    raise NotImplementedError(
-                        "TileLang integer SIMT requires functional pointwise maps"
-                    )
-                self._dense_reads.append(set())
-                with V.set_ops_handler(self):
-                    body(loop_indices(sizes, self.index), [])
-        self._planned = True
-        return self
+def compare(emit, op, left, right):
+    a, b = _operands(emit, left, right)
 
-    def codegen(self):
-        self.plan()
-        if not self.numel:
-            return None
-        argdefs, self.call_args, _, _ = self.args.python_argdefs()
-        bindings = [
-            (arg.name, self.buffers[name])
-            for arg, name in zip(argdefs, self.call_args, strict=True)
-        ]
-        parameters = ", ".join(
-            f'{arg}: T.Tensor({access.shape}, "{self.dtypes[access.dtype]}")'
-            for arg, access in bindings
-        )
-        source = IndentedBuffer()
-        source.splice(f"""
-            import tilelang.ascend.language as T
+    def cmp(x, y, kind):
+        return emit("T.simd.vcmp", x, y, "mask", f'op="{kind}"', predicate=True)
 
-            @T.prim_func
-            def main({parameters}):
-        """)
-        with source.indent():
-            for arg, access in bindings:
-                source.writeline(flat_view(arg, access.numel, access.dtype))
-            source.splice(f"""
-                with T.Kernel({self.blocks}) as block:
-                    for tile in T.serial({self.rounds}):
-                        with T.SimtVF(threads={_THREADS}):
-                            for thread in T.Parallel({_THREADS}):
-                                lane = (tile * {self.blocks} + block) * {_THREADS} + thread
-                                if lane < {self.numel}:
-            """)
-            with source.indent(5):
-                source.splice(self.compute)
-        return source.getvalue()
+    if a.high is None:
+        return cmp(a.low, b.low, op)
+    equal = cmp(a.high, b.high, "eq")
+    if op in ("eq", "ne"):
+        low = cmp(a.low, b.low, "eq")
+        both = emit("T.simd.pand", equal, low, "mask", predicate=True)
+        return both if op == "eq" else emit("T.simd.pnot", both, "mask", predicate=True)
+    # Signed high words decide the order unless they are equal.
+    hi = cmp(a.high, b.high, op)
+    low = cmp(
+        emit("T.reinterpret", a.low, '"uint32x64"'),
+        emit("T.reinterpret", b.low, '"uint32x64"'),
+        op,
+    )
+    return emit("T.simd.psel", low, hi, equal, predicate=True)
+
+
+def _row_scalar(expr, rows):
+    ranges = {ROW: ValueRanges(0, rows - 1)}
+    for term in sympy.preorder_traversal(expr):
+        if term == ROW or term.is_Integer:
+            continue
+        if not isinstance(term, (sympy.Add, sympy.Mul, FloorDiv, ModularIndexing)):
+            raise NotImplementedError("TileLang requires affine axis indices")
+        if isinstance(term, (FloorDiv, ModularIndexing)) and not all(
+            n.is_Integer and 0 < n < 2**31 for n in term.args[1:]
+        ):
+            raise NotImplementedError("TileLang requires static row divisors")
+        bounds = bound_sympy(term, ranges)
+        if bounds.lower < -(2**31) or bounds.upper >= 2**31:
+            raise NotImplementedError("TileLang row index out of range")
+    return PythonPrinter().doprint(expr), bound_sympy(expr, ranges)
+
+
+def index_vector(ops, expr, dtype, index, numel, *, width=None):
+    """Emit one vector of affine coordinates after the kernel chooses a row width."""
+    if dtype not in (*INTEGER_DTYPES, torch.float32):
+        raise NotImplementedError("TileLang unsupported vector index dtype")
+    expr = sympy.sympify(expr)
+    target = torch.int32 if dtype == torch.float32 else dtype
+    if expr.is_Integer:
+        val = as_integer(ops._emit, ops.constant(int(expr), target), target)
+    else:
+        origin, body = expr.as_coeff_Add()
+        step, coord = body.as_coeff_Mul()
+        if not origin.is_Integer or not step.is_Integer:
+            raise NotImplementedError("TileLang requires integral affine axis indices")
+        if coord == index or (coord == COLUMN and width):
+            start, extent = ("base", numel) if coord == index else ("column", width)
+            bounds = ValueRanges(0, extent - 1)
+            reg = ops._emit("T.simd.vci", f"{start} + offset", '"int32"')
+        elif coord.free_symbols == {ROW} and width:
+            scalar, bounds = _row_scalar(coord, numel // width)
+            reg = ops._emit("T.simd.vdup", scalar, '"int32"', "mask")
+        else:
+            raise NotImplementedError("TileLang requires affine axis indices")
+        for endpoint in (bounds.lower, bounds.upper):
+            ops.constant(int(origin + step * endpoint), target)
+        val = as_integer(ops._emit, IntegerVector(reg), target)
+        if step != 1:
+            val = ops.mul(val, ops.constant(int(step), target))
+        if origin:
+            val = ops.add(val, ops.constant(int(origin), target))
+    return ops.as_fp32(val) if dtype == torch.float32 else val
