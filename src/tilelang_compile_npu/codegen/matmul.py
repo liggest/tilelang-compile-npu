@@ -189,45 +189,58 @@ def plan_matmul(
     )
 
 
-def _plan_dense_projection(plan, max_blocks):
-    """Balance large A @ B.T projections across Cube cores, with two K buffers."""
-    if plan.batch is not None or not plan.rhs_transposed:
-        return plan
-    # Two operand tiles must fit in each 64 KiB L0A/L0B. Keep full K steps
-    # and M tiles. Low precision can use twice the FP32 tile depth.
+def _plan_output_tiles(plan, max_blocks, *, epilogue=False):
+    """Balance long reductions across Cube cores, including the last wave."""
     fp32 = plan.dtype == torch.float32
-    tm = tk = 64 if fp32 else 128
+    tk = 64 if fp32 else 128
+    partial_m = plan.m % CUBE_BLOCK != 0
+    # Keep small products on their existing pipeline. A padded row group
+    # can use a narrower output tile to expose enough independent columns.
+    work = (plan.batch or 1) * plan.m * plan.n
+    min_area = 32**2 if partial_m else 64**2
     if (
-        plan.m % tm
-        or plan.n % 16
-        or plan.k % tk
+        plan.shared_l1
+        or plan.m < CUBE_BLOCK
+        or plan.n % CUBE_BLOCK
         or plan.k < 4 * tk
-        or plan.m * plan.n < max_blocks * 64 * 64
+        or (epilogue and not fp32 and not partial_m)
+        or (not partial_m and plan.k % tk)
+        or work < max_blocks * min_area
     ):
         return plan
-    # Spread each row group over the available cores before adding
-    # another wave, rounding up to a Cube column block.
-    rows = plan.m // tm
-    if not fp32 and 2 * rows * ceildiv(plan.n, 128) <= max_blocks:
-        # Give idle cores independent output tiles without splitting K.
-        tm //= 2
-        rows *= 2
-    waves = ceildiv(rows * ceildiv(plan.n, 128), max_blocks)
-    columns = waves * max_blocks // rows
-    tn = ceildiv(plan.n, columns * 16) * 16
-    if tn < 64:
-        return plan
-    tiles = rows * ceildiv(plan.n, tn)
-    return replace(
-        plan,
-        tile_m=tm,
-        tile_n=tn,
-        tile_k=tk,
-        blocks=min(tiles, max_blocks),
-    )
+
+    # Two K buffers must fit independently in 64 KiB L0A and L0B. Restrict
+    # FP32 M to 64 rows and keep Vector handoffs within one SIMD register.
+    width = (64 * 1024) // (2 * tk * plan.dtype.itemsize)
+    max_m = min(width, 64 if fp32 or epilogue else 128)
+    max_m = min(max_m, ceildiv(plan.m, CUBE_BLOCK) * CUBE_BLOCK)
+    best = None
+    for tm in range(CUBE_BLOCK, max_m + 1, CUBE_BLOCK):
+        rows = (plan.batch or 1) * ceildiv(plan.m, tm)
+        for tn in range(CUBE_BLOCK, width + 1, CUBE_BLOCK):
+            # TileLang 0.1.16 PTO checks L0C src_stride >= N even on an
+            # M split. The common plan must also work on this backend.
+            # The other two limits belong to our Vector template: one
+            # register per row with whole-row UB padding, and a single
+            # static mask/width for every column tile (no dynamic N tail).
+            if epilogue and (tn > tm or MatmulEpilogue.lanes % tn or plan.n % tn):
+                continue
+            tiles = rows * ceildiv(plan.n, tn)
+            waves = ceildiv(tiles, max_blocks)
+            # On the busiest core each wave costs one padded MAD plus two
+            # operand transfers. Charge a Cube edge per element transferred.
+            cost = waves * (tm * tn + CUBE_BLOCK * (tm + tn))
+            tails = int(plan.m % tm != 0) + int(plan.n % tn != 0)
+            score = cost, waves, tails, -tm
+            if best is None or score < best[0]:
+                best = score, tm, tn, tiles
+    # The aligned 16x16 candidate is legal for every admitted layout.
+    assert best is not None
+    _, tm, tn, tiles = best
+    return replace(plan, tile_m=tm, tile_n=tn, tile_k=tk, blocks=min(tiles, max_blocks))
 
 
-def _plan_epilogue(plan, max_blocks, *, row_bias_addmm):
+def _plan_epilogue(plan, max_blocks, *, row_bias_addmm, prologue=False):
     # A square tile keeps the PTO L0C-to-UB copy pitch aligned with M and N.
     # Use one FP32 SIMD register per row. At that width, 512 BF16 elements
     # per row fill each 64 KiB L0A/L0B buffer without double buffering.
@@ -245,6 +258,9 @@ def _plan_epilogue(plan, max_blocks, *, row_bias_addmm):
     ):
         # Each tile uses one MAD and there is enough work for every Cube core.
         return replace(plan, tile_m=wide, tile_n=wide, tile_k=full_k, blocks=max_blocks)
+
+    if not prologue:
+        plan = _plan_output_tiles(plan, max_blocks, epilogue=True)
 
     # T.dual_copy splits rows, so both AIVs still receive all N columns.
     # TileLang PTO compares N to the L0C NZ pitch (M rounded up to 16).
@@ -298,7 +314,7 @@ class MatmulKernel:
         max_blocks = template.cube_cores
         addmm_scales = template.addmm_scales
         if not (prologue_nodes or epilogue_nodes or addmm_scales):
-            plan = _plan_dense_projection(plan, max_blocks)
+            plan = _plan_output_tiles(plan, max_blocks)
         if plan.batch is not None and (prologue_nodes or epilogue_nodes):
             raise NotImplementedError("TileLang matmul fusion requires 2D operands")
         if plan.dtype == torch.float32:
@@ -334,6 +350,7 @@ class MatmulKernel:
             plan = _plan_epilogue(
                 plan,
                 max_blocks,
+                prologue=bool(prologue_nodes),
                 row_bias_addmm=addmm_scales == (1, 1)
                 and len(template.inputs) == 3
                 and len(template.inputs[2].get_size()) == 1

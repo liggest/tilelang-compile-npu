@@ -15,7 +15,7 @@ from torch._inductor.virtualized import V
 
 import tilelang_compile_npu as tlcn
 from tilelang_compile_npu.codegen.matmul import (
-    _plan_dense_projection,
+    _plan_output_tiles,
     matmul_source,
     plan_matmul,
 )
@@ -100,6 +100,11 @@ class CpuCube:
     prim_func = staticmethod(lambda fn: fn)
     serial = staticmethod(range)
     min = staticmethod(min)
+    fill = staticmethod(torch.Tensor.fill_)
+
+    @staticmethod
+    def set_hf32_mode(mode):
+        assert mode is None
 
     def annotate_buffer_versions(self, versions):
         (self.stages,) = set(versions.values())
@@ -150,7 +155,7 @@ class CpuCube:
         (13, 48, 80, False, 16),
         (96, 80, 48, True, 16),
         (32, 64, 384, True, 128),
-        (64, 128, 512, True, 256),
+        (64, 128, 512, True, 128),
         (3, 16, 2, True, 16),
         (32, 64, 63, False, 64),
         (13, 48, 257, True, 256),
@@ -161,7 +166,9 @@ def test_generated_matmul_dataflow(dtype, m, n, k, transpose_rhs, tile_k):
     check_cube_dataflow(dtype, m, n, k, transpose_rhs, tile_k)
 
 
-def check_cube_dataflow(dtype, m, n, k, transpose_rhs, tile_k, batch_shape=()):
+def check_cube_dataflow(
+    dtype, m, n, k, transpose_rhs, tile_k, batch_shape=(), *, max_blocks=2
+):
     generator = torch.Generator().manual_seed(77)
     a = (torch.randint(-83, 97, (*batch_shape, m, k), generator=generator) / 256).to(
         dtype
@@ -175,13 +182,14 @@ def check_cube_dataflow(dtype, m, n, k, transpose_rhs, tile_k, batch_shape=()):
         lhs_stride=a.stride(),
         rhs_stride=b.stride(),
         dtype=dtype,
-        max_blocks=2,
+        max_blocks=max_blocks,
     )
     assert plan is not None
+    plan = _plan_output_tiles(plan, max_blocks)
     assert plan.rhs_transposed == transpose_rhs
     assert plan.rhs_storage_shape == rhs_shape
     assert plan.tile_k == tile_k
-    assert plan.blocks <= 2
+    assert plan.blocks <= max_blocks
     out = torch.full((*batch_shape, m, n), float("nan"), dtype=dtype)
     runtime = CpuCube(out)
     tree = ast.parse(matmul_source(plan))
@@ -192,6 +200,20 @@ def check_cube_dataflow(dtype, m, n, k, transpose_rhs, tile_k, batch_shape=()):
         runtime.block = block
         namespace["main"](a, b_storage, out)
     torch.testing.assert_close(out, (a.float() @ b.float()).to(dtype), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("transpose_rhs", [False, True])
+@pytest.mark.parametrize(
+    "m,n,k,batch",
+    [
+        (17, 64, 63, ()),
+        (50, 3072, 256, ()),
+        (65, 2048, 257, ()),
+        (129, 768, 257, (3,)),
+    ],
+)
+def test_output_tail_dataflow(m, n, k, batch, transpose_rhs):
+    check_cube_dataflow(torch.float32, m, n, k, transpose_rhs, 64, batch, max_blocks=28)
 
 
 @pytest.mark.parametrize("transpose_rhs", [False, True])
@@ -282,6 +304,10 @@ def test_matmul_lowers_through_compiler_source_abi(
 @pytest.mark.parametrize(
     "m,n,k,dtype,tiles,blocks",
     [
+        (50, 768, 768, torch.float32, (64, 32, 64), 24),
+        (50, 3072, 768, torch.float32, (64, 112, 64), 28),
+        (68, 768, 768, torch.float32, (48, 64, 64), 24),
+        (129, 768, 768, torch.float32, (48, 96, 64), 24),
         (128, 1024, 1024, torch.float32, (64, 80, 64), 26),
         (128, 3072, 1024, torch.float32, (64, 112, 64), 28),
         (128, 1024, 2048, torch.bfloat16, (64, 80, 128), 26),
@@ -290,7 +316,7 @@ def test_matmul_lowers_through_compiler_source_abi(
 )
 def test_projection_plan(m, n, k, dtype, tiles, blocks):
     plan = make_plan(m, n, k, dtype, transpose_rhs=True, max_blocks=28)
-    plan = _plan_dense_projection(plan, 28)
+    plan = _plan_output_tiles(plan, 28)
     assert (plan.tile_m, plan.tile_n, plan.tile_k) == tiles
     assert plan.blocks == blocks
     assert 2 * max(plan.tile_m, plan.tile_n) * plan.tile_k * dtype.itemsize <= 65536
@@ -298,16 +324,38 @@ def test_projection_plan(m, n, k, dtype, tiles, blocks):
     assert f"T.Pipelined({k // plan.tile_k}, num_stages=2)" in source
     if n % plan.tile_n:
         assert "T.fill(b_l1[valid_n:" in source
-        assert "T.copy(acc[:, :valid_n]" in source
+        rows = "" if m % plan.tile_m == 0 else str(m)
+        assert f"T.copy(acc[:{rows}, :valid_n]" in source
+
+
+def test_direct_m_tail_keeps_compact_l0_pitch():
+    plan = make_plan(68, 768, 768, torch.float32, transpose_rhs=True, max_blocks=28)
+    source = matmul_source(_plan_output_tiles(plan, 28))
+    # The second 48-row tile has 20 valid rows. Its physical pitch is 32.
+    assert "padded_m = T.min(80 - row, 48)" in source
+    assert "T.copy(a_l1[:padded_m, :], a_l0[:padded_m, :])" in source
+    assert "T.gemm(a_l0[:padded_m, :], b_l0, acc[:padded_m, :]" in source
+    assert "T.copy(acc[:valid_m, :], C[" in source
+
+
+@pytest.mark.parametrize(
+    "cores,tn,blocks", [(24, 128, 24), (28, 112, 28), (32, 96, 32), (36, 96, 32)]
+)
+def test_output_tiles_follow_device_capacity(cores, tn, blocks):
+    plan = make_plan(
+        50, 3072, 768, torch.float32, transpose_rhs=False, max_blocks=cores
+    )
+    plan = _plan_output_tiles(plan, cores)
+    assert (plan.tile_m, plan.tile_n, plan.blocks) == (64, tn, blocks)
 
 
 @pytest.mark.parametrize(
     "m,n,k,transpose",
-    [(128, 1024, 1024, False), (64, 64, 1024, True), (128, 1024, 513, True)],
+    [(32, 64, 1024, False), (64, 64, 1024, True), (128, 1024, 513, True)],
 )
 def test_projection_keeps_original_plan(m, n, k, transpose):
     plan = make_plan(m, n, k, torch.float32, transpose_rhs=transpose, max_blocks=28)
-    assert _plan_dense_projection(plan, 28) is plan
+    assert _plan_output_tiles(plan, 28) is plan
 
 
 @pytest.mark.parametrize(
