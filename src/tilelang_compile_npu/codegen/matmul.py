@@ -53,8 +53,8 @@ class MatmulPlan:
     def supports_fp32_epilogue(self) -> bool:
         # One padded N tile can keep its Cube width through the handoff
         # when the L0C-to-UB copy pitch also fits the M tile.
-        return self.has_full_output_tiles or (
-            self.m % self.tile_m == 0 and self.n < self.tile_n <= self.tile_m
+        return self.m >= CUBE_BLOCK and (
+            self.n % self.tile_n == 0 or self.n < self.tile_n <= self.tile_m
         )
 
 
@@ -118,7 +118,10 @@ def plan_matmul(
     # A narrow FP32 N tail can use one complete Cube tile and a cropped store.
     if n % 16 and (dtype != torch.float32 or n > 32):
         return None
-    if m >= 16 and m % 16:
+    # New M tails require aligned output columns. Preserve the existing
+    # FP16 fallback until PTO supports FP32-to-FP16 L0C stores (#4132).
+    partial_m = m >= CUBE_BLOCK and m % CUBE_BLOCK != 0
+    if partial_m and (n % CUBE_BLOCK or dtype == torch.float16):
         return None
     if tuple(lhs_stride[-2:]) != (k, 1):
         return None
@@ -127,6 +130,9 @@ def plan_matmul(
         return None
 
     tile_m = 32 if m % 32 == 0 else 16
+    if partial_m:
+        # One padded tile for short matrices, bounded rows for larger ones.
+        tile_m = min(64, ceildiv(m, CUBE_BLOCK) * CUBE_BLOCK)
     if n % 16:
         tile_n = 16 if n < 16 else 32
     else:
@@ -137,7 +143,7 @@ def plan_matmul(
     else:
         # Keep storage aligned. Only the final transfer and MAD use the tail K.
         tile_k = min(256, ceildiv(k, 16) * 16)
-    tiles = max(1, m // tile_m) * max(1, n // tile_n)
+    tiles = ceildiv(m, tile_m) * ceildiv(n, tile_n)
     blocks = min((batch or 1) * tiles, int(max_blocks))
     # Both views are dense and zero-offset. For A @ A.T, the two input
     # regions agree at every K step only if all rows fit one output tile.
@@ -240,9 +246,14 @@ def _plan_epilogue(plan, max_blocks, *, row_bias_addmm):
         # Each tile uses one MAD and there is enough work for every Cube core.
         return replace(plan, tile_m=wide, tile_n=wide, tile_k=full_k, blocks=max_blocks)
 
-    # PTO derives the L0C-to-UB copy pitch from the M extent rounded up to 16.
-    tile_n = min(plan.tile_n, plan.tile_m)
-    tiles = max(1, plan.m // plan.tile_m) * max(1, plan.n // tile_n)
+    # T.dual_copy splits rows, so both AIVs still receive all N columns.
+    # TileLang PTO compares N to the L0C NZ pitch (M rounded up to 16).
+    # Ascend can copy wider tiles, but both targets share this plan.
+    tile_n = plan.tile_n
+    while tile_n > plan.tile_m:
+        # Keep the power-of-two Vector width when M rounds up to 48.
+        tile_n //= 2
+    tiles = ceildiv(plan.m, plan.tile_m) * ceildiv(plan.n, tile_n)
     return replace(plan, tile_n=tile_n, blocks=min(tiles, max_blocks))
 
 
@@ -462,7 +473,7 @@ def matmul_source(
     b_transposed = plan.rhs_transposed or 1 not in prologues
     b_l1_src = "a_l1" if plan.shared_l1 else "b_l1"
     tiles_n = ceildiv(plan.n, tn)
-    tiles_m = max(1, plan.m // tm)
+    tiles_m = ceildiv(plan.m, tm)
     tile_count = (plan.batch or 1) * tiles_m * tiles_n
     batch_index = "batch, " if plan.batch is not None else ""
     if params is None:
@@ -493,6 +504,8 @@ def matmul_source(
         if mixed
         else f"T.Kernel({blocks}) as bx"
     )
+    m_tail = plan.m > tm and plan.m % tm != 0
+    n_tail = plan.n > tn and plan.n % tn != 0
     short_rows = f"[:{valid_m}, :]" if valid_m < tm else ""
     short_rhs = f"[:{valid_n}, :]" if valid_n < tn else ""
     copy_rows = "" if epilogue or full_precision else short_rows
@@ -502,6 +515,13 @@ def matmul_source(
         # Both Vector subcores receive the same number of accumulator rows.
         mad_m = epilogue.cube_rows
         gemm_rows = f"[:{mad_m}, :]"
+    # A direct L0C store infers its pitch from the valid rows rounded to 16.
+    # Match it in both the L0A copy and MAD if the last tile loses a fractal.
+    padded_m = ceildiv(plan.m, CUBE_BLOCK) * CUBE_BLOCK
+    compact_m = not epilogue and m_tail and padded_m % tm != 0
+    if compact_m:
+        mad_m = "padded_m"
+        copy_rows = gemm_rows = "[:padded_m, :]"
     steps = ceildiv(plan.k, tk)
     pipeline_tiles = steps == 1 and stages > 1
     k_width = tk
@@ -515,14 +535,18 @@ def matmul_source(
         rhs_l1 = f"[:{valid_n}, :{k_width}]"
         lhs_mad = f"[:{mad_m}, :{k_width}]"
         rhs_mad = f"[:, :{k_width}]"
-    output_region = short_rows
-    if short_rhs:
-        output_region = f"[:{valid_m}, :{valid_n}]"
-    n_tail = plan.n > tn and plan.n % tn
+    k_end = k_width if plan.k % tk else ""
+    if m_tail:
+        valid_m = "valid_m"
+        lhs_l1 = f"[:valid_m, :{k_end}]"
     if n_tail:
         valid_n = "valid_n"
-        rhs_l1 = "[:valid_n, :]"
-        output_region = "[:, :valid_n]"
+        rhs_l1 = f"[:valid_n, :{k_end}]"
+    output_region = ""
+    if short_rows or short_rhs or m_tail or n_tail:
+        m_end = valid_m if short_rows or short_rhs or m_tail else ""
+        n_end = valid_n if short_rhs or n_tail else ""
+        output_region = f"[:{m_end}, :{n_end}]"
     with source.indent():
         source.writeline(f"with {launch}:")
         with source.indent():
@@ -571,6 +595,10 @@ def matmul_source(
                     else:
                         source.writeline(f"row = tile // {tiles_n} * {tm}")
                     source.writeline(f"col = tile % {tiles_n} * {tn}")
+                    if m_tail:
+                        source.writeline(f"valid_m = T.min({plan.m} - row, {tm})")
+                    if compact_m:
+                        source.writeline(f"padded_m = T.min({padded_m} - row, {tm})")
                     if n_tail:
                         source.writeline(f"valid_n = T.min({plan.n} - col, {tn})")
                     if not pipeline_tiles:
@@ -596,6 +624,12 @@ def matmul_source(
                             )
                             if (epilogue or full_precision) and short_rows:
                                 source.writeline(f"T.fill(a_l1[{valid_m}:{tm}, :], 0)")
+                            if m_tail:
+                                source.writeline(f"if valid_m < {tm}:")
+                                with source.indent():
+                                    source.writeline(
+                                        f"T.fill(a_l1[valid_m:{tm}, :], 0)"
+                                    )
                         if 1 not in prologues and not plan.shared_l1:
                             if plan.rhs_transposed:
                                 source.writeline(

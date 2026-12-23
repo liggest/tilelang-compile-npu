@@ -207,6 +207,8 @@ def matmul_template(a, b, *, bias=None, alpha=1, beta=1):
                 and plan.tile_m >= 2 * CUBE_BLOCK
             )
         )
+        # The prologue currently stages full tiles or one short first tile.
+        and (plan.m < CUBE_BLOCK or plan.m % CUBE_BLOCK == 0)
         and plan.batch is None
         and plan.k % PROLOGUE_TILE == 0
         and a_storage.get_name() != b_storage.get_name()

@@ -63,7 +63,8 @@ def make_plan(m, n, k, dtype, *, transpose_rhs, max_blocks=2):
         {"lhs_shape": (32, 64, 1)},
         {"lhs_shape": (sympy.Symbol("m", positive=True), 64)},
         {"lhs_shape": (0, 64)},
-        {"lhs_shape": (17, 64)},
+        {"lhs_shape": (17, 64)},  # PTO FP16 L0C store.
+        {"lhs_shape": (17, 64), "rhs_shape": (64, 24), "dtype": torch.float32},
         {"lhs_shape": (32, 0), "rhs_shape": (0, 64), "lhs_stride": (0, 1)},
         {"rhs_shape": (64, 63)},
         {"rhs_shape": (32, 64)},

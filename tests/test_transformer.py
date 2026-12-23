@@ -64,6 +64,10 @@ def test_clip_layer_fullgraph(target, vision):
     calls = [
         ast.unparse(node.func) for node in ast.walk(call) if isinstance(node, ast.Call)
     ]
+    if not vision:
+        assert "torch.ops.aten.mm.default" not in calls
+        assert "torch.ops.aten.addmm.default" not in calls
+        assert sum("T.gemm(" in kernels.get(name, "") for name in calls) == 6
     assert "torch.ops.npu.npu_fusion_attention.default" in calls
     assert not any(
         "layer_norm" in name or "_transformer_encoder_layer" in name for name in calls

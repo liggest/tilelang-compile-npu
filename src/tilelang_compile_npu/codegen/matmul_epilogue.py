@@ -24,9 +24,12 @@ class MatmulEpilogue:
         self.tile_n = plan.tile_n
         self.valid_n = min(plan.n, plan.tile_n)
         self.valid_rows = min(plan.m, plan.tile_m)
+        self.m_tail = plan.m > plan.tile_m and plan.m % plan.tile_m != 0
         self.half_rows = (self.valid_rows + 1) // 2
         self.cube_rows = 2 * self.half_rows
-        # vld reads a full register, even on the last row of a narrow N tile.
+        # vld reads a full register even on the last row. The padding
+        # below assumes tile_n divides lanes. valid_n is constant across
+        # tiles, including the supported single padded N tile.
         self.ub_rows = self.half_rows + self.lanes // self.tile_n - 1
         self.allocations = IndentedBuffer()
         self.allocations.writeline(
@@ -105,9 +108,10 @@ class MatmulEpilogue:
         self.allocations.writeline(
             f'{tile} = T.alloc_shared(({self.cube_rows},), "{FLOAT_DTYPES[dtype]}")'
         )
-        self.loads.writeline(
-            f"T.copy({param}[row:row + {self.valid_rows}, 0], {tile}[:{self.valid_rows}])"
-        )
+        rows = "valid_m" if self.m_tail else self.valid_rows
+        if self.m_tail:
+            self.loads.writeline(f"T.fill({tile}, 0)")
+        self.loads.writeline(f"T.copy({param}[row:row + {rows}, 0], {tile}[:{rows}])")
         if self.valid_rows < self.cube_rows:
             self.loads.writeline(f"T.fill({tile}[{self.valid_rows}:], 0)")
         pointer = f"{tile}[sid * {self.half_rows} + vector]"
@@ -127,7 +131,7 @@ class MatmulEpilogue:
                     f"T.copy({param}[{row}:{row} + {rows}, col:col + {n}], "
                     f"{tile}[:{rows}, {columns}])"
                 )
-            if rows < self.ub_rows:
+            if not self.m_tail and rows < self.ub_rows:
                 source.writeline(f"T.fill({tile}[{rows}:, :], 0)")
 
     def addmm(self, dtype, bias, alpha, beta):
@@ -213,8 +217,20 @@ class MatmulEpilogue:
         if self.ub_rows > self.half_rows:
             source.writeline(f"T.fill(acc_ub[{self.half_rows}:, :], 0)")
         source.splice(self.loads)
+        if self.m_tail:
+            # Keep both subcores in dual_copy, even if only one has valid rows.
+            source.writeline(f"out_row = row + {self.half_rows} * sid")
+            source.writeline(
+                f"valid_rows = T.min({self.half_rows}, {self.shape[0]} - out_row)"
+            )
         if self.residuals:
-            if self.valid_rows == self.cube_rows:
+            if self.m_tail:
+                for param in self.residuals:
+                    source.writeline(f"T.fill({param}_ub, 0)")
+                source.writeline("if valid_rows > 0:")
+                with source.indent():
+                    self._emit_residual_loads(source, "out_row", "valid_rows")
+            elif self.valid_rows == self.cube_rows:
                 source.writeline(f"residual_row = row + sid * {self.half_rows}")
                 self._emit_residual_loads(source, "residual_row", self.half_rows)
             else:
@@ -236,6 +252,11 @@ class MatmulEpilogue:
         """)
         with source.indent(2):
             source.splice(self.compute)
+        if self.m_tail:
+            source.writeline("if valid_rows > 0:")
+            with source.indent():
+                source.splice(self.stores)
+            return
         if self.valid_rows == self.cube_rows:
             source.writeline(f"out_row = row + {self.half_rows} * sid")
             source.writeline(f"valid_rows = {self.half_rows}")

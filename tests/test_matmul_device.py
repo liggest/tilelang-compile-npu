@@ -335,12 +335,59 @@ def test_addmm_with_short_odd_m_and_k_tail(target, dtype):
     torch.testing.assert_close(result, torch.addmm(*args), rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("case", ["partial-m", "partial-n", "offset"])
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+@pytest.mark.parametrize(
+    "op,m,n,k,dtype",
+    [
+        ("mm", 17, 64, 63, torch.float32),
+        ("mm", 50, 3072, 768, torch.float32),
+        ("mm", 65, 2048, 257, torch.float32),
+        ("mm", 68, 768, 768, torch.float32),
+        ("mm", 33, 64, 96, torch.float32),
+        ("mm", 65, 128, 512, torch.bfloat16),
+        ("bmm", 129, 768, 257, torch.float32),
+        ("addmm", 50, 768, 768, torch.float32),
+        ("addmm", 33, 64, 96, torch.float32),
+        ("residual", 97, 768, 256, torch.float32),
+        ("residual", 129, 128, 257, torch.bfloat16),
+    ],
+)
+def test_output_tile_boundaries(target, op, m, n, k, dtype):
+    from test_matmul_epilogue import wrapper_kernels
+
+    def fn(a, weight, c, scale):
+        if op == "mm":
+            return torch.mm(a, weight)
+        if op == "bmm":
+            return torch.bmm(a, weight.transpose(-1, -2))
+        if op == "addmm":
+            return torch.addmm(c, a, weight.t())
+        return (torch.mm(a, weight.t()) + c).relu() * scale
+
+    rng = torch.Generator().manual_seed(80)
+    batch = (3,) if op == "bmm" else ()
+    shapes = [
+        (*batch, m, k),
+        (k, n) if op == "mm" else (*batch, n, k),
+        (m, n) if op == "residual" else (n,),
+        (m, 1),
+    ]
+    args = [torch.randint(-2, 3, shape, generator=rng).to(dtype) for shape in shapes]
+    result, (wrapper,) = run_and_get_code(
+        compile_mm(fn, target), *(x.npu() for x in args)
+    )
+    (source,) = wrapper_kernels(wrapper).values()
+    assert "T.gemm(" in source
+    assert ("T.dual_copy(acc" in source) == (op in ("residual", "addmm"))
+    torch.testing.assert_close(result.cpu(), fn(*args), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("case", ["partial-mn", "partial-n", "offset"])
 def test_compiled_mm_uses_native_fallback(case, tmp_path):
-    m = 17 if case == "partial-m" else 32
+    m = 17 if case == "partial-mn" else 32
     k = 63
-    n = 63 if case == "partial-n" else 64
-    dtype = torch.float32 if case == "partial-m" else torch.float16
+    n = 63 if case == "partial-n" else (24 if case == "partial-mn" else 64)
+    dtype = torch.float32 if case == "partial-mn" else torch.float16
     if case == "offset":
         a = torch.randn(m * k + 1, device="npu", dtype=dtype)[1:].view(m, k)
         assert a.is_contiguous() and a.storage_offset() == 1
