@@ -13,7 +13,7 @@ from torch._inductor.virtualized import V
 
 from .indexing import FLOAT_DTYPES
 from .matmul_epilogue import MatmulEpilogue
-from .matmul_prologue import PROLOGUE_TILE, MatmulPrologue
+from .matmul_prologue import CUBE_BLOCK, PROLOGUE_TILE, MatmulPrologue
 
 
 @dataclass(frozen=True)
@@ -29,7 +29,6 @@ class MatmulPlan:
     blocks: int
     batch: int | None = None
     simt_threads: int | None = None
-    pipeline_k: bool = False
 
     def matrix_shape(self, rows: int, cols: int) -> tuple[int, ...]:
         return (rows, cols) if self.batch is None else (self.batch, rows, cols)
@@ -202,7 +201,6 @@ def _plan_dense_projection(plan, max_blocks):
         tile_n=tn,
         tile_k=tk,
         blocks=min(tiles, max_blocks),
-        pipeline_k=True,
     )
 
 
@@ -385,11 +383,54 @@ def _emit_simt_bmm(source, plan):
         """)
 
 
+def _plan_cube_pipeline(plan: MatmulPlan, rounds: int, *, prologues, epilogue):
+    """Choose K width and pipeline depth after fusion has fixed the output tile."""
+    tk = plan.tile_k
+    if prologues:
+        # The Vector producers own the K tile and its synchronization.
+        return tk, 1
+
+    # Shorten full Cube tiles if necessary to fit two copies in L0A/L0B.
+    # Keep the wide single-MAD addmm tile and partial K tiles intact.
+    l0_bytes = 64 * 1024
+    if not epilogue and plan.k >= tk:
+        width = max(plan.tile_m, plan.tile_n)
+        limit = l0_bytes // (2 * width * plan.dtype.itemsize)
+        tk = min(tk, limit // CUBE_BLOCK * CUBE_BLOCK)
+
+    # Overlap K steps or independent outputs, never both. A partial Vector
+    # store can branch on the subcore, so keep it out of the pipelined loop.
+    steps = ceildiv(plan.k, tk)
+    iterations = steps if steps > 1 else rounds
+    if iterations < 2 or (steps == 1 and epilogue and not plan.has_full_output_tiles):
+        return tk, 1
+
+    a_bytes = plan.tile_m * tk * plan.dtype.itemsize
+    b_bytes = plan.tile_n * tk * plan.dtype.itemsize
+    l1_bytes = a_bytes + b_bytes
+    acc_bytes = plan.tile_m * plan.tile_n * torch.float32.itemsize
+
+    # Allow at least two iterations per extra stage to amortize setup and
+    # drain. Small transfers benefit most from deeper buffering.
+    stages = 2
+    if l1_bytes <= 4 * 1024:
+        # Each stage uses two of the eight MTE2-to-MTE1 events.
+        stages = min(max(2, ceildiv(iterations, 2)), 4)
+    elif steps >= 8 and plan.dtype.itemsize == 2 and l1_bytes <= 16 * 1024:
+        # Long low-precision reductions can hide larger transfers. Four
+        # stages also leave enough events for two independent inputs.
+        stages = 4
+
+    if steps == 1:
+        stages = min(stages, (256 * 1024) // acc_bytes)
+    return tk, min(stages, (512 * 1024) // l1_bytes, l0_bytes // max(a_bytes, b_bytes))
+
+
 def matmul_source(
     plan: MatmulPlan, *, params=None, prologues=None, epilogue=None
 ) -> str:
     """Emit a tiny batched dot product or a Cube kernel with optional Vector stages."""
-    tm, tn, tk = plan.tile_m, plan.tile_n, plan.tile_k
+    tm, tn = plan.tile_m, plan.tile_n
     valid_m = min(plan.m, tm)
     valid_n = min(plan.n, tn)
     full_precision = plan.dtype == torch.float32
@@ -398,7 +439,6 @@ def matmul_source(
     prologues = prologues or {}
     mixed = bool(prologues) or epilogue is not None
     b_transposed = plan.rhs_transposed or 1 not in prologues
-    b_shape = (tn, tk) if b_transposed else (tk, tn)
     tiles_n = ceildiv(plan.n, tn)
     tiles_m = max(1, plan.m // tm)
     tile_count = (plan.batch or 1) * tiles_m * tiles_n
@@ -422,6 +462,10 @@ def matmul_source(
         _emit_simt_bmm(source, plan)
         return source.getvalue()
     rounds, tail = divmod(tile_count, blocks)
+    tk, stages = _plan_cube_pipeline(
+        plan, rounds, prologues=prologues, epilogue=epilogue
+    )
+    b_shape = (tn, tk) if b_transposed else (tk, tn)
     launch = (
         f"T.MixedKernel({blocks}) as (bx, sid)"
         if mixed
@@ -437,14 +481,7 @@ def matmul_source(
         mad_m = epilogue.cube_rows
         gemm_rows = f"[:{mad_m}, :]"
     steps = ceildiv(plan.k, tk)
-    # With one K tile, overlap independent BMM outputs across iterations.
-    # Reserve two copies of each operand in the 64 KiB L0A and L0B buffers.
-    pipeline_tiles = (
-        plan.batch is not None
-        and steps == 1
-        and tile_count >= 2 * blocks
-        and 2 * max(tm, tn) * tk * plan.dtype.itemsize <= 64 * 1024
-    )
+    pipeline_tiles = steps == 1 and stages > 1
     k_width = tk
     lhs_l1, rhs_l1 = short_rows, short_rhs
     lhs_mad, rhs_mad = gemm_rows, ""
@@ -459,7 +496,7 @@ def matmul_source(
     output_region = short_rows
     if short_rhs:
         output_region = f"[:{valid_m}, :{valid_n}]"
-    n_tail = plan.pipeline_k and plan.n % tn
+    n_tail = plan.n > tn and plan.n % tn
     if n_tail:
         valid_n = "valid_n"
         rhs_l1 = "[:valid_n, :]"
@@ -480,8 +517,8 @@ def matmul_source(
                 source.splice(prologue.allocations)
             if epilogue:
                 source.splice(epilogue.allocations)
-            # Mixed subcores need identical trip counts. Keep the pipelined
-            # tile loop free of branches and inner loops for AutoSchedule.
+            # Mixed subcores need identical trip counts. A pipelined tile
+            # loop must also avoid a branch around the last partial round.
             guard_tile = not (mixed or pipeline_tiles)
             round_bound = (
                 f"({tile_count + blocks - 1} - bx) // {blocks}"
@@ -489,15 +526,16 @@ def matmul_source(
                 else rounds + bool(tail)
             )
             tile_loop = f"T.serial({round_bound})"
-            if plan.pipeline_k:
-                source.writeline(
-                    "T.annotate_buffer_versions({a_l1: 2, b_l1: 2, a_l0: 2, b_l0: 2})"
-                )
+            if stages > 1:
+                # K steps accumulate into one L0C tile. Only independent
+                # outputs can use a different accumulator per stage.
+                buffers = ("a_l1", "b_l1", "a_l0", "b_l0")
+                if pipeline_tiles:
+                    buffers += ("acc",)
+                versions = ", ".join(f"{name}: {stages}" for name in buffers)
+                source.writeline(f"T.annotate_buffer_versions({{{versions}}})")
             if pipeline_tiles:
-                source.writeline(
-                    "T.annotate_buffer_versions({a_l1: 2, b_l1: 2, a_l0: 2, b_l0: 2, acc: 2})"
-                )
-                tile_loop = f"T.Pipelined({round_bound}, num_stages=2)"
+                tile_loop = f"T.Pipelined({round_bound}, num_stages={stages})"
             source.writeline(f"for iteration in {tile_loop}:")
             with source.indent():
                 source.writeline(f"tile = iteration * {blocks} + bx")
@@ -513,8 +551,8 @@ def matmul_source(
                     if n_tail:
                         source.writeline(f"valid_n = T.min({plan.n} - col, {tn})")
                     if not pipeline_tiles:
-                        if plan.pipeline_k:
-                            k_loop = f"T.Pipelined({steps}, num_stages=2)"
+                        if stages > 1:
+                            k_loop = f"T.Pipelined({steps}, num_stages={stages})"
                         elif prologues:
                             k_loop = f"T.Pipelined({steps}, num_stages=1)"
                         else:

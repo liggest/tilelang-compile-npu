@@ -45,6 +45,45 @@ def scale_then_transpose_mm(x, weight, scale):
 
 
 @pytest.mark.parametrize("target", ["ascend", "pto"])
+@pytest.mark.parametrize("k,stages", [(16, 4), (64, 2)])
+def test_addmm_pipeline_across_outputs(target, k, stages):
+    from test_matmul_epilogue import wrapper_kernels
+
+    def fn(a, b, c):
+        return torch.addmm(c, a, b, alpha=0.5, beta=-1).relu()
+
+    rng = torch.Generator().manual_seed(48)
+    args = tuple(
+        torch.randint(-4, 5, shape, generator=rng).float()
+        for shape in [(512, k), (k, 512), (512,)]
+    )
+    result, (wrapper,) = run_and_get_code(
+        compile_mm(fn, target), *(arg.npu() for arg in args)
+    )
+    (source,) = wrapper_kernels(wrapper).values()
+    assert (
+        f"for iteration in T.Pipelined((283 - bx) // 28, num_stages={stages})" in source
+    )
+    assert "T.dual_copy(acc" in source and "T.simd.vrelu(" in source
+    torch.testing.assert_close(result.cpu(), fn(*args), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+def test_mm_pipeline_retiles_k_tail(target):
+    from test_matmul_epilogue import wrapper_kernels
+
+    rng = torch.Generator().manual_seed(12)
+    a = torch.randint(-4, 5, (256, 513), generator=rng).float()
+    b = torch.randint(-4, 5, (513, 512), generator=rng).float()
+    result, (wrapper,) = run_and_get_code(
+        compile_mm(torch.mm, target), a.npu(), b.npu()
+    )
+    (source,) = wrapper_kernels(wrapper).values()
+    assert "for step in T.Pipelined(5, num_stages=2)" in source
+    torch.testing.assert_close(result.cpu(), a @ b, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("target", ["ascend", "pto"])
 @pytest.mark.parametrize(
     "m,n,dtype", [(192, 1296, torch.float32), (256, 1536, torch.bfloat16)]
 )

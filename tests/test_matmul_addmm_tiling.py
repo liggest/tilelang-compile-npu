@@ -10,11 +10,15 @@ def row_bias_addmm(a, b, bias):
     return torch.addmm(bias, a, b)
 
 
-def check_tile(source, tile_m, tile_n, tile_k, steps, blocks):
+def check_tile(source, tile_m, tile_n, tile_k, steps, blocks, stages):
     assert f"T.MixedKernel({blocks})" in source
     assert f"a_l0 = T.alloc_l0a(({tile_m}, {tile_k})," in source
     assert f"b_l0 = T.alloc_l0b(({tile_n}, {tile_k})," in source
-    assert f"for step in T.serial({steps}):" in source
+    if stages == 1:
+        assert f"for step in T.serial({steps}):" in source
+    else:
+        assert f"for step in T.Pipelined({steps}, num_stages={stages}):" in source
+        assert "acc: " not in source
     assert f"mask = T.simd.update_mask({tile_n}, 32)" in source
 
 
@@ -29,7 +33,7 @@ def test_wide_addmm_shared_frontend(m, n, offline_codegen):
     for target in ("ascend", "pto"):
         wrapper = offline_codegen(row_bias_addmm, args, target)
         (source,) = wrapper_kernels(wrapper).values()
-        check_tile(source, 64, 64, 512, 1, 28)
+        check_tile(source, 64, 64, 512, 1, 28, stages=1)
         assert "T.dual_copy(acc[:64, :], acc_ub[:32, :])" in source
         assert "T.copy(bias[col:col + 64], bias_ub[:64])" in source
         sources.append(source)
@@ -70,6 +74,8 @@ def test_addmm_retains_legacy_tile(
 
     wrapper = offline_codegen(graph, (a, b, bias), "ascend")
     (source,) = wrapper_kernels(wrapper).values()
-    check_tile(source, tile_m, tile_m, tile_k, k // tile_k, blocks)
+    check_tile(
+        source, tile_m, tile_m, tile_k, k // tile_k, blocks, 4 if tile_k == 16 else 2
+    )
     if case == "epilogue":
         assert "T.simd.vrelu(" in source

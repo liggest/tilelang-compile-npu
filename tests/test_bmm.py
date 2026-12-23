@@ -41,17 +41,16 @@ def test_bmm_keeps_shared_storage_and_batch_dimension(offline_codegen):
 
 
 @pytest.mark.parametrize(
-    "k,n,pipelined",
-    [(13, 32, True), (128, 64, True), (129, 64, False), (257, 16, False)],
+    "k,n,axis",
+    [(13, 32, "tiles"), (128, 64, "tiles"), (129, 64, None), (257, 16, "k")],
 )
-def test_bmm_pipeline_requires_one_k_tile_and_room_in_l0(
-    offline_codegen, k, n, pipelined
-):
+def test_bmm_pipeline_axis_and_l0_capacity(offline_codegen, k, n, axis):
     args = (torch.empty(61, 8, k), torch.empty(61, k, n))
     ((_, source),) = wrapper_kernels(offline_codegen(torch.bmm, args, "ascend")).items()
-    assert ("T.Pipelined((88 - bx) // 28, num_stages=2)" in source) == pipelined
-    assert ("T.annotate_buffer_versions" in source) == pipelined
-    assert ("for step in " in source) != pipelined
+    assert ("T.Pipelined((88 - bx) // 28, num_stages=2)" in source) == (axis == "tiles")
+    assert ("for step in T.Pipelined(2, num_stages=2)" in source) == (axis == "k")
+    assert ("T.annotate_buffer_versions" in source) == (axis is not None)
+    assert ("acc: 2" in source) == (axis == "tiles")
 
 
 def test_bmm_keeps_2d_fusion_stages_separate(offline_codegen):
@@ -104,6 +103,9 @@ def test_bmm_fallback(offline_codegen, case):
     "batch,m,k,n,layout,dtype,kernel",
     [
         (2, 8, 64, 32, "dense", torch.float32, "cube"),
+        (145, 7, 13, 8, "transposed", torch.float32, "cube"),
+        (257, 8, 16, 8, "dense", torch.float32, "cube"),
+        (256, 16, 32, 16, "dense", torch.bfloat16, "cube"),
         (256, 5, 16, 5, "gram", torch.float32, "cube"),
         (1024, 5, 16, 5, "gram", torch.float32, "simt"),
         (1025, 4, 13, 7, "dense", torch.float32, "simt"),
@@ -121,6 +123,7 @@ def test_bmm_fallback(offline_codegen, case):
         (7, 8, 95, 32, "transposed", torch.bfloat16, "cube"),
         (5, 11, 511, 7, "transposed", torch.float32, "cube"),
         (3, 8, 513, 32, "dense", torch.float32, "cube"),
+        (3, 8, 513, 64, "dense", torch.float32, "cube"),
     ],
 )
 def test_compiled_bmm(batch, m, k, n, layout, dtype, kernel, target):

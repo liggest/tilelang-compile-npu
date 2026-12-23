@@ -100,6 +100,14 @@ class CpuCube:
     serial = staticmethod(range)
     min = staticmethod(min)
 
+    def annotate_buffer_versions(self, versions):
+        (self.stages,) = set(versions.values())
+
+    def Pipelined(self, length, *, num_stages):
+        # Replay the data dependencies in order, without hardware overlap.
+        assert 1 < num_stages == self.stages <= length
+        return range(length)
+
     @staticmethod
     def alloc_l1(shape, dtype):
         return torch.full(shape, float("nan"), dtype=getattr(torch, dtype))
