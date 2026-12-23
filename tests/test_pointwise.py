@@ -527,7 +527,7 @@ def test_unsupported_layouts_and_dtype(target, unsupported):
         a = _tensor((1,)).expand(65)
         assert a.stride() == (0,)
     else:
-        a = torch.randint(0, 10, (65,), device="npu", dtype=torch.int32)
+        a = torch.randint(0, 10, (65,), device="npu", dtype=torch.int16)
     b = a.clone() if unsupported == "dtype" else _tensor(a.shape)
     compiled = torch.compile(
         OPERATIONS["add"],

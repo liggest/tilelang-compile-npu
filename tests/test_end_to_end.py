@@ -172,7 +172,7 @@ def _run_case(target, case, numel, output_dir, *, dump_options=False):
     )
     with torch.inference_mode():
         if case == "dtype":
-            a = torch.randint(-8, 8, (numel,), device="npu", dtype=torch.int32)
+            a = torch.randint(-8, 8, (numel,), device="npu", dtype=torch.int16)
             b = torch.randint_like(a, -8, 8)
         else:
             a = torch.randn(numel, device="npu", dtype=torch.float32)
