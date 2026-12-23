@@ -50,7 +50,9 @@ def register_matmul_lowerings():
 
 
 class TileLangMatmulBuffer(ir.TemplateBuffer):
-    def __init__(self, plan, device, inputs, *, prologue_inputs, addmm_scales):
+    def __init__(
+        self, plan, device, inputs, *, properties, prologue_inputs, addmm_scales
+    ):
         super().__init__(
             layout=ir.FixedLayout(device, plan.dtype, list(plan.output_shape)),
             inputs=inputs,
@@ -58,6 +60,9 @@ class TileLangMatmulBuffer(ir.TemplateBuffer):
             allowed_prologue_inps=prologue_inputs or None,
         )
         self.plan = plan
+        # Fusion may change the tile count. Keep the hardware limits from
+        # lowering separate from the initial launch grid in plan.blocks.
+        self.cube_cores = properties.cube_core_num
         self.addmm_scales = addmm_scales
         if not prologue_inputs:
             self.allow_prologue_fusion = False
@@ -222,6 +227,7 @@ def matmul_template(a, b, *, bias=None, alpha=1, beta=1):
             plan,
             device,
             inputs,
+            properties=properties,
             prologue_inputs=prologue_inputs,
             addmm_scales=addmm_scales,
         )

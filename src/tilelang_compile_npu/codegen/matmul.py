@@ -267,10 +267,9 @@ class MatmulArguments:
 class MatmulKernel:
     """Plan and replay exactly the producer and consumer lists from Inductor."""
 
-    def __init__(
-        self, template, prologue_nodes, epilogue_nodes, *, eliminated, max_blocks
-    ):
+    def __init__(self, template, prologue_nodes, epilogue_nodes, *, eliminated):
         plan = template.plan
+        max_blocks = template.cube_cores
         addmm_scales = template.addmm_scales
         if not (prologue_nodes or epilogue_nodes or addmm_scales):
             plan = _plan_dense_projection(plan, max_blocks)
@@ -338,9 +337,7 @@ class MatmulKernel:
         ):
             raise NotImplementedError("TileLang requires independent matmul prologues")
         if epilogue_nodes or addmm_scales:
-            self.epilogue = MatmulEpilogue(
-                plan, template.get_name(), self.args, eliminated
-            )
+            self.epilogue = MatmulEpilogue(plan, template, self.args, eliminated)
             if addmm_scales:
                 (bias,) = template.inputs[2:] or (None,)
                 self.epilogue.addmm(plan.dtype, bias, *addmm_scales)

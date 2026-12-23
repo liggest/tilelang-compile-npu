@@ -2,6 +2,7 @@
 
 import ast
 from contextlib import contextmanager
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -187,7 +188,7 @@ def test_candidate_matmul_preserves_shared_operand_storage_and_bias_view():
         return matmul_template(a, b, bias=bias)
 
     with patch.object(torch, "npu", create=True) as npu:
-        npu.get_device_properties.return_value.cube_core_num = 24
+        npu.get_device_properties.return_value = SimpleNamespace(cube_core_num=24)
         with (
             tilelang_graph(
                 lambda x, bias: torch.addmm(bias, x, x.T),
@@ -201,6 +202,8 @@ def test_candidate_matmul_preserves_shared_operand_storage_and_bias_view():
             (node,) = scheduler.nodes
             assert node.is_template()
             _, module = scheduler.compile_kernel([node])
+            # Lowering already captured the target limits for candidate replay.
+            npu.get_device_properties.assert_called_once()
             left, right, bias, out = module.get_args()
             assert left.data_ptr() == right.data_ptr()
             assert left.shape == right.shape == (32, 64)

@@ -13,8 +13,8 @@ from .ops import PackedVector, TileLangOpsHandler
 class MatmulEpilogue:
     lanes = 64
 
-    def __init__(self, plan, mm, args, eliminated):
-        self.mm = mm
+    def __init__(self, plan, template, args, eliminated):
+        self.template = template
         self.eliminated = eliminated
         self.removed_buffers = set()
         self.args = args
@@ -64,7 +64,7 @@ class MatmulEpilogue:
         if name in self.values:
             return self.values[name]
 
-        if name == self.mm and same_row:
+        if name == self.template.get_name() and same_row:
             acc = self.ops.load_vector("acc_flat[offset]", torch.float32)
             # An unfused consumer reads the low-precision mm result. Preserve
             # that rounding before the scheduler's pointwise arithmetic.
@@ -162,7 +162,7 @@ class MatmulEpilogue:
                 )
         elif alpha != 1:
             value = self.ops.mul(value, alpha)
-        self._store(self.mm, dtype, value)
+        self._store(self.template.get_name(), dtype, value)
 
     def store(self, name, index, value, mode=None):
         access = plan_access(V.graph, name, index, self.index, self.shape)

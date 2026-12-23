@@ -121,10 +121,6 @@ class TileLangScheduling(BaseScheduling):
     ):
         template = template_node.node
         assert isinstance(template, TileLangMatmulBuffer)
-        max_blocks = template.plan.blocks
-        if prologue_nodes or epilogue_nodes or template.addmm_scales:
-            device = template.get_device()
-            max_blocks = torch.npu.get_device_properties(device.index).cube_core_num
         eliminated = fusion.private_buffers(group)
         # Construction replays the optional Vector stages into local buffers.
         # Only an exploratory replay may reject the candidate and continue.
@@ -134,7 +130,6 @@ class TileLangScheduling(BaseScheduling):
                 prologue_nodes,
                 epilogue_nodes,
                 eliminated=eliminated,
-                max_blocks=max_blocks,
             )
         except NotImplementedError as error:
             if dry_run_why is None:
