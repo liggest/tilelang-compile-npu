@@ -178,6 +178,21 @@ def test_mixed_types_match_eager(target, dtype):
     assert "torch.ops.aten." not in wrapper
 
 
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+def test_int64_conversion_groups(offline_codegen, target):
+    def model(x):
+        return (x.long() + 3).float()
+
+    wrapper = offline_codegen(model, (torch.empty(97),), target)
+    (source,) = wrapper_kernels(wrapper).values()
+    assert source.count("with T.SimdVF(") == 1
+    assert "T.SimtVF(" not in source
+    assert "torch.ops.aten." not in wrapper
+    assert source.count('"int64", round="ROUND_Z"') == 2
+    # The PTO emitter currently inserts an invalid b64 mask for s64 -> f32.
+    assert source.count('"int64x32"') == (2 if target == "ascend" else 0)
+
+
 @pytest.mark.npu
 @pytest.mark.parametrize("target", ["ascend", "pto"])
 def test_int64_rounding_and_literal_selection(target):
@@ -191,15 +206,21 @@ def test_int64_rounding_and_literal_selection(target):
             torch.minimum(values, values + 1),
         )
 
-    # Exercise every power-of-two transition and the two neighbours of
-    # the first FP32 halfway case in each binade, with both signs.
+    # Check each power-of-two transition, both even and odd FP32 halfway
+    # cases and their immediate neighbours, with both signs.
     edges = [0, -1, -(2**63), 2**63 - 1]
     edges += [
         sign * (2**power + offset + delta)
         for power in range(24, 63)
-        for offset in (0, 2 ** (power - 24))
+        for offset in (0, 2 ** (power - 24), 3 * 2 ** (power - 24))
         for delta in (-1, 0, 1)
         for sign in (-1, 1)
+    ]
+    # Exercise low-word sign changes at the ends of both int32 and int64.
+    edges += [
+        (high << 32) + low
+        for high in (-(2**31), -2, -1, 0, 1, 2**31 - 1)
+        for low in (0, 2**31 - 1, 2**31, 2**32 - 1)
     ]
     x = torch.tensor(edges, dtype=torch.int64)
     tlcn.install()
@@ -244,6 +265,9 @@ def test_nonfinite_float_to_int_matches_npu(target):
         ],
         device="npu",
     )
+    # Exercise saturation and truncation in both 32-value halves and the tail.
+    fractions = torch.arange(55, device="npu") - 27.75
+    x = torch.cat([x, fractions[:23], x, fractions[23:], x])
     compiled = torch.compile(
         model,
         fullgraph=True,

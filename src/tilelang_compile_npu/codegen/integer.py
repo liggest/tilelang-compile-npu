@@ -4,6 +4,7 @@ from dataclasses import dataclass
 
 import sympy
 import torch
+from torch._inductor import config
 from torch.utils._sympy.functions import FloorDiv, ModularIndexing
 from torch.utils._sympy.printers import PythonPrinter
 from torch.utils._sympy.value_ranges import ValueRanges, bound_sympy
@@ -93,8 +94,9 @@ def as_integer(emit, value, dtype):
 def from_float(emit, value, dtype):
     if dtype == torch.int32:
         return IntegerVector(emit("T.simd.vcvt", value, '"int32"', 'round="ROUND_Z"'))
-    # Widening vcvt takes even or odd lanes. Duplicating the lanes first
-    # gives two contiguous sets of 32 int64 values, ready for deinterleaving.
+    # The A5 tcvt template loads 32 floats with UNPK_B32. Here the input
+    # may already be a fused register. Duplicate each lane so the default
+    # EVEN conversion reads two contiguous halves in order, with saturation.
     words = []
     for half in _pair(emit, "vintlv", value, value):
         wide = emit("T.simd.vcvt", half, '"int64"', 'round="ROUND_Z"')
@@ -105,10 +107,23 @@ def from_float(emit, value, dtype):
 def to_float(emit, value):
     if value.high is None:
         return emit("T.simd.vcvt", value.low, '"float32"')
+    if config.tilelang_options.get("target", "ascend") == "ascend":
+        # A5 vcvt writes 32 results to even lanes. Combine two halves to
+        # restore the 64-lane pointwise order before applying the tail mask.
+        halves = []
+        for words in _pair(emit, "vintlv", value.low, value.high):
+            wide = emit("T.reinterpret", words, '"int64x32"')
+            halves.append(emit("T.simd.vcvt", wide, '"float32"'))
+        pair = emit("T.simd.vdintlv", *halves)
+        return emit("T.simd.pair_get", pair, "0")
+    return _pto_int64_to_float(emit, value)
+
+
+def _pto_int64_to_float(emit, value):
     # TileLang 0.1.16 emits an invalid b64 mask for PTO vcvt(s64, f32).
     # Normalize each signed 64-bit value to a signed 32-bit significand.
     # Preserve a sticky low bit so vcvt rounds ties correctly, then restore
-    # the power-of-two scale. Small values use the direct signed conversion.
+    # the power-of-two scale.
     low, high = value.low, value.high
 
     def vec(op, *args):
@@ -117,25 +132,22 @@ def to_float(emit, value):
     def bits(reg, dtype="int32"):
         return emit("T.reinterpret", reg, f'"{dtype}x64"')
 
-    small = emit(
-        "T.simd.vcmp", high, vec("vshrs", low, "31"), "mask", 'op="eq"', predicate=True
-    )
-    # Let shift = floor(log2(high ^ sign)) + 2, or 1 for 0/-1 high.
-    # Rounding toward zero keeps exponents exact immediately below powers
-    # of two. Both shift-1 and 32-shift are in [0, 31].
-    magnitude = vec("vxor", high, vec("vshrs", high, "31"))
-    as_float = emit("T.simd.vcvt", magnitude, '"float32"', 'round="ROUND_Z"')
-    exponent = vec("vshrs", bits(as_float), "23")
-    right = vec("vmaxs", vec("vadds", exponent, "-126"), "0")
-    left = vec("vsub", _word(emit, 31), right)
-    low_half = bits(vec("vshrs", bits(low, "uint32"), "1"))
-    retained = vec("vor", vec("vshl", high, left), vec("vshr", low_half, right))
+    # high ^ sign(low) is zero exactly when the value fits int32.
+    # Otherwise shift by floor(log2(abs(upper))) + 2 to retain 30-31 bits.
+    # ROUND_Z prevents values just below a power of two crossing it.
+    upper = vec("vxor", high, vec("vshrs", low, "31"))
+    as_float = emit("T.simd.vcvt", upper, '"float32"', 'round="ROUND_Z"')
+    exponent = vec("vshrs", bits(vec("vabs", as_float)), "23")
+    right = vec("vmins", vec("vmaxs", vec("vadds", exponent, "-125"), "0"), "32")
+    left = vec("vsub", _word(emit, 32), right)
+    # A5 logical shifts by 32 return zero, including at the endpoints.
+    lo = bits(vec("vshr", bits(low, "uint32"), right))
+    retained = vec("vor", vec("vshl", high, left), lo)
     discarded = vec("vshl", low, left)
     sticky = emit("T.simd.vcmps", discarded, "0", "mask", 'op="ne"', predicate=True)
     rounded = vec("vor", retained, emit("T.simd.vdup", "1", '"int32"', sticky))
-    scale = bits(vec("vshls", vec("vadds", right, "128"), "23"), "float32")
-    large = vec("vmul", emit("T.simd.vcvt", rounded, '"float32"'), scale)
-    return emit("T.simd.vsel", emit("T.simd.vcvt", low, '"float32"'), large, small)
+    scale = bits(vec("vshls", vec("vadds", right, "127"), "23"), "float32")
+    return vec("vmul", emit("T.simd.vcvt", rounded, '"float32"'), scale)
 
 
 def _operands(emit, left, right):
