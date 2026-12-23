@@ -18,10 +18,11 @@ FLOAT_DTYPES = {
     torch.float16: "float16",
     torch.bfloat16: "bfloat16",
 }
+INTEGER_DTYPES = {torch.int32: "int32", torch.int64: "int64"}
 SIMD_DTYPES = {**FLOAT_DTYPES, torch.bool: "bool"}
 # PyTorch stores each boolean in one byte. SIMD operates on a uint8 view
 # of that storage while the function signature keeps the original dtype.
-TILE_DTYPES = {**FLOAT_DTYPES, torch.bool: "uint8"}
+TILE_DTYPES = {**FLOAT_DTYPES, **INTEGER_DTYPES, torch.bool: "uint8"}
 SCALE_GROUP_SIZE = 32
 ROW = sympy.Symbol("row", integer=True, nonnegative=True)
 COLUMN = sympy.Symbol("column", integer=True, nonnegative=True)

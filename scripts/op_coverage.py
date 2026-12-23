@@ -26,6 +26,7 @@ from torch.fx.experimental.symbolic_shapes import ShapeEnv
 from torch.utils import _pytree as pytree
 
 import tilelang_compile_npu as tlcn
+from tilelang_compile_npu.codegen.integer import IntegerKernel
 from tilelang_compile_npu.codegen.ops import TileLangOpsHandler
 from tilelang_compile_npu.codegen.row import REDUCTIONS, RowPhase
 
@@ -431,7 +432,9 @@ def main():
     loop = {}
     for name in sorted(OP_NAMES):
         handlers = [
-            cls.__name__ for cls in (TileLangOpsHandler, RowPhase) if name in vars(cls)
+            cls.__name__
+            for cls in (TileLangOpsHandler, IntegerKernel, RowPhase)
+            if name in vars(cls)
         ]
         loop[name] = ", ".join(handlers)
     results = []

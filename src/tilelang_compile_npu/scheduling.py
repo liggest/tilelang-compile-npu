@@ -10,6 +10,8 @@ from torch.utils._ordered_set import OrderedSet
 
 from .candidate import candidate_group, candidate_source
 from .codegen import fusion
+from .codegen.indexing import INTEGER_DTYPES
+from .codegen.integer import IntegerKernel
 from .codegen.kernel import TileLangKernel
 from .codegen.matmul import MatmulKernel
 from .codegen.pointwise_plan import PointwisePlan
@@ -183,6 +185,12 @@ class TileLangScheduling(BaseScheduling):
                 nodes,
                 force_serial=force_serial or tuple(nodes) in self._serial_rows,
                 **options,
+            )
+        if group.get_nodes()[0].node.get_dtype() in INTEGER_DTYPES:
+            return IntegerKernel(
+                group,
+                max_blocks=cores,
+                eliminated_buffers=options["eliminated_buffers"],
             )
         return TileLangKernel(group, **options)
 
