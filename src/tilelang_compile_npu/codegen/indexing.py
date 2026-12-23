@@ -285,7 +285,7 @@ def plan_access(
         )
         if row_slice is not None:
             return Access("row_slice", shape, numel, dtype, row_slice)
-        if masked and dtype in FLOAT_DTYPES:
+        if masked and dtype in SIMD_DTYPES:
             # The mask can exclude part of a row. Keep the unit stride proof
             # but clip the DMA to the allocation before evaluating the VF.
             start = graph.sizevars.simplify_with_ranges(

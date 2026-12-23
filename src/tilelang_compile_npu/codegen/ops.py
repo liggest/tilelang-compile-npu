@@ -71,6 +71,9 @@ class TileLangOpsHandler(DefaultHandler):
         self._record = record
         self._load = load
         self._store = store
+        # Only the pointwise kernel owns a flat iteration domain and can
+        # bound loads in a masked subblock. Other fusion planners must
+        # decline such a LoopBody before evaluating it.
         self._index_expr = index_expr
         self._masked = masked
 
@@ -92,14 +95,14 @@ class TileLangOpsHandler(DefaultHandler):
     def masked(self, mask, body, other):
         if self._masked is None:
             raise NotImplementedError(
-                "TileLang SIMD does not implement ops.masked here"
+                "TileLang ops.masked requires a pointwise read plan"
             )
         return self._masked(mask, body, other)
 
     def index_expr(self, expr, dtype):
         if self._index_expr is None:
             raise NotImplementedError(
-                "TileLang SIMD does not implement ops.index_expr here"
+                "TileLang ops.index_expr requires a pointwise iteration domain"
             )
         return self._index_expr(expr, dtype)
 
@@ -129,19 +132,19 @@ class TileLangOpsHandler(DefaultHandler):
         return value
 
     def render_vector_store(
-        self, pointer, value: str | PackedVector | Predicate | IntegerVector
+        self, pointer, value: str | PackedVector | Predicate | IntegerVector, *, use=str
     ) -> str:
         """Render a masked store of a value already rounded to its buffer dtype."""
         if isinstance(value, IntegerVector):
-            return integer.store_integer(self._emit, pointer, value)
+            return integer.store_integer(self._emit, pointer, value, use=use)
         if isinstance(value, Predicate):
             # The zeroing broadcast materializes 0/1. PK4_B32 writes the
             # low byte of each lane, guarded by the original tail mask.
             bits = self._emit("T.simd.vdup", "1", '"uint32"', value.name)
-            return f'T.simd.vsts({pointer}, {bits}, mask, "PK4_B32")'
+            return f'T.simd.vsts({pointer}, {use(bits)}, mask, "PK4_B32")'
         if isinstance(value, PackedVector):
-            return f'T.simd.vsts({pointer}, {value.name}, mask, "PK_B32")'
-        return f"T.simd.vsts({pointer}, {value}, mask)"
+            return f'T.simd.vsts({pointer}, {use(value.name)}, mask, "PK_B32")'
+        return f"T.simd.vsts({pointer}, {use(value)}, mask)"
 
     def constant(self, value, dtype=torch.float32):
         # Keep literals scalar until the consuming operation selects its dtype.
@@ -451,6 +454,9 @@ class TileLangOpsHandler(DefaultHandler):
     and_ = logical_and
     or_ = logical_or
 
+    # PyTorch overloads &, |, ^ and ~ for integers and bool. Integers
+    # operate on every bit of a data register. Boolean values already live
+    # in predicate registers, one bit per lane. _logical rejects other types.
     def bitwise_and(self, left, right):
         if isinstance(left, IntegerValue) or isinstance(right, IntegerValue):
             return self._binary("vand", left, right)

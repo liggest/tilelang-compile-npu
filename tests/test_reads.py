@@ -223,25 +223,57 @@ def test_pad_and_crop_with_pointwise_producer(target, dtype):
         torch.testing.assert_close(actual, model(x), atol=0, rtol=0)
 
 
+def _generated_gather(x, bits):
+    columns = torch.arange(bits.shape[1], dtype=bits.dtype, device=bits.device)
+    ids = (bits ^ columns) & 63
+    values = torch.gather(x, 1, ids)
+    padded = torch.nn.functional.pad(values, (1, 2), value=-0.25)
+    return torch.nn.functional.gelu(padded)
+
+
+@pytest.mark.parametrize("itype", [torch.int32, torch.int64])
+def test_masked_gather_stages_the_index_once(offline_codegen, itype):
+    args = (torch.empty(9, 67), torch.empty(9, 131, dtype=itype))
+    wrapper = offline_codegen(_generated_gather, args, "ascend")
+    (source,) = wrapper_kernels(wrapper).values()
+    before, after = source.split("with T.SimtVF(")
+    read, result = after.split("with T.SimdVF(")
+    assert before.count("T.simd.vci(") == 1
+    assert "T.simd.vxor(" in before and "T.simd.vxor(" not in after
+    assert "if local < valid and " in read and "[local] != 0:" in read
+    assert read.index("[local] != 0:") < read.index("raw_coord0 = ")
+    assert read.count("T.device_assert(") == 1
+    assert "T.simd.vsel(" in result
+    assert "torch.ops.aten." not in wrapper
+
+
+def test_cropped_gather_still_checks_all_input_indices(offline_codegen):
+    def crop(x, ids):
+        return torch.nn.functional.pad(torch.gather(x, 1, ids), (-1, 1))
+
+    args = (torch.empty(2, 8), torch.empty(2, 7, dtype=torch.int64))
+    read, pad = wrapper_kernels(offline_codegen(crop, args, "ascend")).values()
+    assert "T.device_assert(" in read and "if local < valid:" in read
+    assert "T.SimtVF(" not in pad
+
+
 @pytest.mark.npu
 @pytest.mark.parametrize("target", ["ascend", "pto"])
 def test_generated_indices_feed_checked_reads_and_gelu(target):
-    def model(x, bits):
-        columns = torch.arange(bits.shape[1], dtype=bits.dtype, device=bits.device)
-        ids = (bits ^ columns) & 63
-        values = torch.gather(x, 1, ids)
-        padded = torch.nn.functional.pad(values, (1, 2), value=-0.25)
-        return torch.nn.functional.gelu(padded)
-
+    model = _generated_gather
     x = torch.randn(9, 67, device="npu")
     bits = torch.randint(-100, 100, (9, 131), dtype=torch.int64, device="npu")
     with torch.inference_mode(), config.patch(force_disable_caches=True):
         compiled = _compile(model, target)
         actual, (wrapper,) = run_and_get_code(compiled, x, bits)
-        kernels = wrapper_kernels(wrapper)
-        assert len(kernels) == 3
-        assert all("T.SimdVF(" in source for source in kernels.values())
-        assert sum("T.SimtVF(" in source for source in kernels.values()) == 1
+        (source,) = wrapper_kernels(wrapper).values()
+        assert source.count("T.SimdVF(") == 2
+        assert source.count("T.SimtVF(") == 1
+        assert (
+            source.index("T.SimdVF(")
+            < source.index("T.SimtVF(")
+            < source.rindex("T.SimdVF(")
+        )
         assert "T.device_assert(" in wrapper
         assert "T.simd.vsel(" in wrapper
         assert "torch.ops.aten." not in wrapper
@@ -268,3 +300,19 @@ def test_pad_broadcast_inputs_and_consumer(target, padding):
         (source,) = wrapper_kernels(wrapper).values()
         assert "T.SimdVF(" in source and "T.SimtVF(" not in source
         torch.testing.assert_close(actual, model(*args), atol=0, rtol=0)
+
+
+@pytest.mark.npu
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+def test_masked_raw_indices_and_pipelined_tiles(target):
+    def model(x, ids):
+        return torch.nn.functional.pad(torch.gather(x, -1, ids), (3, 5), value=-1.25)
+
+    x = torch.randn(129, 67, device="npu")
+    ids = torch.randint(67, (129, 1016), dtype=torch.int32, device="npu")
+    with torch.inference_mode(), config.patch(force_disable_caches=True):
+        actual, (wrapper,) = run_and_get_code(_compile(model, target), x, ids)
+        (source,) = wrapper_kernels(wrapper).values()
+        assert "T.Pipelined(" in source
+        assert source.count("T.SimtVF(") == 1
+        torch.testing.assert_close(actual, model(x, ids), rtol=0, atol=0)

@@ -21,9 +21,20 @@ def _gather(x, dim, index, *, sparse_grad=False):
     ):
         return None
     x.realize()
-    index.realize()
     data, ids = map(_storage_buffer, (x, index))
-    shape, output = map(_contiguous_shape, (data, ids))
+    # A single SIMD producer can feed the SIMT gather through UB. Nested
+    # indirect dependencies would require another SIMT phase first.
+    if isinstance(ids, ir.Pointwise) and not any(
+        dep.is_indirect() for dep in ids.get_reads()
+    ):
+        output = ids.get_size()
+        if not all(isinstance(n, (int, sympy.Integer)) and n > 0 for n in output):
+            return None
+    else:
+        index.realize()
+        ids = _storage_buffer(index)
+        output = _contiguous_shape(ids)
+    shape = _contiguous_shape(data)
     if (
         shape is None
         or output is None
@@ -41,6 +52,8 @@ def _gather(x, dim, index, *, sparse_grad=False):
     if max(prod(shape), prod(output)) > torch.iinfo(torch.int32).max // 2:
         return None
     for tensor in (data, ids):
+        if isinstance(tensor, ir.Pointwise):
+            continue
         layout = tensor.get_layout()
         if isinstance(layout, ir.FlexibleLayout):
             tensor.freeze_layout_with_exact_strides(layout.stride)
@@ -62,8 +75,20 @@ def _constant_pad_nd(x, pad, value=0):
     # Inline regular pointwise producers in the masked subblock. A checked
     # indirect read must run even where the pad crops its result.
     data = _storage_buffer(x)
-    if isinstance(data, ir.Pointwise):
-        if any(dep.is_indirect() for dep in data.get_reads()):
+    if isinstance(data, ir.Pointwise) and any(
+        dep.is_indirect() for dep in data.get_reads()
+    ):
+        # Padding only the gathered last axis leaves every direct row
+        # coordinate in bounds. A crop must still check the discarded indices.
+        node = V.graph.current_node
+        producer = node.args[0] if node is not None and node.args else None
+        if not (
+            isinstance(producer, torch.fx.Node)
+            and producer.target is torch.ops.aten.gather.default
+            and producer.args[1] in (-1, len(data.get_size()) - 1)
+            and not any(pad[2:])
+            and all(isinstance(p, (int, sympy.Integer)) and p >= 0 for p in pad)
+        ):
             x.realize()
             data = _storage_buffer(x)
     if isinstance(data, ir.Pointwise):

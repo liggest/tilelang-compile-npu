@@ -12,6 +12,7 @@ from torch.utils._sympy.printers import PythonPrinter
 from torch.utils._sympy.value_ranges import ValueRanges, bound_sympy
 
 from .indexing import FLOAT_DTYPES, INTEGER_DTYPES, Access, plan_access, static_shape
+from .integer import IntegerValue
 
 
 @dataclass(frozen=True)
@@ -32,6 +33,7 @@ class _Index:
 class IndirectAccess(Access):
     address: str
     indices: tuple[tuple[str, _Index], ...]
+    active: str | None = None
 
     @property
     def checked(self):
@@ -49,7 +51,10 @@ class IndirectAccess(Access):
                 loads.writeline(
                     f'{tile}[local] = T.Cast("{FLOAT_DTYPES[self.dtype]}", 0.0)'
                 )
-                loads.writeline("if local < valid:")
+                guard = "local < valid"
+                if self.active is not None:
+                    guard += f" and {self.active}[local] != 0"
+                loads.writeline(f"if {guard}:")
                 with loads.indent():
                     loads.writeline("lane = base + local")
                     checks, checked, coords = [], [], []
@@ -127,12 +132,13 @@ def _is_index_input(node):
 
 
 class IndirectReads(WrapperHandler):
-    """Keep index expressions scalar until an indirect load reaches a SIMD user."""
+    """Read raw indices directly and stage computed SIMD coordinates in UB."""
 
     def __init__(self, kernel):
         super().__init__(kernel.ops)
         self.kernel = kernel
         self.indices = {}
+        self.symbols = {}
         self.pending_checks = set()
 
     def index_expr(self, expr, dtype):
@@ -153,6 +159,9 @@ class IndirectReads(WrapperHandler):
         return self._inner.to_dtype(x, dtype, src_dtype, use_compute_types)
 
     def indirect_indexing(self, x, size, check=True, wrap_neg=True):
+        if isinstance(x, IntegerValue):
+            tile = self.kernel.stage(x, x.dtype)
+            x = _Coordinate(f"{tile}[local]", x.dtype)
         if (
             not isinstance(x, _Coordinate)
             or x.dtype not in INTEGER_DTYPES
@@ -162,10 +171,14 @@ class IndirectReads(WrapperHandler):
             raise NotImplementedError(
                 "TileLang requires bounded integer read coordinates"
             )
-        symbol = sympy.Symbol(
-            f"coord{len(self.indices)}", integer=True, nonnegative=True
-        )
-        self.indices[symbol] = _Index(x.expr, int(size), check, wrap_neg)
+        idx = _Index(x.expr, int(size), check, wrap_neg)
+        if idx not in self.symbols:
+            symbol = sympy.Symbol(
+                f"coord{len(self.indices)}", integer=True, nonnegative=True
+            )
+            self.symbols[idx] = symbol
+            self.indices[symbol] = idx
+        symbol = self.symbols[idx]
         if check and size == 1:
             # Inductor folds a singleton axis to address zero. The checked
             # gather still has to reject indices other than zero.
@@ -179,12 +192,22 @@ class IndirectReads(WrapperHandler):
         coords = {s: i for s, i in self.indices.items() if s in symbols}
         if not coords:
             # One index buffer can also occur in an unrelated SIMD expression.
-            if not _is_index_input(V.interpreter.current_node):
+            # Only a direct, unmasked index can be read at GM[lane]. Arithmetic
+            # and shifted or masked reads need the ordinary SIMD load plan.
+            users = V.interpreter.current_node.users
+            if (
+                k.read_mask is not None
+                or name in k.values
+                or not all(
+                    user.op == "call_module" and user.target.startswith("set_indirect")
+                    for user in users
+                )
+            ):
                 return self._inner.load(name, index)
             access = plan_access(
                 V.graph, name, index, k.index, k.output_shape, dtypes=INTEGER_DTYPES
             )
-            if name in k.values or access.kind not in ("dense", "scalar"):
+            if access.kind not in ("dense", "scalar"):
                 raise NotImplementedError(
                     "TileLang indirect indices must be dense inputs"
                 )
@@ -210,6 +233,9 @@ class IndirectReads(WrapperHandler):
             buffer.get_dtype(),
             address=_address(index, k.index, k.numel, prod(shape), coords),
             indices=tuple((str(s), i) for s, i in coords.items()),
+            active=k.stage(k.read_mask, torch.bool)
+            if k.read_mask is not None
+            else None,
         )
         key = name, access
         if key not in k.loaded:

@@ -42,6 +42,45 @@ from .reads import IndirectAccess, IndirectReads
 from .resources import LANES
 
 
+class _VectorProgram:
+    """Select the SIMD instructions needed on either side of an indirect read."""
+
+    def __init__(self):
+        self.registers = {}
+        self.operands = {}
+
+    def emit(self, expression):
+        # All vector expressions are pure. In particular, two masked uses of
+        # the same gather must share both the index and the predicate.
+        return self.registers.setdefault(expression, f"reg{len(self.registers)}")
+
+    def record(self, name, args, *, predicate):
+        self.operands[name] = tuple(arg for arg in args if arg in self.operands)
+
+    def render(self, ops, stores):
+        needed = set()
+
+        def use(name):
+            needed.add(name)
+            return name
+
+        writes = [
+            ops.render_vector_store(f"{tile}[offset]", value, use=use)
+            for tile, value in stores
+        ]
+        # Reverse replay order is a topological walk from the store operands.
+        for name, args in reversed(self.operands.items()):
+            if name in needed:
+                needed.update(args)
+        body = IndentedBuffer()
+        for expression, name in self.registers.items():
+            if name in needed:
+                body.writeline(f"{name} = {expression}")
+        for write in writes:
+            body.splice(write)
+        return body
+
+
 class TileLangKernel:
     """Replay pointwise graphs in 64 SIMD lanes, staging indirect reads via SIMT."""
 
@@ -67,10 +106,12 @@ class TileLangKernel:
         self.prologue = IndentedBuffer()
         self.initializations = IndentedBuffer()
         self.loads = IndentedBuffer()
-        self.compute = IndentedBuffer()
+        self.indirect_loads = IndentedBuffer()
+        self.program = _VectorProgram()
+        self.staged = {}
+        self.results = []
         self.stores = IndentedBuffer()
         self.index = sympy.Symbol("tilelang_index", integer=True, nonnegative=True)
-        self.num_registers = 0
         self.numel = 0
         self.output_shape = ()
         self.mutation_target = None
@@ -79,9 +120,10 @@ class TileLangKernel:
         self.values = {}
         self.loaded = {}
         self.preserve_rows = False
-        self.in_mask = False
+        self.read_mask = None
         self.ops = TileLangOpsHandler(
-            emit=self.emit_compute,
+            emit=self.program.emit,
+            record=self.program.record,
             load=self.load,
             store=self.store,
             index_expr=self.index_expr,
@@ -92,15 +134,12 @@ class TileLangKernel:
     def has_bias(self):
         return any(access.kind == "bias" for _, access in self.loaded)
 
-    def _new_register(self):
-        name = f"reg{self.num_registers}"
-        self.num_registers += 1
-        return name
-
-    def emit_compute(self, expression):
-        register = self._new_register()
-        self.compute.writeline(f"{register} = {expression}")
-        return register
+    def stage(self, value, dtype):
+        """Pass a computed coordinate or predicate to SIMT through one UB tile."""
+        value = self.ops.to_storage(value, dtype)
+        if value not in self.staged:
+            self.staged[value] = (f"staged{len(self.staged)}_ub", dtype)
+        return self.staged[value][0]
 
     def _buffer(self, name, access, *, output=False):
         self.buffers[name] = access
@@ -123,13 +162,13 @@ class TileLangKernel:
     def masked(self, mask, body, other):
         # Keep all reads in the masked subblock bounded, including any
         # inlined pointwise producer. Select the fill after its computation.
-        if self.in_mask:
+        if self.read_mask is not None:
             raise NotImplementedError("TileLang requires one level of read masks")
-        self.in_mask = True
+        self.read_mask = mask
         try:
             value = body()
         finally:
-            self.in_mask = False
+            self.read_mask = None
         return self.ops.where(mask, value, other)
 
     def load(self, name, index):
@@ -152,7 +191,7 @@ class TileLangKernel:
             self.index,
             self.output_shape,
             dtypes=SIMD_DTYPES,
-            masked=self.in_mask,
+            masked=self.read_mask is not None,
             allow_flat_bias=(
                 name == original_name
                 and self.mutation_target is None
@@ -213,11 +252,12 @@ class TileLangKernel:
         access, tile, invariant = item.access, item.tile, item.invariant
         flat = f"{self.args.input(item.name)}_flat"
         if isinstance(access, IndirectAccess):
-            access.render(self.loads, flat, tile, plan.tile_size)
+            access.render(self.indirect_loads, flat, tile, plan.tile_size)
             return
         if access.kind == "masked":
             start = f"({access.row_slice.render_start()}) + column"
-            self.loads.writeline(f"T.fill({tile}, 0.0)")
+            if access.dtype in FLOAT_DTYPES:
+                self.loads.writeline(f"T.fill({tile}, 0.0)")
             self.loads.writeline(f"if 0 <= {start} and {start} < {access.numel}:")
             with self.loads.indent():
                 length = f"T.min(valid, {access.numel} - ({start}))"
@@ -260,7 +300,7 @@ class TileLangKernel:
         )
 
     def store(self, name, index, value, mode=None):
-        if self.in_mask:
+        if self.read_mask is not None:
             raise NotImplementedError("TileLang requires unconditional writes")
         if mode is not None:
             raise NotImplementedError(f"TileLang does not implement store mode {mode}")
@@ -303,7 +343,7 @@ class TileLangKernel:
             return
         flat = self._buffer(name, access, output=True)
         tile = f"{self.args.output(name)}_ub"
-        self.compute.splice(self.ops.render_vector_store(f"{tile}[offset]", value))
+        self.results.append((tile, value))
         self.stores.writeline(
             f"T.copy({tile}[:valid], {flat}[{start}:{start} + valid])"
         )
@@ -346,10 +386,6 @@ class TileLangKernel:
             if reduction_sizes or math.prod(sizes) != self.numel:
                 raise NotImplementedError(
                     "TileLang requires one common pointwise domain"
-                )
-            if body.indirect_var_ranges and body.subblocks:
-                raise NotImplementedError(
-                    "TileLang cannot stage indirect reads inside a masked subblock"
                 )
             if node.node.get_mutation_names() and self.mutation_target is None:
                 raise NotImplementedError("TileLang does not implement mutation")
@@ -414,6 +450,7 @@ class TileLangKernel:
                 max_blocks=self.max_blocks,
                 allow_packing=self.mutation_target is None,
                 preserve_rows=self.preserve_rows,
+                staged=tuple(self.staged.values()),
                 ub_capacity_bytes=self.ub_capacity_bytes,
             )
         return self._plan
@@ -570,6 +607,14 @@ class TileLangKernel:
             with source.indent():
                 source.splice(self.initializations)
         source.splice(self.loads)
+        if self.staged:
+            inputs = [(tile, value) for value, (tile, _) in self.staged.items()]
+            self._render_simd(source, plan, inputs)
+        source.splice(self.indirect_loads)
+        self._render_simd(source, plan, self.results)
+        source.splice(self.stores)
+
+    def _render_simd(self, source, plan, stores):
         source.writeline("with T.SimdVF():")
         with source.indent():
             source.writeline(
@@ -583,5 +628,4 @@ class TileLangKernel:
                 source.writeline(
                     f"mask = T.simd.update_mask(T.min({self.block_size}, valid - offset), 32)"
                 )
-                source.splice(self.compute)
-        source.splice(self.stores)
+                source.splice(self.program.render(self.ops, stores))

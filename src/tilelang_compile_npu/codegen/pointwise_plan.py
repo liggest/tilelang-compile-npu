@@ -66,6 +66,7 @@ def plan_pointwise(
     allow_packing: bool,
     ub_capacity_bytes: int | None,
     preserve_rows: bool = False,
+    staged: tuple[tuple[str, torch.dtype], ...] = (),
 ) -> PointwisePlan:
     """Distribute whole DMA tiles across cores without adding a round."""
     numel = prod(output_shape)
@@ -139,6 +140,9 @@ def plan_pointwise(
         allocations.extend(
             UBAllocation(tile, tile_size, access.dtype, versions)
             for _, access, tile in writes
+        )
+        allocations.extend(
+            UBAllocation(tile, tile_size, dtype, versions) for tile, dtype in staged
         )
         ub = UBUsage(tuple(allocations))
         if ub_capacity_bytes is None or ub.total_bytes <= ub_capacity_bytes:

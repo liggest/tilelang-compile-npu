@@ -455,6 +455,8 @@ def test_unsupported_constant_dtypes_are_rejected(dtype):
     "operation, args",
     [
         ("sin", ("input",)),
+        ("masked", ("mask", lambda: None, 0.0)),
+        ("index_expr", (sympy.Symbol("i"), torch.int64)),
         ("floordiv", ("input", "other")),
         ("to_dtype", ("input", torch.float64)),
         ("to_dtype", ("input", torch.float32, torch.int16)),
