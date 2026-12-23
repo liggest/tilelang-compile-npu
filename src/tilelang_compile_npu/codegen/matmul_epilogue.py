@@ -187,9 +187,14 @@ class MatmulEpilogue:
             self.ops.render_vector_store(f"{tile}[vector, 0]", value)
         )
         columns = ":" if self.valid_n == tn else f":{self.valid_n}"
+        output_bytes = self.shape[0] * self.shape[1] * dtype.itemsize
+        # Use NORMAL_FV for reuse by the next kernel only if the whole output
+        # fits. Otherwise keep the UB store default (NOTALLOC_CI).
+        store_hint = 0 if output_bytes < self.template.l2_bytes else 4
         self.stores.writeline(
             f"T.copy({tile}[:valid_rows, {columns}], "
-            f"{param}[out_row:out_row + valid_rows, col:col + {self.valid_n}])"
+            f"{param}[out_row:out_row + valid_rows, col:col + {self.valid_n}], "
+            f"l2_cache_ctrl={store_hint})"
         )
 
     def replay(self, nodes):

@@ -63,6 +63,7 @@ class TileLangMatmulBuffer(ir.TemplateBuffer):
         # Fusion may change the tile count. Keep the hardware limits from
         # lowering separate from the initial launch grid in plan.blocks.
         self.cube_cores = properties.cube_core_num
+        self.l2_bytes = getattr(properties, "L2_cache_size", 0) or 0
         self.addmm_scales = addmm_scales
         if not prologue_inputs:
             self.allow_prologue_fusion = False

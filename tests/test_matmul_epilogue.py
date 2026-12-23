@@ -94,7 +94,12 @@ def offline_codegen(monkeypatch):
     from torch_npu.utils._dynamo_device import NpuInterface
 
     tlcn.install()
-    props = SimpleNamespace(name="Ascend950DT", cube_core_num=28, vector_core_num=56)
+    props = SimpleNamespace(
+        name="Ascend950DT",
+        cube_core_num=28,
+        vector_core_num=56,
+        L2_cache_size=112 << 20,
+    )
 
     def forbidden(*args, **kwargs):
         pytest.fail("Source-only test attempted real NPU initialization")
@@ -196,6 +201,38 @@ def check_fused_wrapper(wrapper, fn, case):
         assert "if sid == 0:" in source
         assert ("if sid == 1:" in source) == (m > 1)
     return source
+
+
+@pytest.mark.parametrize(
+    "m, capacity, expected",
+    [
+        (32, 4097, 0),
+        (32, 4096, 4),
+        (32, 4095, 4),
+        (32, None, 4),
+        (13, 1665, 0),
+        (1, 129, 0),
+    ],
+)
+def test_matmul_store_capacity(offline_codegen, m, capacity, expected):
+    # Each logical BF16 row occupies 128 bytes, regardless of tile padding or sid.
+    props = torch.npu.get_device_properties(0)
+    if capacity is None:
+        del props.L2_cache_size
+    else:
+        props.L2_cache_size = capacity
+    args = inputs(m, 64, torch.bfloat16)
+    for target in ("ascend", "pto"):
+        wrapper = offline_codegen(relu_bias, args, target)
+        (source,) = wrapper_kernels(wrapper).values()
+        stores = [
+            line
+            for line in source.splitlines()
+            if "T.copy(" in line and "[out_row:" in line
+        ]
+        assert len(stores) == (2 if m > 1 and m % 2 else 1)
+        assert all(line.endswith(f"l2_cache_ctrl={expected})") for line in stores)
+        assert source.count("l2_cache_ctrl=") == len(stores)
 
 
 def lower_kernel_source(program, target):
