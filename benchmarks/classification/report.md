@@ -10,7 +10,9 @@ Speedup is eager time / backend time. End-to-end includes NPU synchronization.
 
 | Case | Backend | End-to-end median (µs) | E2E speedup | Kernel sum (µs) | Kernel speedup |
 | --- | --- | ---: | ---: | ---: | ---: |
-| classification/mlp-b256 | torch.compile / eager | 45.724 | 1.00× | 11.205 | 1.00× |
-| classification/mlp-b256 | Inductor / Triton-Ascend | 58.233 | 0.79× | 10.707 | 1.05× |
-| classification/mlp-b256 | Inductor / TileLang / Ascend | 35.789 | 1.28× | 7.317 | 1.53× |
-| classification/mlp-b256 | Inductor / TileLang / PTO | 38.863 | 1.18× | 7.825 | 1.43× |
+| classification/mlp-b256 | torch.compile / eager | 44.096 | 1.00× | 11.158 | 1.00× |
+| classification/mlp-b256 | Inductor / Triton-Ascend | 87.141 | 0.51× | 10.719 | 1.04× |
+| classification/mlp-b256 | Inductor / TileLang / Ascend | 38.728 | 1.14× | 6.571 | 1.70× |
+| classification/mlp-b256 | Inductor / TileLang / PTO | 36.665 | 1.20× | 7.259 | 1.54× |
+
+[Operator tables](op_table.md) · [Operator groups and pipeline timings](op_analysis.md)
