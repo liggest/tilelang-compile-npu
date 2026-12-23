@@ -29,6 +29,7 @@ class MatmulPlan:
     blocks: int
     batch: int | None = None
     simt_threads: int | None = None
+    shared_l1: bool = False
 
     def matrix_shape(self, rows: int, cols: int) -> tuple[int, ...]:
         return (rows, cols) if self.batch is None else (self.batch, rows, cols)
@@ -68,6 +69,7 @@ def plan_matmul(
     max_vector_blocks: int = 0,
     lhs_offset: int = 0,
     rhs_offset: int = 0,
+    same_storage: bool = False,
 ) -> MatmulPlan | None:
     """Select a template for A[..., M, K] @ B[..., K, N] with up to one batch axis.
 
@@ -137,6 +139,11 @@ def plan_matmul(
         tile_k = min(256, ceildiv(k, 16) * 16)
     tiles = max(1, m // tile_m) * max(1, n // tile_n)
     blocks = min((batch or 1) * tiles, int(max_blocks))
+    # Both views are dense and zero-offset. For A @ A.T, the two input
+    # regions agree at every K step only if all rows fit one output tile.
+    shared_l1 = (
+        same_storage and rhs_transposed and m == n <= tile_m and tile_m == tile_n
+    )
     simt_threads = None
     # For many tiny products the cost of staging a padded Cube tile dominates.
     # Use independent short dot products at <= 1/8 output tile utilization,
@@ -163,6 +170,7 @@ def plan_matmul(
         blocks,
         batch,
         simt_threads,
+        shared_l1=shared_l1 and simt_threads is None,
     )
 
 
@@ -405,17 +413,21 @@ def _plan_cube_pipeline(plan: MatmulPlan, rounds: int, *, prologues, epilogue):
     if iterations < 2 or (steps == 1 and epilogue and not plan.has_full_output_tiles):
         return tk, 1
 
+    # Count the aligned input tiles once per L1 load. Even when they share
+    # L1, the two operands still occupy separate L0A and L0B buffers.
     a_bytes = plan.tile_m * tk * plan.dtype.itemsize
     b_bytes = plan.tile_n * tk * plan.dtype.itemsize
-    l1_bytes = a_bytes + b_bytes
+    l1_bytes = a_bytes if plan.shared_l1 else a_bytes + b_bytes
     acc_bytes = plan.tile_m * plan.tile_n * torch.float32.itemsize
 
     # Allow at least two iterations per extra stage to amortize setup and
     # drain. Small transfers benefit most from deeper buffering.
     stages = 2
     if l1_bytes <= 4 * 1024:
-        # Each stage uses two of the eight MTE2-to-MTE1 events.
-        stages = min(max(2, ceildiv(iterations, 2)), 4)
+        # Each independent L1 load needs one of eight MTE2-to-MTE1 events
+        # per stage. A shared load leaves room for twice as many stages.
+        inputs = 1 if plan.shared_l1 else 2
+        stages = min(max(2, ceildiv(iterations, 2)), 8 // inputs)
     elif steps >= 8 and plan.dtype.itemsize == 2 and l1_bytes <= 16 * 1024:
         # Long low-precision reductions can hide larger transfers. Four
         # stages also leave enough events for two independent inputs.
@@ -439,6 +451,7 @@ def matmul_source(
     prologues = prologues or {}
     mixed = bool(prologues) or epilogue is not None
     b_transposed = plan.rhs_transposed or 1 not in prologues
+    b_l1_src = "a_l1" if plan.shared_l1 else "b_l1"
     tiles_n = ceildiv(plan.n, tn)
     tiles_m = max(1, plan.m // tm)
     tile_count = (plan.batch or 1) * tiles_m * tiles_n
@@ -504,13 +517,13 @@ def matmul_source(
     with source.indent():
         source.writeline(f"with {launch}:")
         with source.indent():
-            source.splice(f'''
-                a_l1 = T.alloc_l1(({tm}, {tk}), "{dtype}")
-                b_l1 = T.alloc_l1({b_shape}, "{dtype}")
-                a_l0 = T.alloc_l0a(({tm}, {tk}), "{dtype}")
-                b_l0 = T.alloc_l0b({b_shape}, "{dtype}")
-                acc = T.alloc_l0c(({tm}, {tn}), "float32")
-            ''')
+            source.writeline("")
+            source.writeline(f'a_l1 = T.alloc_l1(({tm}, {tk}), "{dtype}")')
+            if not plan.shared_l1:
+                source.writeline(f'b_l1 = T.alloc_l1({b_shape}, "{dtype}")')
+            source.writeline(f'a_l0 = T.alloc_l0a(({tm}, {tk}), "{dtype}")')
+            source.writeline(f'b_l0 = T.alloc_l0b({b_shape}, "{dtype}")')
+            source.writeline(f'acc = T.alloc_l0c(({tm}, {tn}), "float32")')
             if full_precision:
                 source.writeline("T.set_hf32_mode(None)")
             for prologue in prologues.values():
@@ -529,7 +542,8 @@ def matmul_source(
             if stages > 1:
                 # K steps accumulate into one L0C tile. Only independent
                 # outputs can use a different accumulator per stage.
-                buffers = ("a_l1", "b_l1", "a_l0", "b_l0")
+                l1 = ("a_l1",) if plan.shared_l1 else ("a_l1", "b_l1")
+                buffers = (*l1, "a_l0", "b_l0")
                 if pipeline_tiles:
                     buffers += ("acc",)
                 versions = ", ".join(f"{name}: {stages}" for name in buffers)
@@ -573,7 +587,7 @@ def matmul_source(
                             )
                             if (epilogue or full_precision) and short_rows:
                                 source.writeline(f"T.fill(a_l1[{valid_m}:{tm}, :], 0)")
-                        if 1 not in prologues:
+                        if 1 not in prologues and not plan.shared_l1:
                             if plan.rhs_transposed:
                                 source.writeline(
                                     f"T.copy(B[{batch_index}col:col + {valid_n}, kk:kk + {k_width}], b_l1{rhs_l1})"
@@ -594,7 +608,7 @@ def matmul_source(
                                     )
                         source.splice(f"""
                             T.copy(a_l1{copy_rows}, a_l0{copy_rows})
-                            T.copy(b_l1, b_l0)
+                            T.copy({b_l1_src}, b_l0)
                             T.gemm(a_l0{lhs_mad}, b_l0{rhs_mad}, acc{gemm_rows}, transpose_B={b_transposed}, clear_accum={clear})
                         """)
                     if epilogue:

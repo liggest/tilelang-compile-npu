@@ -119,7 +119,8 @@ python -m pytest -q -m npu
 - 启用上述选项后，Ascend 950 上的末轴 FP32 `sum` 和 `mean` 在默认推理模式下按 eager 的顺序求和，支持静态连续、存储偏移为零且行宽为 2 至 4096 的输入。分组由形状、向量核数和 UB 容量决定。需要特殊求和顺序但无法确定分组时保留原生调用。
 - EmbeddingBag 支持只读取主输出的无加权 `sum` 和 `mean`。FP32、FP16、BF16 表均用 FP32 累加，结果转回表的类型。要求一维索引和 offsets 同为 int32 或同为 int64，支持变长和空袋。相邻且相互独立的 FP32 `sum` 在规格兼容时可将 2 至 4 张表合为一次调用，表的行数可以不同。二维等长输入、`max`、指定 padding 行、逐样本加权和读取辅助输出等情形保留原生调用。
 - 支持部分静态 FP16、BF16、FP32 `mm`，左矩阵连续，右矩阵连续或由连续权重转置。`mm` 和 `addmm` 均支持非对齐 K。输入缩放等序幕融合仍要求 K 为 32 的倍数，其他 K 可分开计算。模板范围外的矩阵乘由 PyTorch/torch_npu 执行。
-- `bmm` 支持非对齐 K 和右矩阵末两维转置。常规矩阵使用 Cube，大批量的极小 FP32 矩阵可走 SIMT。要求批次连续、零偏移，M 和 N 满足模板分块条件。
+- `bmm` 支持非对齐 K 和右矩阵末两维转置。大批量的极小 FP32 矩阵可走 SIMT。要求批次连续、零偏移，M 和 N 满足模板分块条件。
+- `mm`、`addmm` 和 `bmm` 的 Cube 路径共用流水深度规划。计算 `A @ A.transpose(-2, -1)` 时，若两个输入分块完全重合，可复用同一份 L1 数据。
 - FP16 和 BF16 矩阵乘可以融合输入缩放、输出 bias、逐行缩放、残差和 ReLU。符合模板条件的 `addmm` 也支持非默认的 `alpha` 和 `beta`。[矩阵乘融合示例](examples/README.md#cube-与-vector-融合)
 - 支持在静态推理中使用 [ACLGraph 回放](examples/README.md#aclgraph-和-custom-op)。
 - 使用 TileLang 0.1.16 的 `pto` target 时，部分 `mm` 和 `bmm` 在以 FP32 累加并直接输出 FP16 时会编译失败。BF16 输出不受此限制。见 [TileLang #4132](https://github.com/tile-ai/tilelang/issues/4132)。

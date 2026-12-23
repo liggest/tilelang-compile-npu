@@ -2,6 +2,7 @@
 
 import pytest
 import torch
+from test_bmm import gram
 from test_matmul_epilogue import offline_codegen as offline_codegen
 from test_matmul_epilogue import wrapper_kernels
 from torch._inductor.codecache import PyCodeCache
@@ -23,6 +24,24 @@ def test_k_pipeline_keeps_one_accumulator(offline_codegen, op):
     assert "T.annotate_buffer_versions({a_l1: 2, b_l1: 2, a_l0: 2, b_l0: 2})" in source
     assert source.count("T.Pipelined(") == 1
     assert ("T.dual_copy(acc" in source) == (op == "addmm")
+
+
+@pytest.mark.parametrize("op", ["mm", "addmm", "bmm"])
+@pytest.mark.parametrize("shared,stages", [(False, 2), (True, 4)])
+def test_long_k_pipeline_counts_actual_loads(offline_codegen, op, shared, stages):
+    def fn(a, b, bias):
+        rhs = (a if shared else b).transpose(-1, -2)
+        if op == "addmm":
+            return torch.addmm(bias, a, rhs)
+        return getattr(torch, op)(a, rhs)
+
+    shape = (3,) if op == "bmm" else ()
+    a = torch.empty(*shape, 32, 2048, dtype=torch.bfloat16)
+    args = (a, torch.empty_like(a), torch.empty(32, dtype=a.dtype))
+    (source,) = wrapper_kernels(offline_codegen(fn, args, "ascend")).values()
+    assert f"for step in T.Pipelined(8, num_stages={stages})" in source
+    assert ("b_l1" not in source) == shared
+    assert "acc: " not in source
 
 
 @pytest.mark.parametrize("op,tiles", [("mm", 128), ("addmm", 256)])
@@ -88,13 +107,35 @@ def test_bmm_depth_uses_shortest_block_and_aligned_tiles(batch, n, k, dtype, sta
         assert "for step in " not in source
 
 
+@pytest.mark.parametrize("batch,stages", [(88, 6), (104, 7), (120, 8), (241, 8)])
+def test_shared_bmm_uses_one_event_per_stage(batch, stages):
+    plan = plan_matmul(
+        (batch, 16, 32),
+        (batch, 32, 16),
+        lhs_stride=(512, 32, 1),
+        rhs_stride=(512, 1, 32),
+        dtype=torch.float32,
+        max_blocks=8,
+        same_storage=True,
+    )
+    source = matmul_source(plan)
+    assert f"num_stages={stages}" in source
+    assert "b_l1" not in source
+
+
 @pytest.mark.parametrize("target", ["ascend", "pto"])
-def test_deep_bmm_lowering(offline_codegen, target):
+@pytest.mark.parametrize("shared", [False, True])
+def test_deep_bmm_lowering(offline_codegen, shared, target):
     from tilelang.engine.lower import lower
 
-    fn, args = torch.bmm, (torch.empty(256, 14, 13), torch.empty(256, 13, 15))
-    versions = "a_l1: 4, b_l1: 4, a_l0: 4, b_l0: 4, acc: 4"
-    stages = 4
+    if shared:
+        fn, args = gram, (torch.empty(256, 5, 16),)
+        versions = "a_l1: 5, a_l0: 5, b_l0: 5, acc: 5"
+        stages = 5
+    else:
+        fn, args = torch.bmm, (torch.empty(256, 14, 13), torch.empty(256, 13, 15))
+        versions = "a_l1: 4, b_l1: 4, a_l0: 4, b_l0: 4, acc: 4"
+        stages = 4
     ((_, source),) = wrapper_kernels(offline_codegen(fn, args, target)).items()
     assert f"T.annotate_buffer_versions({{{versions}}})" in source
     assert f"T.Pipelined((283 - bx) // 28, num_stages={stages})" in source

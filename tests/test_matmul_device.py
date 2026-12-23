@@ -45,6 +45,35 @@ def scale_then_transpose_mm(x, weight, scale):
 
 
 @pytest.mark.parametrize("target", ["ascend", "pto"])
+@pytest.mark.parametrize(
+    "m,k,dtype,stages",
+    [
+        (32, 240, torch.float32, 8),
+        (16, 513, torch.bfloat16, 2),
+        (16, 4096, torch.bfloat16, 4),
+    ],
+)
+@pytest.mark.parametrize("bias", [False, True])
+def test_pipelined_gram(target, m, k, dtype, stages, bias):
+    from test_matmul_epilogue import wrapper_kernels
+
+    def fn(x, c):
+        return torch.addmm(c, x, x.t()).relu() if bias else torch.mm(x, x.t())
+
+    rng = torch.Generator().manual_seed(45)
+    x = torch.randint(-4, 5, (m, k), generator=rng).to(dtype)
+    c = torch.randint(-4, 5, (m,), generator=rng).to(dtype)
+    result, (wrapper,) = run_and_get_code(compile_mm(fn, target), x.npu(), c.npu())
+    (source,) = wrapper_kernels(wrapper).values()
+    assert "for step in T.Pipelined(" in source and f"num_stages={stages}" in source
+    assert "T.copy(a_l1, b_l0)" in source and "b_l1" not in source
+    assert ("T.dual_copy(acc" in source) == bias
+    torch.testing.assert_close(
+        result.cpu(), fn(x.float(), c.float()).to(dtype), rtol=0, atol=0
+    )
+
+
+@pytest.mark.parametrize("target", ["ascend", "pto"])
 @pytest.mark.parametrize("k,stages", [(16, 4), (64, 2)])
 def test_addmm_pipeline_across_outputs(target, k, stages):
     from test_matmul_epilogue import wrapper_kernels

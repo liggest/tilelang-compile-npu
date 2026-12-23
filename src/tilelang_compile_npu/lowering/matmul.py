@@ -172,14 +172,14 @@ def matmul_template(a, b, *, bias=None, alpha=1, beta=1):
         max_vector_blocks=properties.vector_core_num if len(a_layout.size) == 3 else 0,
         lhs_offset=a_layout.offset,
         rhs_offset=b_layout.offset,
+        same_storage=a_storage.get_name() == b_storage.get_name(),
     )
     if plan is None:
         return None
     if addmm and dtype == torch.float32 and not plan.supports_fp32_epilogue:
         return None
 
-    # Both admitted RHS layouts occupy the same dense physical range the
-    # template reads. Build the physical view without introducing an IR copy.
+    # Keep both physical views in the kernel ABI even when they share L1.
     rhs_layout = ir.FixedLayout(device, dtype, list(plan.rhs_storage_shape))
     inputs = [
         ir.ReinterpretView(data=a_storage, layout=a_layout),
