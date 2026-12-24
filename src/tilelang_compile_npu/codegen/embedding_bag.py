@@ -3,10 +3,20 @@
 from torch._inductor.utils import IndentedBuffer, ceildiv
 
 _THREADS = 128
+_GROUPED_THREADS = 512
 
 
-def embedding_bag_tiles(bags, width):
-    return ceildiv(bags * width, _THREADS)
+def embedding_bag_tiles(bags, width, *, threads=_THREADS):
+    return ceildiv(bags * width, threads)
+
+
+def _threads_per_vf(bags, width, tables):
+    if tables == 1:
+        return _THREADS
+    # On 950PR, larger VFs paid off from 32 logical blocks across all
+    # live tables. Round each table separately before counting its blocks.
+    tiles = embedding_bag_tiles(bags, width, threads=_GROUPED_THREADS)
+    return 1024 if tables * tiles >= 32 else _GROUPED_THREADS
 
 
 def embedding_bag_source(
@@ -25,11 +35,12 @@ def embedding_bag_source(
     first_height, width = shape
     rows = (first_height, *other_table_rows)
     offsets = bags + int(include_last_offset)
-    tiles = embedding_bag_tiles(bags, width)
+    grouped = len(rows) > 1
+    threads = _threads_per_vf(bags, width, len(rows))
+    tiles = embedding_bag_tiles(bags, width, threads=threads)
     blocks = min(max_blocks, tiles)
     tasks = len(rows) * blocks
     grid = min(max_blocks, tasks)
-    grouped = len(rows) > 1
     source = IndentedBuffer()
     source.splice("""
         import tilelang.ascend.language as T
@@ -61,13 +72,13 @@ def embedding_bag_source(
         if dtype != "float32":
             value = f'T.Cast("float32", {value})'
             result = f'T.Cast("{dtype}", acc)'
-        # Guard each dependent load before narrowing. Check bounds once per bag
-        # and index outside the VF because PTO cannot lower traps inside the loop.
+        # Report invalid inputs at the load site. Keep the guards independent
+        # of trap behaviour so an invalid value is never narrowed or dereferenced.
         source.splice(f"""\
             for tile in T.serial({ceildiv(tiles, blocks)}):
-                with T.SimtVF(threads={_THREADS}):
-                    for thread in T.Parallel({_THREADS}):
-                        lane = (tile * {blocks} + {block}) * {_THREADS} + thread
+                with T.SimtVF(threads={threads}):
+                    for thread in T.Parallel({threads}):
+                        lane = (tile * {blocks} + {block}) * {threads} + thread
                         if lane < {bags * width}:
                             bag = lane // {width}
                             col = lane % {width}
@@ -75,9 +86,11 @@ def embedding_bag_source(
                             end = {end}
                             valid = {valid}
                             acc = T.alloc_var("float32", init=0.0)
+                            T.device_assert(valid, no_stack_info=True)
                             if valid:
                                 for pos in T.serial(T.Cast("int32", start), T.Cast("int32", end)):
                                     row = I{i}[pos]
+                                    T.device_assert(0 <= row and row < {height}, no_stack_info=True)
                                     if 0 <= row and row < {height}:
                                         acc += {value}
         """)
@@ -89,19 +102,6 @@ def embedding_bag_source(
                 """)
         with source.indent(4):
             source.writeline(f"Y{i}[bag, col] = {result}")
-        source.splice(f"""
-            for group in T.serial({ceildiv(bags, blocks)}):
-                bag = group * {blocks} + {block}
-                if bag < {bags}:
-                    start = O{i}[bag]
-                    end = {end}
-                    T.device_assert({valid}, no_stack_info=True)
-            for group in T.serial({ceildiv(count, blocks)}):
-                pos = group * {blocks} + {block}
-                if pos < {count}:
-                    row = I{i}[pos]
-                    T.device_assert(0 <= row and row < {height}, no_stack_info=True)
-        """)
 
     # Each task owns one block of a single table, including its bounds checks.
     # Keep the single-table case free of dispatch loops and branches.

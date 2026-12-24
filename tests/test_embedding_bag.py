@@ -1,9 +1,12 @@
 """Check segmented sum and mean and their boundary with native EmbeddingBag."""
 
+import ast
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
 import torch
+from test_codegen import CpuTileLang
 from test_fusion_device import tilelang_call_sources
 from test_matmul_epilogue import offline_codegen as offline_codegen
 from torch._inductor import config, lowering
@@ -11,7 +14,74 @@ from torch._inductor.utils import run_and_get_code
 from torch._inductor.virtualized import V
 
 import tilelang_compile_npu as tlcn
+from tilelang_compile_npu.codegen.embedding_bag import embedding_bag_source
 from tilelang_compile_npu.lowering.embedding_bag import register_embedding_bag_lowering
+
+
+@pytest.mark.parametrize(
+    "bags,tables,threads,grid",
+    [
+        (256, 1, 128, 32),
+        (256, 3, 512, 24),
+        (224, 4, 512, 28),
+        (225, 4, 1024, 16),  # Each table needs an eighth 512-thread block.
+        (257, 4, 1024, 20),
+    ],
+)
+def test_embedding_bag_vf_schedule(bags, tables, threads, grid):
+    source = embedding_bag_source(
+        (1000, 16),
+        bags * 5,
+        bags,
+        "int64",
+        False,
+        56,
+        other_table_rows=(1200,) * (tables - 1),
+    )
+    assert f"with T.Kernel({grid})" in source
+    assert source.count(f"T.SimtVF(threads={threads})") == tables
+    assert source.count(f"T.Parallel({threads})") == tables
+
+
+@pytest.mark.parametrize(
+    "indices,offsets",
+    [
+        ([0, -1], [0, 1, 2]),
+        ([0, 2], [0, 1, 2]),
+        ([0, 2**32], [0, 1, 2]),
+        ([0, 1], [1, 1, 2]),
+        ([0, 1], [0, -1, 2]),
+        ([0, 1], [0, 2, 1, 2]),
+        ([0, 1], [0, 2**32, 2]),
+    ],
+)
+def test_embedding_bag_checks_inside_vf_before_narrowing(indices, offsets):
+    # Keep executing after a failed check to verify the independent load guards.
+    bags = len(offsets) - 1
+    source = embedding_bag_source((2, 1), 2, bags, "int64", True, 1)
+    tree = ast.parse(source)
+    tree.body.pop(0)
+    runtime = CpuTileLang()
+    runtime.SimtVF = lambda **kwargs: nullcontext()
+    runtime.Parallel = range
+    runtime.alloc_var = lambda dtype, init: init
+    runtime.if_then_else = lambda cond, a, b: a if cond else b
+    failures = []
+
+    def cast(dtype, value):
+        assert 0 <= value <= 2
+        return value
+
+    def check(valid, no_stack_info):
+        if not valid:
+            failures.append(True)
+
+    runtime.Cast = cast
+    runtime.device_assert = check
+    namespace = {"T": runtime}
+    exec(compile(tree, "<checked embedding bag>", "exec"), namespace)
+    namespace["main"](torch.ones(2, 1), indices, offsets, torch.empty(bags, 1))
+    assert failures
 
 
 def test_embedding_bag_preserves_cpu_and_unsupported_arguments(monkeypatch):
@@ -143,11 +213,15 @@ def test_embedding_bag_group_limit_with_shared_indices(offline_codegen):
     sources = tilelang_call_sources([wrapper])
     # One offset check and one row check per table, grouped as four plus one.
     assert sorted(s.count("T.device_assert(") for s in sources) == [2, 8]
+    for source in sources:
+        assert "for group in" not in source
+        assert "T.device_assert(valid," in source
 
 
 @pytest.mark.npu
 @pytest.mark.parametrize("target", ["ascend", "pto"])
-def test_embedding_bag_group_preserves_outputs_and_variable_bags(target):
+@pytest.mark.parametrize("bags", [225, 256])
+def test_embedding_bag_group_preserves_outputs_and_variable_bags(target, bags):
     def model(*tables):
         a, b, c, d = [
             torch.nn.functional.embedding_bag(ids, weight, offsets, mode="sum")
@@ -160,8 +234,8 @@ def test_embedding_bag_group_preserves_outputs_and_variable_bags(target):
     tables = [
         (
             torch.randint(-8, 9, (rows, 16), generator=generator).float().npu(),
-            torch.randint(rows, (1280,), generator=generator).npu(),
-            torch.arange(0, 1280, 5).npu(),
+            torch.randint(rows, (bags * 5,), generator=generator).npu(),
+            torch.arange(0, bags * 5, 5).npu(),
         )
         for rows in heights
     ]
@@ -170,6 +244,7 @@ def test_embedding_bag_group_preserves_outputs_and_variable_bags(target):
         actual, wrappers = run_and_get_code(compiled, *tables)
         torch.testing.assert_close(actual, model(*tables), atol=0, rtol=0)
         (source,) = [s for s in tilelang_call_sources(wrappers) if "T.SimtVF(" in s]
+        assert source.count("T.SimtVF(threads=1024)") == len(heights)
         assert source.count("T.device_assert(") == 2 * len(heights)
         for rows in heights:
             assert f"T.device_assert(0 <= row and row < {rows}," in source
