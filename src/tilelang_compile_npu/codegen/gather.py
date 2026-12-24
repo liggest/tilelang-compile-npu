@@ -44,7 +44,10 @@ def gather_concat_source(shape, count, prefix_width, dtype, max_blocks):
     with source.indent(7):
         for axis in range(len(indexed_sizes)):
             source.writeline(f"i{axis} = I{axis}[index]")
-        source.writeline(f"if {bounds}:")
+        source.writeline(f"valid = {bounds}")
+        source.writeline("T.device_assert(valid, no_stack_info=True)")
+        # Keep the cast and indirect load guarded even if the assertion returns.
+        source.writeline("if valid:")
         with source.indent():
             for axis, size in enumerate(indexed_sizes):
                 source.writeline(
@@ -54,15 +57,4 @@ def gather_concat_source(shape, count, prefix_width, dtype, max_blocks):
             address = ", ".join(["row", *(f"u{a}" for a in range(len(indices)))])
             source.writeline(f"Y[row, column] = X[{address}]")
 
-    # Check each shared index tuple once outside the SIMT function. The
-    # branch above guards the indirect load independently of the assertion.
-    with source.indent(2):
-        source.writeline(f"for group in T.serial({ceildiv(count, blocks)}):")
-        with source.indent():
-            source.writeline(f"index = group * {blocks} + block")
-            source.writeline(f"if index < {count}:")
-            with source.indent():
-                for axis in range(len(indexed_sizes)):
-                    source.writeline(f"i{axis} = I{axis}[index]")
-                source.writeline(f"T.device_assert({bounds}, no_stack_info=True)")
     return source.getvalue()

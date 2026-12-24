@@ -1,14 +1,51 @@
 """Exercise the native NPU boundary for advanced reads in TileLang graphs."""
 
+import ast
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
 import torch
+from test_codegen import CpuTileLang
 from torch._inductor import config, lowering
 from torch._inductor.utils import run_and_get_code
 
 import tilelang_compile_npu as tlcn
+from tilelang_compile_npu.codegen.gather import gather_concat_source
 from tilelang_compile_npu.lowering.indexing import register_index_lowerings
+
+
+def test_gather_concat_checks_each_tuple_before_narrowing():
+    first = [-2, 1, -3, 2, 0, 0, 2**32, 0]
+    last = [2, -3, 0, 0, -4, 3, 0, -(2**32)]
+    x = torch.arange(12, dtype=torch.float32).view(2, 2, 3)
+    prefix = torch.tensor([[10.0], [20.0]])
+    result = torch.full((2, 1 + len(first)), -1.0)
+    tree = ast.parse(gather_concat_source(tuple(x.shape), len(first), 1, "float32", 1))
+    tree.body.pop(0)
+    runtime = CpuTileLang()
+    runtime.SimtVF = lambda **kwargs: nullcontext()
+    runtime.Parallel = range
+    runtime.if_then_else = lambda cond, a, b: a if cond else b
+    checks = []
+
+    def check(valid, no_stack_info):
+        # Let invalid lanes continue to exercise the independent load guard.
+        checks.append(valid)
+
+    def cast(dtype, value):
+        assert checks[-1] and 0 <= value < 3
+        return value
+
+    runtime.device_assert = check
+    runtime.Cast = cast
+    namespace = {"T": runtime}
+    exec(compile(tree, "<checked gather concat>", "exec"), namespace)
+    namespace["main"](x, first, last, prefix, result)
+    assert checks == ([True, True] + [False] * 6) * 2
+    torch.testing.assert_close(result[:, :1], prefix)
+    torch.testing.assert_close(result[:, 1:3], x[:, first[:2], last[:2]])
+    assert (result[:, 3:] == -1).all()
 
 
 def test_index_dispatch_preserves_upstream_and_native_arguments(monkeypatch):
