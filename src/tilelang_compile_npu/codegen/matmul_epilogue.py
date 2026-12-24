@@ -10,6 +10,7 @@ from .fusion import _pointwise_domain
 from .indexing import loop_indices, plan_access
 from .ops import PackedVector, TileLangOpsHandler
 from .resources import LANES
+from .simd_program import SimdProgram
 
 
 class MatmulEpilogue:
@@ -37,16 +38,14 @@ class MatmulEpilogue:
         self.allocations = [("acc_ub", (self.ub_rows, self.tile_n), torch.float32)]
         self.loads = IndentedBuffer()
         self.residuals = []
-        self.compute = IndentedBuffer()
+        self.compute = SimdProgram("post_reg")
         self.stores = IndentedBuffer()
-        self.num_registers = 0
-        self.ops = TileLangOpsHandler(emit=self.emit, load=self.load, store=self.store)
-
-    def emit(self, expression):
-        name = f"post_reg{self.num_registers}"
-        self.num_registers += 1
-        self.compute.writeline(f"{name} = {expression}")
-        return name
+        self.ops = TileLangOpsHandler(
+            emit=self.compute.emit,
+            record=self.compute.record,
+            load=self.load,
+            store=self.store,
+        )
 
     def _same_rows(self, shape):
         # Linear restores a leading singleton after flattening [1, M, K].
@@ -127,7 +126,7 @@ class MatmulEpilogue:
         if dtype == torch.float32:
             return self.ops.load_vector(pointer, dtype, fp32_dist="BRC_B32")
         # Every B16 lane has the same scalar, including the even lanes vcvt reads.
-        value = self.emit(f'T.simd.vld({pointer}, "BRC_B16")')
+        value = self.compute.emit(f'T.simd.vld({pointer}, "BRC_B16")')
         return self.ops.as_fp32(PackedVector(value, dtype))
 
     def _emit_residual_loads(self, source, row, rows):
@@ -173,10 +172,10 @@ class MatmulEpilogue:
             else:
                 bias_fp32 = self.ops.as_fp32(operand)
                 mm_fp32 = self.ops.as_fp32(value)
-                value = self.emit('T.simd.alloc_var("float32")')
-                self.compute.writeline(f"{value} = {bias_fp32}")
-                self.compute.writeline(
-                    f"T.simd.vaxpy({value}, {mm_fp32}, {alpha!r}, mask)"
+                value = self.compute.emit('T.simd.alloc_var("float32")')
+                self.compute.write(f"{value} = {bias_fp32}", bias_fp32)
+                self.compute.write(
+                    f"T.simd.vaxpy({value}, {mm_fp32}, {alpha!r}, mask)", value, mm_fp32
                 )
         elif alpha != 1:
             value = self.ops.mul(value, alpha)
@@ -203,9 +202,10 @@ class MatmulEpilogue:
         tile = f"{param}_ub"
         tn = self.tile_n
         self.allocations.append((tile, (self.half_rows, tn), dtype))
-        self.compute.writeline(
-            self.ops.render_vector_store(f"{tile}[vector, {self.segment_col}]", value)
+        statement, reads = self.ops.render_vector_store(
+            f"{tile}[vector, {self.segment_col}]", value
         )
+        self.compute.write(statement, *reads)
         columns = ":" if self.valid_n == tn else f":{self.valid_n}"
         output_bytes = self.shape[0] * self.shape[1] * dtype.itemsize
         # Use NORMAL_FV for reuse by the next kernel only if the whole output
@@ -312,4 +312,4 @@ class MatmulEpilogue:
         with source.indent():
             source.writeline(f"offset = {offset}")
             source.writeline(f"mask = T.simd.update_mask({width}, 32)")
-            source.splice(self.compute)
+            source.splice(self.compute.schedule().body)

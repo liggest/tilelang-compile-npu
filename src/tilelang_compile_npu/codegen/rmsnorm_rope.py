@@ -116,7 +116,8 @@ def rmsnorm_rope_source(shape, dtype, eps, cores):
             result = (ops.add(ops.mul(z[0], cos[0]), ops.mul(rotated, sin[0])),)
         for j, value in zip(offsets, result, strict=True):
             out = ops.to_storage(value, dtype)
-            source.writeline(ops.render_vector_store(f"y[pos + {j}]", out))
+            statement, _ = ops.render_vector_store(f"y[pos + {j}]", out)
+            source.writeline(statement)
     with source.indent(4):
         source.writeline(
             f"T.copy(y[:valid * {stride}], Y_flat[start * {stride}:(start + valid) * {stride}])"

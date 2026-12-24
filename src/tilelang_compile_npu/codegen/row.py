@@ -1,6 +1,7 @@
 """Replay pointwise and reduction LoopBodies on independent rows in UB."""
 
 from dataclasses import dataclass, field, replace
+from itertools import count
 from math import prod
 
 import sympy
@@ -24,9 +25,10 @@ from .indexing import (
     static_shape,
 )
 from .ops import TileLangOpsHandler
-from .resources import LANES, UBAllocation, UBUsage, VFPressure, VFRegisterTrace
+from .resources import LANES, UBAllocation, UBUsage, VFPressure
 from .row_segments import RowSegments, plan_segments, reduction_scans, render_segments
 from .row_tree import GroupedSum, SumTree
+from .simd_program import SimdProgram
 
 MAX_BATCH_WIDTH = 256
 MAX_WIDTH = 4096  # Wider rows require the single-input FP32 scan contract.
@@ -85,20 +87,16 @@ class RowPhase(WrapperHandler):
         self.elements = elements
         self.reduction_kind = reduction_kind
         self.tree = tree
-        self.lines = IndentedBuffer()
+        self.program = SimdProgram("value", kernel.registers)
         self.loaded = {}
         self.result = None
-        self.trace = VFRegisterTrace()
         self.ops = TileLangOpsHandler(
-            emit=self.emit, load=self.load, store=self.store, record=self.trace.record
+            emit=self.program.emit,
+            record=self.program.record,
+            load=self.load,
+            store=self.store,
         )
         super().__init__(self.ops)
-
-    def emit(self, expression):
-        name = f"value{self.kernel.next_register}"
-        self.kernel.next_register += 1
-        self.lines.writeline(f"{name} = {expression}")
-        return name
 
     def load(self, name, index):
         read = self.kernel.access(name, index, self.elements)
@@ -119,9 +117,10 @@ class RowPhase(WrapperHandler):
             raise NotImplementedError("TileLang row maps require direct stores")
         self.result = self.kernel.access(name, index, self.elements, output=True)
         value = self.ops.to_storage(value, self.result.buffer.dtype)
-        self.lines.writeline(
-            self.ops.render_vector_store(f"{{{self.result.name}}}", value)
+        statement, reads = self.ops.render_vector_store(
+            f"{{{self.result.name}}}", value
         )
+        self.program.write(statement, *reads)
 
     def reduction(self, dtype, src_dtype, reduction_type, value):
         if (
@@ -137,25 +136,26 @@ class RowPhase(WrapperHandler):
     def store_reduction(self, name, index, value):
         self.result = self.kernel.access(name, index, 1, output=True)
         if self.tree:
-            self.lines.writeline(self.tree.store(value))
+            self.program.write(self.tree.store(value), value)
             return
         _, combine, _ = REDUCTIONS[self.reduction_kind]
-        valid = self.emit(f"T.simd.vsel({value}, identity, mask)")
-        self.trace.record(valid, (value,))
-        self.lines.writeline(
-            f"accumulator = T.simd.{combine}(accumulator, {valid}, full_mask)"
+        valid = self.program.emit(f"T.simd.vsel({value}, identity, mask)")
+        self.program.record(valid, (value,))
+        self.program.write(
+            f"accumulator = T.simd.{combine}(accumulator, {valid}, full_mask)", valid
         )
 
     def freeze(self, wait_for, last_use):
+        schedule = self.program.schedule()
         return RowPhasePlan(
             inputs=tuple(self.loaded),
             output=self.result,
             elements=self.elements,
             reduction_kind=self.reduction_kind,
-            body_template=self.lines.getvalue(),
+            body_template=schedule.body.getvalue(),
             wait_for=wait_for,
             last_use=last_use,
-            pressure=self.trace.pressure(),
+            pressure=schedule.pressure,
             force_serial=self.kernel.force_serial,
             tree=self.tree,
         )
@@ -425,7 +425,7 @@ class TileLangRowKernel:
         self.allocations = []
         self.phases: tuple[RowPhasePlan, ...] = ()
         self.call_args = []
-        self.next_register = 0
+        self.registers = count()
 
     def access(self, name, index, elements, *, output=False):
         graph = V.graph

@@ -40,46 +40,27 @@ from .pointwise_plan import (
 )
 from .reads import IndirectAccess, IndirectReads
 from .resources import LANES
+from .simd_program import SimdProgram
 
 
-class _VectorProgram:
-    """Select the SIMD instructions needed on either side of an indirect read."""
+class _VectorProgram(SimdProgram):
+    """Intern pure expressions once, then schedule each side of a SIMT read."""
 
     def __init__(self):
+        super().__init__("reg")
         self.registers = {}
-        self.operands = {}
 
-    def emit(self, expression):
-        # All vector expressions are pure. In particular, two masked uses of
-        # the same gather must share both the index and the predicate.
-        return self.registers.setdefault(expression, f"reg{len(self.registers)}")
+    def emit(self, expression: str) -> str:
+        if expression not in self.registers:
+            self.registers[expression] = super().emit(expression)
+        return self.registers[expression]
 
-    def record(self, name, args, *, predicate):
-        self.operands[name] = tuple(arg for arg in args if arg in self.operands)
-
-    def render(self, ops, stores, *, unavailable=()):
-        needed = set()
-
-        def use(name):
-            needed.add(name)
-            return name
-
-        writes = [
-            ops.render_vector_store(f"{tile}[offset]", value, use=use)
-            for tile, value in stores
-        ]
-        # Reverse replay order is a topological walk from the store operands.
-        for name, args in reversed(self.operands.items()):
-            if name in needed:
-                needed.update(args)
-        if not needed.isdisjoint(unavailable):
-            raise NotImplementedError("TileLang cannot stage dependent indirect reads")
-        body = IndentedBuffer()
-        for expression, name in self.registers.items():
-            if name in needed:
-                body.writeline(f"{name} = {expression}")
-        for write in writes:
-            body.splice(write)
+    def render(self, stores, *, unavailable=()):
+        # Use the registers read by the final stores, including any packing.
+        needed = {name for _, reads in stores for name in reads}
+        body = self.schedule(outputs=needed, unavailable=unavailable).body
+        for statement, _ in stores:
+            body.splice(statement)
         return body
 
 
@@ -409,10 +390,11 @@ class TileLangKernel:
                 for (_, access), (_, reg) in self.loaded.items()
                 if isinstance(access, IndirectAccess)
             }
-            inputs = [(tile, value) for value, (tile, _) in self.staged.items()]
-            self.pre_read = self.program.render(
-                self.ops, inputs, unavailable=unavailable
-            )
+            writes = [
+                self.ops.render_vector_store(f"{tile}[offset]", value)
+                for value, (tile, _) in self.staged.items()
+            ]
+            self.pre_read = self.program.render(writes, unavailable=unavailable)
         self._replayed = True
 
     def _plan_direct_copy(self) -> TransposePlan | None:
@@ -630,7 +612,11 @@ class TileLangKernel:
         if self.pre_read is not None:
             self._render_simd(source, plan, self.pre_read)
         source.splice(self.indirect_loads)
-        self._render_simd(source, plan, self.program.render(self.ops, self.results))
+        writes = [
+            self.ops.render_vector_store(f"{tile}[offset]", value)
+            for tile, value in self.results
+        ]
+        self._render_simd(source, plan, self.program.render(writes))
         source.splice(self.stores)
 
     def _render_simd(self, source, plan, body):

@@ -36,6 +36,7 @@ class OpsHarness:
 
     def emit(self, expression):
         register = self._new_register()
+        assert isinstance(expression, str)
         self.compute.writeline(f"{register} = {expression}")
         return register
 
@@ -46,6 +47,30 @@ class OpsHarness:
     def store(self, name, index, value, mode=None):
         assert name == "result" and mode is None
         self.output = value
+
+
+@pytest.mark.parametrize(
+    "dtype, count",
+    [
+        (torch.float32, 1),
+        (torch.bfloat16, 1),
+        (torch.bool, 1),
+        (torch.int32, 1),
+        (torch.int64, 2),
+    ],
+)
+def test_vector_store_reports_the_registers_read_after_packing(dtype, count):
+    harness = OpsHarness()
+    value = harness.ops.load_vector("src[offset]", dtype)
+    statement, reads = harness.ops.render_vector_store("dst[offset]", value)
+    assert len(reads) == count
+    for line, register in zip(statement.splitlines(), reads, strict=True):
+        assert line.split(", ")[1].removesuffix(")") == register
+    if dtype == torch.bool:
+        assert f"{reads[0]} = T.simd.vdup(" in harness.compute.getvalue()
+    elif dtype == torch.int64:
+        assert len(set(reads)) == 2
+        assert "T.simd.vintlv(" in harness.compute.getvalue()
 
 
 class CpuSimd:
@@ -90,6 +115,12 @@ class CpuSimd:
 
     def vmul(self, left, right, mask):
         return self.binary(torch.mul, left, right, mask)
+
+    def fma(self, x, y, z, mask):
+        self.active(mask)
+        for value in (x, y, z):
+            self.vector(value)
+        return torch.where(mask, (x.double() * y + z).float(), 0.0)
 
     def vmuls(self, vector, scalar, mask):
         return self.scalar_binary(torch.mul, vector, scalar, mask)
@@ -166,7 +197,12 @@ class CpuSimd:
 def execute(emitter, inputs, *, result=None, valid=64):
     mask = torch.arange(64) < valid
     runtime = CpuSimd(mask)
-    namespace = {"T": SimpleNamespace(simd=runtime), "mask": mask, "inputs": inputs}
+    namespace = {
+        "fma": runtime.fma,
+        "T": SimpleNamespace(simd=runtime),
+        "mask": mask,
+        "inputs": inputs,
+    }
     exec(compile(emitter.compute.getvalue(), "<SIMD CPU dataflow>", "exec"), namespace)
     name = emitter.output if result is None else result
     assert isinstance(name, str)

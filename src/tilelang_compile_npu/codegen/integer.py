@@ -57,14 +57,17 @@ def load_integer(emit, pointer, dtype, broadcast):
     return IntegerVector(*_pair(emit, "vld2", f"{tile}[{offset}]", '"DINTLV_B32"'))
 
 
-def store_integer(emit, pointer, value, *, use=str):
+def store_integer(emit, pointer, value) -> tuple[str, tuple[str, ...]]:
     if value.high is None:
-        return f"T.simd.vsts({pointer}, {use(value.low)}, mask)"
+        return f"T.simd.vsts({pointer}, {value.low}, mask)", (value.low,)
     tile, offset = _words(pointer)
     # PTO has no vst2 lowering. Each UB tile holds a whole number of
     # 64-element vectors. Only valid elements are copied back to GM.
     a, b = _pair(emit, "vintlv", value.low, value.high)
-    return f"T.simd.vsts({tile}[{offset}], {use(a)})\nT.simd.vsts({tile}[{offset} + 64], {use(b)})"
+    return (
+        f"T.simd.vsts({tile}[{offset}], {a})\nT.simd.vsts({tile}[{offset} + 64], {b})",
+        (a, b),
+    )
 
 
 def _word(emit, value):

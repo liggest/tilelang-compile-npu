@@ -44,6 +44,19 @@ def test_live_inputs_can_limit_unrolling_before_the_width_limit():
     assert not phase.unroll and "for chunk in T.serial(4)" in source
 
 
+def test_fma_reuse_estimate_does_not_relax_the_unroll_limit():
+    def model(x, y, z, a, b, c):
+        val = x + a + b + c
+        f = torch.ops.prims.fma.default(val, y, z)
+        return (f * val + a + b + c).sum(-1)
+
+    phase, source = emit_phase(model, *(torch.empty(17, 256) for _ in range(6)))
+    assert phase.pressure.protected_copies == 0
+    assert phase.pressure.peak(4, reduction=True) == (34, 5)
+    assert phase.pressure.peak(4, reduction=True, assume_reuse=True) == (30, 5)
+    assert not phase.unroll and "for chunk in T.serial(4)" in source
+
+
 def masked_sum(x):
     return torch.where(x > 0, x, -x).sum(-1)
 

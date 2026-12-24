@@ -244,7 +244,31 @@ def test_masked_gather_stages_the_index_once(offline_codegen, itype):
     assert read.index("[local] != 0:") < read.index("raw_coord0 = ")
     assert read.count("T.device_assert(") == 1
     assert "T.simd.vsel(" in result
+    assert "T.simd.vmadd(" not in before and result.count("T.simd.vmadd(") == 14
     assert "torch.ops.aten." not in wrapper
+
+
+@pytest.mark.npu
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+def test_fma_before_and_after_gather(target):
+    def model(x, data):
+        ids = (x.erf() > 0).long()
+        return torch.gather(data, 1, ids).erf() + x
+
+    x = torch.linspace(-2, 2, 9 * 131, device="npu").reshape(9, 131)
+    data = torch.randn(9, 67, device="npu")
+    with torch.inference_mode(), config.patch(force_disable_caches=True):
+        compiled = _compile(model, target)
+        actual, (wrapper,) = run_and_get_code(compiled, x, data)
+        (source,) = wrapper_kernels(wrapper).values()
+        before, after = source.split("with T.SimtVF(")
+        assert before.count("T.simd.vmadd(") == after.count("T.simd.vmadd(") == 14
+        torch.testing.assert_close(actual, model(x, data), rtol=1e-6, atol=1e-6)
+        with torch.compiler.set_stance("fail_on_recompile"):
+            x.neg_()
+            torch.testing.assert_close(
+                compiled(x, data), model(x, data), rtol=1e-6, atol=1e-6
+            )
 
 
 def test_cropped_gather_still_checks_all_input_indices(offline_codegen):

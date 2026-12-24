@@ -35,6 +35,8 @@ def test_math_fuses_with_a_pointwise_consumer(offline_codegen, target, fn):
     assert "T.SimtVF(" not in source
     assert "T.simd.vsel(" in source
     assert "T.simd.vadd(" in source
+    uses_erf = fn in (torch.erf, torch.nn.functional.gelu)
+    assert source.count("T.simd.vmadd(") == (14 if uses_erf else 0)
 
 
 def _samples(dtype):

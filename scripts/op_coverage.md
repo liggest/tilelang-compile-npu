@@ -4,7 +4,7 @@ PyTorch 2.14.0+cpu · target `ascend` · `comprehensive_padding=True`
 
 | 指标 | 覆盖项 | 总数 | 覆盖率 |
 | --- | ---: | ---: | ---: |
-| Loop IR 显式实现的接口 | 52 | 155 | 33.5% |
+| Loop IR 显式实现的接口 | 53 | 155 | 34.2% |
 | Core ATen 仅生成 TileLang 调用的重载 | 86 | 193 | 44.6% |
 
 每个 Core ATen 重载使用一组固定参数，以 NPU FakeTensor 离线生成源码。结果仅适用于这些样例，设备编译和数值正确性需另行验证。
@@ -15,7 +15,7 @@ PyTorch 2.14.0+cpu · target `ascend` · `comprehensive_padding=True`
 
 | 显式实现 | 数量 | 接口 |
 | --- | ---: | --- |
-| TileLangOpsHandler | 44 | `abs`、`add`、`and_`、`bitwise_and`、`bitwise_left_shift`、`bitwise_not`、`bitwise_or`、`bitwise_right_shift`、`bitwise_xor`、`constant`、`eq`、`erf`、`exp`、`expm1`、`floordiv`、`ge`、`gt`、`isinf`、`isnan`、`le`、`log`、`log1p`、`logical_and`、`logical_not`、`logical_or`、`logical_xor`、`lt`、`masked`、`maximum`、`minimum`、`ne`、`neg`、`or_`、`reciprocal`、`relu`、`rsqrt`、`sigmoid`、`sqrt`、`square`、`sub`、`tanh`、`truediv`、`truncdiv`、`where` |
+| TileLangOpsHandler | 45 | `abs`、`add`、`and_`、`bitwise_and`、`bitwise_left_shift`、`bitwise_not`、`bitwise_or`、`bitwise_right_shift`、`bitwise_xor`、`constant`、`eq`、`erf`、`exp`、`expm1`、`floordiv`、`fma`、`ge`、`gt`、`isinf`、`isnan`、`le`、`log`、`log1p`、`logical_and`、`logical_not`、`logical_or`、`logical_xor`、`lt`、`masked`、`maximum`、`minimum`、`ne`、`neg`、`or_`、`reciprocal`、`relu`、`rsqrt`、`sigmoid`、`sqrt`、`square`、`sub`、`tanh`、`truediv`、`truncdiv`、`where` |
 | TileLangOpsHandler, IndirectReads | 3 | `index_expr`、`mul`、`to_dtype` |
 | IndirectReads | 1 | `indirect_indexing` |
 | TileLangOpsHandler, IndirectReads, RowPhase | 1 | `load` |
@@ -23,19 +23,19 @@ PyTorch 2.14.0+cpu · target `ascend` · `comprehensive_padding=True`
 | TileLangOpsHandler, RowPhase | 1 | `store` |
 
 <details>
-<summary>未显式实现的接口（103）</summary>
+<summary>未显式实现的接口（102）</summary>
 
 - `acos`、`acosh`、`airy_ai`、`asin`、`asinh`、`atan`、`atan2`、`atanh`、`bessel_j0`、`bessel_j1`
 - `bessel_y0`、`bessel_y1`、`bucketize`、`ceil`、`ceil_to_int`、`chebyshev_polynomial_t`、`chebyshev_polynomial_u`、`chebyshev_polynomial_v`、`chebyshev_polynomial_w`、`check_bounds`
 - `copysign`、`cos`、`cosh`、`device_assert_async`、`digamma`、`div_rn`、`dot`、`erfc`、`erfcx`、`erfinv`
-- `exp2`、`floor`、`floor_to_int`、`fma`、`fmaximum`、`fmod`、`frexp`、`gammainc`、`gammaincc`、`halide_clamp`
-- `hermite_polynomial_h`、`hermite_polynomial_he`、`hypot`、`i0`、`i0e`、`i1`、`i1e`、`identity`、`igamma`、`igammac`
-- `inline_asm_elementwise`、`int_truediv`、`laguerre_polynomial_l`、`ldexp`、`legendre_polynomial_p`、`lgamma`、`load_seed`、`log10`、`log2`、`log_ndtr`
-- `lshift`、`mod`、`modified_bessel_i0`、`modified_bessel_i1`、`modified_bessel_k0`、`modified_bessel_k1`、`mul_rn`、`ndtr`、`ndtri`、`nextafter`
-- `output`、`partial_accumulate`、`placeholder`、`polygamma`、`pow`、`rand`、`rand_eager`、`randint64`、`randn`、`remainder`
-- `round`、`round_to_int`、`rshift`、`scaled_modified_bessel_k0`、`scaled_modified_bessel_k1`、`scan`、`shifted_chebyshev_polynomial_t`、`shifted_chebyshev_polynomial_u`、`shifted_chebyshev_polynomial_v`、`shifted_chebyshev_polynomial_w`
-- `sign`、`signbit`、`sin`、`sinh`、`sort`、`spherical_bessel_j0`、`tan`、`to_dtype_bitcast`、`trunc`、`trunc_to_int`
-- `value_expr`、`xor`、`zeta`
+- `exp2`、`floor`、`floor_to_int`、`fmaximum`、`fmod`、`frexp`、`gammainc`、`gammaincc`、`halide_clamp`、`hermite_polynomial_h`
+- `hermite_polynomial_he`、`hypot`、`i0`、`i0e`、`i1`、`i1e`、`identity`、`igamma`、`igammac`、`inline_asm_elementwise`
+- `int_truediv`、`laguerre_polynomial_l`、`ldexp`、`legendre_polynomial_p`、`lgamma`、`load_seed`、`log10`、`log2`、`log_ndtr`、`lshift`
+- `mod`、`modified_bessel_i0`、`modified_bessel_i1`、`modified_bessel_k0`、`modified_bessel_k1`、`mul_rn`、`ndtr`、`ndtri`、`nextafter`、`output`
+- `partial_accumulate`、`placeholder`、`polygamma`、`pow`、`rand`、`rand_eager`、`randint64`、`randn`、`remainder`、`round`
+- `round_to_int`、`rshift`、`scaled_modified_bessel_k0`、`scaled_modified_bessel_k1`、`scan`、`shifted_chebyshev_polynomial_t`、`shifted_chebyshev_polynomial_u`、`shifted_chebyshev_polynomial_v`、`shifted_chebyshev_polynomial_w`、`sign`
+- `signbit`、`sin`、`sinh`、`sort`、`spherical_bessel_j0`、`tan`、`to_dtype_bitcast`、`trunc`、`trunc_to_int`、`value_expr`
+- `xor`、`zeta`
 
 </details>
 

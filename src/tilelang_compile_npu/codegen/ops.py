@@ -57,7 +57,7 @@ class TileLangOpsHandler(DefaultHandler):
     def _emit(self, op, *args, predicate=False):
         name = self._emit_expr(f"{op}({', '.join(args)})")
         if self._record is not None:
-            self._record(name, args, predicate=predicate)
+            self._record(name, args, predicate=predicate, op=op)
         return name
 
     def _default(self, name, args, kwargs):
@@ -109,19 +109,20 @@ class TileLangOpsHandler(DefaultHandler):
         return value
 
     def render_vector_store(
-        self, pointer, value: str | PackedVector | Predicate | IntegerVector, *, use=str
-    ) -> str:
-        """Render a masked store of a value already rounded to its buffer dtype."""
+        self, pointer, value: str | PackedVector | Predicate | IntegerVector
+    ) -> tuple[str, tuple[str, ...]]:
+        """Return the store text and the registers read after any packing."""
         if isinstance(value, IntegerVector):
-            return integer.store_integer(self._emit, pointer, value, use=use)
+            return integer.store_integer(self._emit, pointer, value)
         if isinstance(value, Predicate):
             # The zeroing broadcast materializes 0/1. PK4_B32 writes the
             # low byte of each lane, guarded by the original tail mask.
             bits = self._emit("T.simd.vdup", "1", '"uint32"', value.name)
-            return f'T.simd.vsts({pointer}, {use(bits)}, mask, "PK4_B32")'
+            return f'T.simd.vsts({pointer}, {bits}, mask, "PK4_B32")', (bits,)
         if isinstance(value, PackedVector):
-            return f'T.simd.vsts({pointer}, {use(value.name)}, mask, "PK_B32")'
-        return f"T.simd.vsts({pointer}, {use(value)}, mask)"
+            name = value.name
+            return f'T.simd.vsts({pointer}, {name}, mask, "PK_B32")', (name,)
+        return f"T.simd.vsts({pointer}, {value}, mask)", (value,)
 
     def constant(self, value, dtype=torch.float32):
         # Keep literals scalar until the consuming operation selects its dtype.
@@ -244,6 +245,17 @@ class TileLangOpsHandler(DefaultHandler):
 
     def mul(self, left, right):
         return self._commutative_binary("vmul", left, right)
+
+    def fma(self, x, y, z):
+        """Explicit single-rounding x * y + z. Keep ordinary mul/add separate."""
+        if any(isinstance(arg, IntegerValue) for arg in (x, y, z)):
+            raise NotImplementedError(
+                "TileLang SIMD fma requires floating-point inputs"
+            )
+        args = (self.as_fp32(x), self.as_fp32(y), self.as_fp32(z))
+        # The logical expression stays pure for CSE. Destination selection
+        # needs all consumers of this SIMD scope.
+        return self._emit("fma", *args, "mask")
 
     def square(self, value):
         return self.mul(value, value)

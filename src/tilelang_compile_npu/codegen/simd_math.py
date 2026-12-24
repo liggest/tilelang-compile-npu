@@ -7,11 +7,14 @@ through the same handler as their consumers so intermediate values stay in VF.
 import math
 
 
-def _polynomial(ops, x, coefficients):
+def _polynomial(ops, x, coefficients, *, fused=False):
     """Horner evaluation, with coefficients in ascending power order."""
     result = coefficients[-1]
     for coefficient in reversed(coefficients[:-1]):
-        result = ops.add(ops.mul(result, x), coefficient)
+        if fused:
+            result = ops.fma(result, x, coefficient)
+        else:
+            result = ops.add(ops.mul(result, x), coefficient)
     return result
 
 
@@ -42,11 +45,11 @@ def erf(ops, value):
     x = ops.as_fp32(value)
     a = ops.abs(x)
     # Near zero approximate erf(x) / x - 1. For the tail approximate
-    # -log2(erfc(a)) / a - 1. Independent chains use scalar immediates.
-    p = _polynomial(ops, ops.square(x), _ERF_NEAR)
-    local = ops.add(ops.mul(x, p), x)
-    q = _polynomial(ops, a, _ERF_TAIL)
-    log2_erfc = ops.neg(ops.add(ops.mul(a, q), a))
+    # -log2(erfc(a)) / a - 1. Keep the two chains independent.
+    p = _polynomial(ops, ops.square(x), _ERF_NEAR, fused=True)
+    local = ops.fma(p, x, x)
+    q = _polynomial(ops, a, _ERF_TAIL, fused=True)
+    log2_erfc = ops.neg(ops.fma(q, a, a))
     magnitude = ops.sub(1.0, ops.exp(ops.mul(log2_erfc, math.log(2.0))))
     tail = ops.where(ops.lt(x, 0.0), ops.neg(magnitude), magnitude)
     return ops.where(ops.lt(a, _ERF_CUTOFF), local, tail)

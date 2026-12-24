@@ -1,14 +1,16 @@
 """Replay one Cube operand's pointwise producer on its L1 tile."""
 
+from itertools import count
+
 import sympy
 import torch
-from torch._inductor.utils import IndentedBuffer
 from torch._inductor.virtualized import V
 
 from .fusion import _pointwise_domain
 from .indexing import FLOAT_DTYPES, loop_indices, plan_access
 from .ops import TileLangOpsHandler
 from .resources import CUBE_BLOCK, DMA_ALIGNMENT, LANES, UBAllocation
+from .simd_program import SimdProgram
 
 
 class MatmulPrologue:
@@ -32,20 +34,24 @@ class MatmulPrologue:
         self.shape = tuple(map(int, template.inputs[self.slot].get_size()))
         self.staged = f"pre{self.slot}_staged"
         self.allocations = []
-        self.invariants = IndentedBuffer()
-        self.compute = IndentedBuffer()
-        self.simd = self.compute
-        self.num_registers = 0
+        registers = count()
+        self.invariants = SimdProgram(f"pre{self.slot}_reg", registers)
+        self.compute = SimdProgram(f"pre{self.slot}_reg", registers)
         self.stored = False
         self.values = {}
         self.loads = []
-        self.ops = TileLangOpsHandler(emit=self.emit, load=self.load, store=self.store)
-
-    def emit(self, expression):
-        name = f"pre{self.slot}_reg{self.num_registers}"
-        self.num_registers += 1
-        self.simd.writeline(f"{name} = {expression}")
-        return name
+        self.ops = TileLangOpsHandler(
+            emit=self.compute.emit,
+            record=self.compute.record,
+            load=self.load,
+            store=self.store,
+        )
+        self.bias_ops = TileLangOpsHandler(
+            emit=self.invariants.emit,
+            record=self.invariants.record,
+            load=None,
+            store=None,
+        )
 
     def load(self, name, index):
         access = plan_access(V.graph, name, index, self.index, self.shape)
@@ -70,11 +76,9 @@ class MatmulPrologue:
                 value = self.ops.load_vector(f"{tile}[input_row, 0]", access.dtype)
             else:
                 self.allocations.append((tile, (LANES,), access.dtype))
-                self.simd = self.invariants
-                value = self.ops.as_fp32(
-                    self.ops.load_vector(f"{tile}[0]", access.dtype)
+                value = self.bias_ops.as_fp32(
+                    self.bias_ops.load_vector(f"{tile}[0]", access.dtype)
                 )
-                self.simd = self.compute
             self.values[key] = value
         return self.values[key]
 
@@ -90,9 +94,10 @@ class MatmulPrologue:
         ):
             raise NotImplementedError("TileLang requires a dense matmul prologue store")
         value = self.ops.to_storage(value, self.dtype)
-        self.compute.writeline(
-            self.ops.render_vector_store(f"{self.staged}[input_row, 0]", value)
+        statement, reads = self.ops.render_vector_store(
+            f"{self.staged}[input_row, 0]", value
         )
+        self.compute.write(statement, *reads)
         self.stored = True
 
     def replay(self, args, plan):
@@ -247,7 +252,7 @@ class MatmulPrologue:
         source.writeline("with T.SimdVF():")
         with source.indent():
             source.writeline(f"mask = T.simd.update_mask({width}, 32)")
-            source.splice(self.invariants)
+            source.splice(self.invariants.schedule().body)
             source.writeline(f"for input_row in T.serial({rows}):")
             with source.indent():
-                source.splice(self.compute)
+                source.splice(self.compute.schedule().body)
