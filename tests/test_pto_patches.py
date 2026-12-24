@@ -1,5 +1,7 @@
 """PTO source patches are scoped to matching TileLang compilations."""
 
+import shutil
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
@@ -9,6 +11,7 @@ from tilelang_compile_npu.compiler import compile_kernel
 
 KEY = "tilelang_callback_ascend_postproc"
 SOURCE = 'def main(x):\n    return T.reinterpret(x, "int64x32")\n'
+ASSERT_SOURCE = "def main(x):\n    T.device_assert(x, no_stack_info=True)\n"
 
 
 @pytest.mark.parametrize(
@@ -18,6 +21,8 @@ SOURCE = 'def main(x):\n    return T.reinterpret(x, "int64x32")\n'
         ("pto", "tvm_ffi", SOURCE.replace("int64x32", "int32x64"), False),
         ("pto", "tvm_ffi", SOURCE, True),
         ("ascend", "pto", SOURCE, True),
+        ("ascend", "tvm_ffi", ASSERT_SOURCE, False),
+        ("pto", "tvm_ffi", ASSERT_SOURCE, True),
     ],
 )
 def test_compiler_scopes_pto_patches(monkeypatch, target, backend, source, expected):
@@ -33,6 +38,73 @@ def test_compiler_scopes_pto_patches(monkeypatch, target, backend, source, expec
     monkeypatch.setattr(tilelang, "compile", compile_frontend)
     compile_kernel(source, target=target, execution_backend=backend)
     assert tvm_ffi.get_global_func(KEY, allow_missing=True) == before
+
+
+def test_only_traps_in_simt_are_rewritten():
+    source = """\
+def kernel():
+    pto.trap()
+    with pto.simt(128, 1, 1):
+        if bad:
+            pto.trap()
+    with pto.simd():
+        pto.trap()
+    with pto.simt(512, 1, 1):
+        for i in range(4):
+            if bad:
+                pto.trap()
+    pto.trap()
+"""
+    fixed = pto_patches._fix_simt_trap(source)
+    assert fixed.count("def _tlcn_simt_trap()") == 1
+    assert fixed.endswith(
+        source.replace("            pto.trap()", "            _tlcn_simt_trap()")
+    )
+    assert pto_patches._fix_simt_trap(fixed) == fixed
+    upstream = source.replace("            pto.trap()", "            tl.simt_trap()")
+    assert pto_patches._fix_simt_trap(upstream) == upstream
+
+
+@pytest.mark.skipif(not shutil.which("ptoas"), reason="requires PTOAS")
+def test_pto_simt_assert_keeps_a_conditional_fault_in_device_ir(tmp_path):
+    from tilelang.contrib.pto_toolchain import compile_ptodsl_to_pto
+
+    # Compile without launching the failure path on a shared device.
+    source = """\
+import tilelang.contrib.ptodsl as tl
+from ptodsl import pto
+
+@pto.jit(name="checked", kernel_kind="vector", target="a5", mode="explicit")
+def checked(x: pto.ptr(pto.si32, "gm")):
+    pto.init_core()
+    with pto.simt(128, 1, 1):
+        value = pto.load(x, pto.get_tid_x())
+        if (tl.as_logical_bool(0 <= value)) == 0:
+            pto.trap()
+"""
+    pto_file, llvm_file = tmp_path / "checked.pto", tmp_path / "checked.ll"
+    compile_ptodsl_to_pto(
+        pto_patches._fix_simt_trap(source),
+        ["checked"],
+        tmp_path / "checked.py",
+        pto_file,
+    )
+    subprocess.run(
+        [
+            "ptoas",
+            "--pto-arch=a5",
+            "--pto-backend=vpto",
+            "--emit-vpto-llvm-ir",
+            pto_file,
+            "-o",
+            llvm_file,
+        ],
+        check=True,
+    )
+    ir = llvm_file.read_text()
+    assert "simt_entry" in ir and "br i1" in ir
+    assert "store volatile i8 0, ptr addrspace(1) inttoptr (i64 -1" in ir
+    assert "llvm.hivm.TRAP" not in ir
 
 
 def test_matching_patches_run_in_order(monkeypatch):

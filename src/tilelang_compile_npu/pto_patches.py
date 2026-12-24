@@ -1,5 +1,6 @@
 """Apply local workarounds to TileLang's generated PTODSL during compilation."""
 
+import ast
 from contextlib import contextmanager
 from threading import RLock, get_ident
 
@@ -14,9 +15,56 @@ def _fix_i64_to_f32_mask(code: str) -> str:
     )
 
 
+# PTODSL is traced in a subprocess. Keep the helper in the generated module
+# so that it also participates in TileLang's PTO binary cache key.
+# CANN 9.2 asc_assert_simt_impl.h uses a GM byte store to -1 in __trap().
+# As in tile-ai/tilelang#5372, make that store volatile in the LLVM dialect.
+_SIMT_TRAP = """\
+def _tlcn_simt_trap():
+    from ptodsl._surface_values import unwrap_surface_value
+    from ptoas.mlir.dialects import llvm
+
+    addr = unwrap_surface_value(pto.const(-1, dtype=pto.i64))
+    gm = llvm.IntToPtrOp(llvm.PointerType.get(1), addr).res
+    zero = unwrap_surface_value(pto.const(0, dtype=pto.i8))
+    llvm.StoreOp(zero, gm, alignment=1, volatile_=True)
+
+
+"""
+
+
+def _fix_simt_trap(code: str) -> str:
+    """Keep the AICore trap out of SIMT entries (Bisheng crashes on it)."""
+    if "pto.trap()" not in code or "with pto.simt(" not in code:
+        return code
+
+    lines = code.splitlines(keepends=True)
+    changed = False
+    for scope in ast.walk(ast.parse(code)):
+        if not isinstance(scope, ast.With) or not any(
+            isinstance(item.context_expr, ast.Call)
+            and ast.unparse(item.context_expr.func) == "pto.simt"
+            for item in scope.items
+        ):
+            continue
+        for node in ast.walk(scope):
+            if (
+                isinstance(node, ast.Expr)
+                and lines[node.lineno - 1].strip() == "pto.trap()"
+            ):
+                lines[node.lineno - 1] = lines[node.lineno - 1].replace(
+                    "pto.trap()", "_tlcn_simt_trap()"
+                )
+                changed = True
+    return _SIMT_TRAP + "".join(lines) if changed else code
+
+
 # Each TileLang source marker selects a PTODSL rewrite. Matching rewrites
 # share one callback and run in declaration order.
-_PATCHES = (("int64x32", _fix_i64_to_f32_mask),)
+_PATCHES = (
+    ("int64x32", _fix_i64_to_f32_mask),
+    ("T.device_assert(", _fix_simt_trap),
+)
 _postproc_lock = RLock()
 
 
