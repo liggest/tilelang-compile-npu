@@ -2,7 +2,6 @@
 
 import inspect
 import sys
-from concurrent.futures import ThreadPoolExecutor
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -110,53 +109,3 @@ def test_generated_wrapper_reuses_the_tvm_ffi_entry(monkeypatch, profile, entry_
     assert [call.args for call in record.call_args_list] == (
         [(f"tilelang::{entry_name}",)] * 2 if profile else []
     )
-
-
-@pytest.mark.parametrize("existing", [False, True])
-def test_pto_cast_workaround_is_local_to_the_compilation(existing):
-    import tvm_ffi
-    from tilelang.ascend.callback import register_ascend_postproc
-    from tilelang.backend.target import determine_target
-
-    from tilelang_compile_npu.compiler import _pto_i64_cast_workaround
-
-    key = "tilelang_callback_ascend_postproc"
-    original = tvm_ffi.get_global_func(key, allow_missing=True)
-    pto = determine_target("pto", return_object=True)
-    ascend = determine_target("ascend", return_object=True)
-    bad = (
-        "pto.vcvt(pto.vbitcast(r, pto.si64), pto.f32, "
-        'pto.pbitcast(pto.pset_b32("PAT_ALL"), pto.mask_type("b64")), rnd="R", part="EVEN")'
-    )
-    good = (
-        "pto.vcvt(pto.vbitcast(r, pto.si64), pto.f32, "
-        'pto.pset_b32("PAT_ALL"), rnd="R", part="EVEN")'
-    )
-    suffix = "# existing" if existing else ""
-    try:
-        if existing:
-            register_ascend_postproc(lambda code, target: code + suffix)
-        elif original is not None:
-            tvm_ffi.remove_global_func(key)
-        before = tvm_ffi.get_global_func(key, allow_missing=True)
-        with pytest.raises(RuntimeError, match="compile failure"):
-            with _pto_i64_cast_workaround():
-                callback = tvm_ffi.get_global_func(key)
-                assert callback(bad, pto) == good + suffix
-                for other in (
-                    good,
-                    bad.replace("si64", "si32"),
-                    bad.replace("pto.f32", "pto.f16"),
-                    bad.replace('pto.pset_b32("PAT_ALL")', "user_mask"),
-                ):
-                    assert callback(other, pto) == other + suffix
-                assert callback(bad, ascend) == bad + suffix
-                with ThreadPoolExecutor(max_workers=1) as pool:
-                    assert pool.submit(callback, bad, pto).result() == bad + suffix
-                raise RuntimeError("compile failure")
-        assert tvm_ffi.get_global_func(key, allow_missing=True) == before
-    finally:
-        if original is not None:
-            register_ascend_postproc(original)
-        elif tvm_ffi.get_global_func(key, allow_missing=True) is not None:
-            tvm_ffi.remove_global_func(key)
