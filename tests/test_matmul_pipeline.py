@@ -157,6 +157,63 @@ def test_deep_bmm_lowering(offline_codegen, shared, target):
         assert "pto.mad " in PyCodeCache.load(code).main_kernel.compile().mlir_text()
 
 
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+def test_long_bf16_projection_uses_three_stages(offline_codegen, target):
+    a = torch.empty(128, 3072, dtype=torch.bfloat16)
+    weight = torch.empty(1024, 3072, dtype=torch.bfloat16)
+    (src,) = wrapper_kernels(
+        offline_codegen(lambda x, w: torch.mm(x, w.t()), (a, weight), target)
+    ).values()
+    assert "T.Pipelined(24, num_stages=3)" in src
+    assert "a_l1: 3, b_l1: 3, a_l0: 3, b_l0: 3" in src
+    assert "T.Kernel(26)" in src and "T.unroll(" not in src
+
+
+@pytest.mark.parametrize(
+    "m,n,k,tr,stages",
+    [
+        (160, 896, 512, True, 2),  # Too short to amortize a third stage
+        (128, 1024, 896, True, 2),
+        (128, 1024, 1024, True, 3),
+        (128, 1024, 1920, True, 3),  # 15 steps
+        (128, 1024, 2048, True, 3),
+        (128, 1024, 4096, True, 3),
+        (128, 1024, 3072, False, 2),
+        (128, 3072, 3072, True, 2),  # Two L0 versions fit
+        (512, 1024, 3072, True, 2),  # More than one wave
+    ],
+)
+def test_long_bf16_pipeline_limits(m, n, k, tr, stages):
+    initial = plan_matmul(
+        (m, k),
+        (k, n),
+        lhs_stride=(k, 1),
+        rhs_stride=(1, k) if tr else (n, 1),
+        dtype=torch.bfloat16,
+        max_blocks=28,
+    )
+    plan = finalize_matmul(initial)
+    assert plan.stages == stages
+    assert plan.stages * plan.tile_k * max(plan.tile_m, plan.tile_n) * 2 <= 65536
+
+
+@pytest.mark.parametrize("cores,stages", [(28, 3), (32, 3), (36, 2)])
+def test_projection_follows_device_output_tiling(cores, stages):
+    # On 36 cores this shape retains the smaller, multi-wave output tiles.
+    plan = finalize_matmul(
+        plan_matmul(
+            (128, 1024),
+            (1024, 1024),
+            lhs_stride=(1024, 1),
+            rhs_stride=(1, 1024),
+            dtype=torch.bfloat16,
+            max_blocks=cores,
+        )
+    )
+    assert plan.stages == stages
+    assert (plan.tile_count <= cores) == (stages == 3)
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("batched", [False, True])
 def test_non_aligned_mnk_has_identical_target_source(offline_codegen, dtype, batched):

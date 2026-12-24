@@ -327,7 +327,46 @@ def _plan_epilogue(
     return replace(plan, tile_n=tile_n)
 
 
-def _plan_cube_pipeline(plan: MatmulPlan, *, epilogue: bool) -> tuple[int, int]:
+def _l1_input_bytes(plan: MatmulPlan, width: int) -> int:
+    rows = plan.tile_m if plan.shared_l1 else plan.tile_m + plan.tile_n
+    return rows * width * plan.dtype.itemsize
+
+
+def _cube_stage_limit(plan: MatmulPlan, tk: int, l1_k: int) -> int:
+    # Each L1 load consumes an MTE2-to-MTE1 event. Even a shared load
+    # feeds two separate L0 operands, each sized for just one MAD.
+    inputs = 1 if plan.shared_l1 else 2
+    operand = max(plan.tile_m, plan.tile_n) * tk * plan.dtype.itemsize
+    return min(
+        8 // inputs,
+        L1_BYTES // _l1_input_bytes(plan, l1_k),
+        L0_OPERAND_BYTES // operand,
+    )
+
+
+def _projection_pipeline(plan: MatmulPlan, tk: int) -> MatmulPlan | None:
+    """Choose a deeper pipeline without changing the GM-to-L1 transfer size."""
+    if (
+        plan.batch is not None
+        or plan.shared_l1
+        or plan.dtype != torch.bfloat16
+        or not plan.rhs_transposed
+        or plan.m % plan.tile_m
+        or plan.k % tk
+    ):
+        return None
+
+    steps = plan.k // tk
+    if tk == 128 and plan.tile_count <= plan.max_blocks:
+        # With a single output wave, overlap K steps. Smaller transfers
+        # need a longer reduction to amortize the third buffer.
+        min_steps = 8 if min(plan.tile_m, plan.tile_n) >= 64 else 16
+        if steps >= min_steps and _cube_stage_limit(plan, tk, tk) >= 3:
+            return replace(plan, tile_k=tk, stages=3)
+    return None
+
+
+def _plan_cube_pipeline(plan: MatmulPlan, *, epilogue: bool) -> MatmulPlan:
     """Choose K width and pipeline depth after fusion has fixed the output tile."""
     tk = plan.tile_k
     # Shorten full Cube tiles if necessary to fit two copies in L0A/L0B.
@@ -342,33 +381,25 @@ def _plan_cube_pipeline(plan: MatmulPlan, *, epilogue: bool) -> tuple[int, int]:
     steps = ceildiv(plan.k, tk)
     iterations = steps if steps > 1 else plan.tile_count // plan.blocks
     if iterations < 2 or (steps == 1 and epilogue and not plan.has_full_output_tiles):
-        return tk, 1
+        return replace(plan, tile_k=tk, stages=1)
 
-    # Count the aligned input tiles once per L1 load. Even when they share
-    # L1, the two operands still occupy separate L0A and L0B buffers.
-    a_bytes = plan.tile_m * tk * plan.dtype.itemsize
-    b_bytes = plan.tile_n * tk * plan.dtype.itemsize
-    l1_bytes = a_bytes if plan.shared_l1 else a_bytes + b_bytes
-    acc_bytes = plan.tile_m * plan.tile_n * torch.float32.itemsize
-
-    # Allow at least two iterations per extra stage to amortize setup and
-    # drain. Small transfers benefit most from deeper buffering.
+    l1_bytes = _l1_input_bytes(plan, tk)
     stages = 2
     if l1_bytes <= 4 * 1024:
-        # Each independent L1 load needs one of eight MTE2-to-MTE1 events
-        # per stage. A shared load leaves room for twice as many stages.
-        inputs = 1 if plan.shared_l1 else 2
-        stages = min(max(2, ceildiv(iterations, 2)), 8 // inputs)
+        # Allow two iterations per extra stage for startup and drain.
+        stages = max(2, ceildiv(iterations, 2))
     elif steps >= 8 and plan.dtype.itemsize == 2 and l1_bytes <= 16 * 1024:
-        # Long low-precision reductions can hide larger transfers. Four
-        # stages also leave enough events for two independent inputs.
         stages = 4
+    elif not epilogue:
+        projection = _projection_pipeline(plan, tk)
+        if projection is not None:
+            return projection
 
+    stages = min(stages, _cube_stage_limit(plan, tk, tk))
     if steps == 1:
+        acc_bytes = plan.tile_m * plan.tile_n * torch.float32.itemsize
         stages = min(stages, L0C_BYTES // acc_bytes)
-    return tk, min(
-        stages, L1_BYTES // l1_bytes, L0_OPERAND_BYTES // max(a_bytes, b_bytes)
-    )
+    return replace(plan, tile_k=tk, stages=stages)
 
 
 def finalize_matmul(
@@ -403,5 +434,4 @@ def finalize_matmul(
 
     if prologue_slots:
         return replace(plan, stages=1)
-    tk, stages = _plan_cube_pipeline(plan, epilogue=epilogue)
-    return replace(plan, tile_k=tk, stages=stages)
+    return _plan_cube_pipeline(plan, epilogue=epilogue)

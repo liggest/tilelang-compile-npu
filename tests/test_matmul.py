@@ -307,25 +307,26 @@ def test_matmul_lowers_through_compiler_source_abi(
 
 
 @pytest.mark.parametrize(
-    "m,n,k,dtype,tiles,blocks",
+    "m,n,k,dtype,tiles,blocks,stages",
     [
-        (50, 768, 768, torch.float32, (64, 32, 64), 24),
-        (50, 3072, 768, torch.float32, (64, 112, 64), 28),
-        (68, 768, 768, torch.float32, (48, 64, 64), 24),
-        (129, 768, 768, torch.float32, (48, 96, 64), 24),
-        (128, 1024, 1024, torch.float32, (64, 80, 64), 26),
-        (128, 3072, 1024, torch.float32, (64, 112, 64), 28),
-        (128, 1024, 2048, torch.bfloat16, (64, 80, 128), 26),
-        (128, 3072, 1024, torch.bfloat16, (128, 112, 128), 28),
+        (50, 768, 768, torch.float32, (64, 32, 64), 24, 2),
+        (50, 3072, 768, torch.float32, (64, 112, 64), 28, 2),
+        (68, 768, 768, torch.float32, (48, 64, 64), 24, 2),
+        (129, 768, 768, torch.float32, (48, 96, 64), 24, 2),
+        (128, 1024, 1024, torch.float32, (64, 80, 64), 26, 2),
+        (128, 3072, 1024, torch.float32, (64, 112, 64), 28, 2),
+        (128, 1024, 2048, torch.bfloat16, (64, 80, 128), 26, 3),
+        (128, 3072, 1024, torch.bfloat16, (128, 112, 128), 28, 2),
     ],
 )
-def test_projection_plan(m, n, k, dtype, tiles, blocks):
+def test_projection_plan(m, n, k, dtype, tiles, blocks, stages):
     plan = make_plan(m, n, k, dtype, transpose_rhs=True, max_blocks=28)
     assert (plan.tile_m, plan.tile_n, plan.tile_k) == tiles
     assert plan.blocks == blocks
+    assert plan.stages == stages
     assert 2 * max(plan.tile_m, plan.tile_n) * plan.tile_k * dtype.itemsize <= 65536
     source = matmul_source(plan)
-    assert f"T.Pipelined({k // plan.tile_k}, num_stages=2)" in source
+    assert f"T.Pipelined({k // plan.tile_k}, num_stages={stages})" in source
     if n % plan.tile_n:
         assert "T.fill(b_l1[valid_n:" in source
         rows = "" if m % plan.tile_m == 0 else str(m)

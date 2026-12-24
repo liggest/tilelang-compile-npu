@@ -408,3 +408,41 @@ def test_compiled_mm_uses_native_fallback_for_offset(tmp_path):
         (tmp_path / f"wrapper_{index}.py").write_text(wrapper)
     assert any("torch.ops.aten.mm.default(" in wrapper for wrapper in wrappers)
     torch.testing.assert_close(actual, expected)
+
+
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+@pytest.mark.parametrize(
+    "m,n,k,steps,stages,inner",
+    [
+        (128, 1024, 3072, 24, 3, 1),
+        (128, 1024, 1024, 8, 3, 1),
+    ],
+)
+def test_long_bf16_projection(target, m, n, k, steps, stages, inner):
+    from test_matmul_epilogue import wrapper_kernels
+
+    rng = torch.Generator().manual_seed(81)
+    x, w = (
+        torch.randint(-3, 4, (rows, k), generator=rng).bfloat16() for rows in (m, n)
+    )
+    compiled = compile_mm(transpose_mm, target)
+    result, (wrapper,) = run_and_get_code(compiled, x.npu(), w.npu())
+    (source,) = wrapper_kernels(wrapper).values()
+    assert "T.gemm(" in source
+    if torch.npu.get_device_properties(0).cube_core_num == 28:
+        assert f"T.Pipelined({steps}, num_stages={stages})" in source
+        if inner > 1:
+            assert f"T.unroll({inner})" in source
+        else:
+            assert "T.unroll(" not in source
+    torch.testing.assert_close(
+        result.cpu(), (x.float() @ w.float().t()).bfloat16(), rtol=0, atol=0
+    )
+    with torch.compiler.set_stance("fail_on_recompile"):
+        x, w = (
+            (torch.randn(rows, k, generator=rng) / 16).bfloat16() for rows in (m, n)
+        )
+        result = compiled(x.npu(), w.npu())
+    torch.testing.assert_close(
+        result.cpu(), (x.float() @ w.float().t()).bfloat16(), rtol=0.005, atol=0.005
+    )
