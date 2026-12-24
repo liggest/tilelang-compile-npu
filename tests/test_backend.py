@@ -86,50 +86,6 @@ def test_native_loader_registers_codegen(monkeypatch):
     assert scheduler.has_triton()
 
 
-def test_triton_reload_replaces_only_its_own_erfc_decomposition(monkeypatch):
-    import torch_npu._inductor as npu_inductor
-    from torch._inductor import decomposition
-
-    from tilelang_compile_npu.loader import install_triton_reload_workaround
-
-    erfc = torch.ops.aten.erfc.default
-    erfc_out = torch.ops.aten.erfc.out
-
-    def stale(x):
-        return x
-
-    stale.__module__ = "torch_npu._inductor.decomposition"
-    stale.__qualname__ = "_register_triton_decompositions.<locals>.erfc"
-
-    def user_decomposition(x):
-        return x
-
-    def replacement(x):
-        return x
-
-    seen = []
-    table = {erfc: stale, erfc_out: stale}
-    monkeypatch.setattr(decomposition, "decompositions", table)
-
-    def native_loader():
-        seen.append((table.get(erfc), table.get(erfc_out)))
-        table.setdefault(erfc, replacement)
-        table.setdefault(erfc_out, replacement)
-
-    loaders = {"default": native_loader}
-    monkeypatch.setattr(npu_inductor, "_load_triton_backend", native_loader)
-    monkeypatch.setattr(npu_inductor, "_BACKEND_LOADERS", loaders)
-    install_triton_reload_workaround(npu_inductor)
-    loaders["default"]()
-    assert seen == [(None, None)]
-    assert table[erfc] is table[erfc_out] is replacement
-
-    table[erfc_out] = user_decomposition
-    loaders["default"]()
-    assert seen[-1] == (replacement, user_decomposition)
-    assert table[erfc_out] is user_decomposition
-
-
 @pytest.mark.parametrize(
     "backend,emulate,device,marked,expected",
     [

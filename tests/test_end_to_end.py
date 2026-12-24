@@ -281,15 +281,24 @@ def _check_backend_switch(numel):
     import tilelang_compile_npu as tlcn
 
     def model(x, y):
-        return ((x + y) * 0.5).relu()
+        return torch.nn.functional.gelu(x + y), torch.expm1(y)
 
-    def run(compiled, size):
-        x = torch.randn(size, device="npu")
-        y = torch.randn_like(x)
+    triton_outputs = {}
+
+    def run(compiled, size, target):
+        x = torch.linspace(-4, 4, size, device="npu")
+        y = torch.linspace(-1e-8, 1e-8, size, device="npu")
         sources = []
         with mock.patch.object(GraphLowering, "save_output_code", sources.append):
             result = compiled(x, y)
-        torch.testing.assert_close(result, model(x, y), atol=1e-6, rtol=1e-5)
+        if target is None:
+            baseline = triton_outputs.setdefault(size, result)
+            torch.testing.assert_close(result, baseline, atol=0, rtol=0)
+        else:
+            ref_gelu, ref_expm1 = model(x, y)
+            torch.testing.assert_close(result[0], ref_gelu, atol=1e-6, rtol=1e-5)
+            # Triton's exp(x) - 1 rounds to zero here. TileLang must preserve x.
+            torch.testing.assert_close(result[1], ref_expm1, atol=0, rtol=1e-6)
         return sources
 
     def check_backend(sources, target):
@@ -298,15 +307,16 @@ def _check_backend_switch(numel):
             assert "async_compile.triton(" in source
         else:
             assert "_tlcn_compile_kernel" in source
+            assert "torch.ops.aten.gelu.default(" not in source
             assert f"'target': '{target}'" in source
 
     tlcn.install()
     compiled_functions = []
     with torch.inference_mode():
-        for index, target in enumerate(("ascend", None, "pto", None, "ascend")):
+        for index, target in enumerate((None, "ascend", None, "pto", None)):
             # Use a fresh code object to require codegen for each transition.
             code = model.__code__.replace(co_name=f"switch_{index}")
-            fn = FunctionType(code, model.__globals__)
+            fn = FunctionType(code, model.__globals__, closure=model.__closure__)
             options = {
                 "npu_backend": "default" if target is None else "tilelang",
             }
@@ -315,12 +325,12 @@ def _check_backend_switch(numel):
             compiled = torch.compile(
                 fn, backend="inductor", options=options, dynamic=False, fullgraph=True
             )
-            check_backend(run(compiled, numel), target)
+            check_backend(run(compiled, numel, target), target)
             compiled_functions.append((compiled, target))
 
         for compiled, target in compiled_functions:
-            assert run(compiled, numel) == []
-            check_backend(run(compiled, numel + 64), target)
+            assert run(compiled, numel, target) == []
+            check_backend(run(compiled, numel + 64, target), target)
 
 
 if __name__ == "__main__":

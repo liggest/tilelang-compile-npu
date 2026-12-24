@@ -11,26 +11,7 @@ from torch._inductor.virtualized import V
 
 import tilelang_compile_npu as tlcn
 from tilelang_compile_npu.codegen.layer_norm import layer_norm_source
-from tilelang_compile_npu.lowering.layer_norm import (
-    _decompose_layer_norm,
-    _try_layer_norm,
-)
-
-
-def test_missing_layer_norm_decomposition_is_restored_only_for_tilelang(monkeypatch):
-    from torch._inductor import decomposition
-
-    x = SimpleNamespace(device=torch.device("npu"), dtype=torch.float32)
-    args = (x, [64], None, None, 1e-5)
-    monkeypatch.setattr(decomposition, "_native_layer_norm", lambda *args: "decomposed")
-    monkeypatch.setenv("TORCHINDUCTOR_NPU_BACKEND", "tilelang")
-    with config.patch(emulate_precision_casts=True):
-        assert _decompose_layer_norm(*args, original=None) == "decomposed"
-        x.dtype = torch.float16
-        assert _decompose_layer_norm(*args, original=None) is NotImplemented
-    monkeypatch.setenv("TORCHINDUCTOR_NPU_BACKEND", "default")
-    x.dtype = torch.float32
-    assert _decompose_layer_norm(*args, original=None) is NotImplemented
+from tilelang_compile_npu.lowering.layer_norm import _try_layer_norm
 
 
 def test_layer_norm_requires_a_supported_dense_suffix():

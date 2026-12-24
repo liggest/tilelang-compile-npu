@@ -60,36 +60,20 @@ def _patch_view_folding() -> None:
             group[group.index(original)] = fold_with_precision
 
 
-def install_triton_reload_workaround(npu_inductor) -> None:
-    # Keep custom loaders and repeated install() calls intact.
+def register_backends() -> None:
+    import torch_npu
+    from torch_npu import _inductor as npu_inductor
+
     loaders = npu_inductor._BACKEND_LOADERS
-    if loaders.get("default") is npu_inductor._load_triton_backend:
-        loaders["default"] = _load_triton_with_erfc_cleanup
+    loaders["tilelang"] = load_tilelang_backend
+    # Leave custom loaders and newer torch_npu versions intact.
+    if (
+        torch_npu.__version__.split(".", 2)[:2] == ["2", "14"]
+        and loaders.get("default") is npu_inductor._load_triton_backend
+    ):
+        from .triton_decomposition_compat import load_triton_backend
 
-
-def _load_triton_with_erfc_cleanup() -> None:
-    import torch
-    from torch._inductor.decomposition import decompositions
-    from torch_npu._inductor import _load_triton_backend
-
-    # torch_npu 2.14 replaces its other decompositions when reloading Triton
-    # but registers erfc again without removing its previous entry.
-    packet = torch.ops.aten.erfc
-    native_module = "torch_npu._inductor.decomposition"
-    stale = {}
-    for name in packet.overloads():
-        op = getattr(packet, name)
-        previous = decompositions.get(op)
-        owner = getattr(previous, "__qualname__", "")
-        if getattr(previous, "__module__", None) == native_module and owner.startswith(
-            "_register_triton_decompositions."
-        ):
-            stale[op] = decompositions.pop(op)
-    try:
-        _load_triton_backend()
-    finally:
-        for op, previous in stale.items():
-            decompositions.setdefault(op, previous)
+        loaders["default"] = load_triton_backend
 
 
 def load_tilelang_backend() -> None:
@@ -103,6 +87,7 @@ def load_tilelang_backend() -> None:
     from .attention import AttentionLayoutPass
     from .lowering import register_lowerings
     from .scheduling import TileLangScheduling
+    from .triton_decomposition_compat import register_tilelang_decompositions
     from .wrapper import TileLangWrapperCodeGen
 
     # torch_npu registers device interfaces/overrides during _inductor import.
@@ -129,6 +114,8 @@ def load_tilelang_backend() -> None:
         from torch_npu._inductor.compile_options import register_npu_backend
 
         register_npu_backend(TileLangScheduling, TileLangWrapperCodeGen)
+
+    register_tilelang_decompositions()
 
 
 def _has_triton_or_tilelang():

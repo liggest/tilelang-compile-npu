@@ -14,21 +14,6 @@ from ..codegen.row import MAX_WIDTH
 _DTYPES = (torch.float16, torch.bfloat16)
 
 
-def _decompose_layer_norm(input, normalized_shape, weight, bias, eps, *, original):
-    from torch._inductor import decomposition
-    from torch_npu._inductor import _get_backend
-
-    # The decomposition table survives backend switches. Check the active
-    # backend and per-compile precision policy at tracing time, not load time.
-    if input.device.type == "npu" and _get_backend() == "tilelang":
-        if config.emulate_precision_casts and input.dtype in _DTYPES:
-            return NotImplemented
-        original = decomposition._native_layer_norm
-    if original is None:
-        return NotImplemented
-    return original(input, normalized_shape, weight, bias, eps)
-
-
 class LayerNormBuffer(ir.ExternKernelAlloc):
     def __init__(self, inputs, shape, normalized_shape, affine, eps):
         self.input_shape = shape
@@ -145,20 +130,11 @@ def _try_layer_norm(input, normalized_shape, weight, bias, eps):
     return tuple(ir.TensorBox.create(output) for output in node.outputs)
 
 
-def register_layer_norm_precision():
-    from functools import partial
-
-    from torch._inductor import decomposition, lowering
+def register_layer_norm_lowering():
+    from torch._inductor import lowering
     from torch_npu._inductor.lowering_patch import install_device_lowering_dispatch
 
     op = torch.ops.aten.native_layer_norm.default
-    # Triton removes this decomposition on load. Restore it for TileLang
-    # without overriding a user decomposition or changing Triton's behavior.
-    original = decomposition.decompositions.get(op)
-    if original is None or original is decomposition._native_layer_norm:
-        decomposition.decompositions[op] = partial(
-            _decompose_layer_norm, original=original
-        )
     native = lowering.fallback_handler(op, add_to_fallback_set=False)
 
     def lower(*args, **kwargs):

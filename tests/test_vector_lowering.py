@@ -130,39 +130,6 @@ def test_two_pass_variance_is_scoped_to_supported_npu_rows(monkeypatch):
             )
 
 
-def test_layer_norm_precision_policy_survives_backend_switches(monkeypatch):
-    from torch._inductor import decomposition
-
-    from tilelang_compile_npu.lowering.layer_norm import register_layer_norm_precision
-
-    def upstream(*args):
-        return "upstream"
-
-    op = torch.ops.aten.native_layer_norm.default
-    monkeypatch.setattr(decomposition, "_native_layer_norm", upstream)
-    monkeypatch.setattr(decomposition, "decompositions", {op: upstream})
-    monkeypatch.setattr(lowering, "lowerings", lowering.lowerings.copy())
-    register_layer_norm_precision()
-    registered = decomposition.decompositions[op]
-    register_layer_norm_precision()
-    assert decomposition.decompositions[op] is registered
-
-    def call(device, dtype):
-        x = SimpleNamespace(device=torch.device(device), dtype=dtype)
-        return registered(x, [768], None, None, 1e-5)
-
-    monkeypatch.setenv("TORCHINDUCTOR_NPU_BACKEND", "tilelang")
-    with config.patch(emulate_precision_casts=False):
-        assert call("npu", torch.float16) == "upstream"
-    with config.patch(emulate_precision_casts=True):
-        assert call("npu", torch.float16) is NotImplemented
-        assert call("npu", torch.bfloat16) is NotImplemented
-        assert call("npu", torch.float32) == "upstream"
-        assert call("cpu", torch.float16) == "upstream"
-        monkeypatch.setenv("TORCHINDUCTOR_NPU_BACKEND", "default")
-        assert call("npu", torch.float16) == "upstream"
-
-
 @pytest.mark.parametrize(
     "op", [torch.ops.aten.mean.dim, torch.ops.aten.sum.dim_IntList]
 )
