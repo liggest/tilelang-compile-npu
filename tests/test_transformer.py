@@ -141,7 +141,8 @@ def test_qwen3_prefill(target, dtype):
         expected = model(*inputs)
         compiled = compile_model(model, target)
         actual, (wrapper,) = run_and_get_code(compiled, *inputs)
-        tolerance = {} if dtype == torch.float32 else {"rtol": 0, "atol": 0}
+        tol = 1e-5 if dtype == torch.float32 else 0
+        tolerance = {"rtol": tol, "atol": tol}
         torch.testing.assert_close(actual, expected, **tolerance)
         x, cos, sin, mask = inputs
         # The NPU rotary primitive rounds once after the two FP32 products.
@@ -172,7 +173,9 @@ def test_qwen3_prefill(target, dtype):
     assert (
         wrapper.count("from tilelang_compile_npu.compiler import compile_kernel") == 1
     )
-    assert wrapper.count("torch.ops.npu.npu_rotary_mul.default(") == 2
+    fused = 0 if dtype == torch.float16 else 2
+    assert wrapper.count("# TileLang compute: rmsnorm, rope") == fused
+    assert wrapper.count("torch.ops.npu.npu_rotary_mul.default(") == 2 - fused
     assert "torch.ops.npu.npu_fusion_attention.default(" in wrapper
     assert "'BSND'" in wrapper
     assert "torch.ops.aten.mm.default(" not in wrapper

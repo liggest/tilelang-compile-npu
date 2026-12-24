@@ -1,4 +1,4 @@
-"""Native NPU attention layout and graph capture helpers."""
+"""NPU attention fusion, layout and graph capture helpers."""
 
 import operator
 
@@ -34,13 +34,23 @@ def _only_user(node):
 
 
 class AttentionLayoutPass(CustomGraphModulePass):
-    """Remove a BSND -> BNSD -> attention -> BSND round trip."""
+    """Fuse per-head normalization and remove redundant attention transposes."""
 
     def uuid(self):
-        return get_hash_for_files((__file__,))
+        from .codegen import rmsnorm_rope as codegen
+        from .lowering import rmsnorm_rope as lowering
+
+        return get_hash_for_files((__file__, lowering.__file__, codegen.__file__))
 
     def __call__(self, gm):
         graph = gm.graph
+        if graph.find_nodes(
+            op="call_function", target=torch.ops.npu.npu_rotary_mul.default
+        ):
+            from .lowering.rmsnorm_rope import rmsnorm_rope_patterns
+
+            rmsnorm_rope_patterns().apply(gm)
+
         op = torch.ops.npu.npu_fusion_attention.default
         for attention in graph.find_nodes(op="call_function", target=op):
             args = attention.args

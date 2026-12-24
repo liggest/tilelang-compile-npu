@@ -721,6 +721,29 @@ def test_wrapper_provenance_excludes_materialized_inputs_and_recovers_gather():
     assert info["unknown_origins"] == [gather.name]
 
 
+def test_rmsnorm_rope_provenance_includes_both_operations():
+    import torch
+    from torch.fx.traceback import NodeSource
+
+    from benchmarks.op_analysis.provenance import call_metadata, graph_nodes
+    from tilelang_compile_npu.lowering.rmsnorm_rope import RMSNormRopeBuffer
+
+    graph = torch.fx.Graph()
+    x = graph.placeholder("x")
+    projection = graph.call_function(torch.mm, (x, x))
+    norm = graph.call_function(torch.mul, (projection, x))
+    rope = graph.call_function(torch.ops.npu.npu_rotary_mul.default, (norm, x, x))
+    for node in (projection, norm, rope):
+        node.meta["from_node"] = [NodeSource(node)]
+    fused = object.__new__(RMSNormRopeBuffer)
+    fused.origin_node = rope
+    fused.fused_nodes = (norm, rope)
+    nodes = list(graph_nodes(SimpleNamespace(graph=graph)))
+    info = call_metadata([SimpleNamespace(node=fused)], nodes)
+    assert info["sources"] == [norm.name, rope.name]
+    assert not info["unknown_origins"]
+
+
 def test_grouped_embedding_bag_provenance_only_includes_live_tables():
     import torch
     from torch._inductor.virtualized import V

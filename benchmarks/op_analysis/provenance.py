@@ -52,6 +52,9 @@ def compute_nodes(buffer):
                 if root is None:
                     return
         yield from buffer.data.origins
+    elif type(buffer).__name__ == "RMSNormRopeBuffer":
+        # The replacement node alone carries only the original RoPE call.
+        yield from buffer.fused_nodes
     elif type(buffer).__name__ == "EmbeddingBagBuffer":
         # A single launch can cover multiple independent FX calls.
         for table in buffer.live_tables():
