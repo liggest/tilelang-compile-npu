@@ -56,6 +56,24 @@ def test_rmsnorm_rope_wrapper(rope_codegen, target, dtype):
         assert source.count("mask=mask, sat=False") == 6
 
 
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_projected_heads_without_attention(rope_codegen, target, dtype):
+    def projected(x, projection, weight, cos, sin):
+        heads = torch.mm(x.flatten(0, 1), projection).view(2, 16, 3, 64)
+        normalized = _normalize(heads, weight, eps=1e-5)
+        return torch.ops.npu.npu_rotary_mul.default(normalized, cos, sin)
+
+    x = torch.randn(2, 16, 64, dtype=dtype)
+    projection = torch.randn(64, 192, dtype=dtype)
+    _, weight, cos, sin = _inputs((2, 16, 3, 64), dtype, 42)
+    with config.patch(emulate_precision_casts=dtype == torch.bfloat16):
+        wrapper = rope_codegen(projected, (x, projection, weight, cos, sin), target)
+    assert wrapper.count("# TileLang compute: rmsnorm, rope") == 1
+    assert "torch.ops.npu.npu_rotary_mul.default(" not in wrapper
+    assert len(wrapper_kernels(wrapper)) == 2
+
+
 @pytest.mark.parametrize(
     "case",
     [
