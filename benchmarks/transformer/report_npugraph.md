@@ -1,6 +1,6 @@
 # NPU benchmark — transformer · ACLGraph
 
-Device 4 · Ascend950PR_957b · 2026-12-23
+Device 4 (visible as 0) · Ascend950PR_957b · `ec8b378` · 2026-12-24
 
 torch 2.14.0+cpu · torch-npu 2.14.0 · triton-ascend 3.6.0.post2 · tilelang 0.1.16 · ptoas 0.76 · cann-cann 0.2.1 · CANN 9.2.0
 
@@ -14,23 +14,23 @@ Standalone `npugraph_ex` uses `sync=True` for native attention without dropout.
 
 | Case | Backend | End-to-end median (µs) | E2E speedup | Kernel sum (µs) | Kernel speedup | Host median (µs) | Replays/call |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| transformer/clip-vit-b32 | torch.compile / eager | 163.721 | 1.00× | 105.818 | 1.00× | 88.859 | 0 |
-| transformer/clip-vit-b32 | torch.compile / npugraph_ex | 246.365 | 0.66× | 99.232 | 1.07× | 83.330 | 1 |
+| transformer/clip-vit-b32 | torch.compile / eager | 215.418 | 1.00× | 115.329 | 1.00× | 115.303 | 0 |
+| transformer/clip-vit-b32 | torch.compile / npugraph_ex | 245.633 | 0.88× | 108.771 | 1.06× | 82.804 | 1 |
 | transformer/clip-vit-b32 | Inductor / Triton-Ascend + ACLGraph | error | — | — | — | — | — |
-| transformer/clip-vit-b32 | Inductor / TileLang / Ascend + ACLGraph | 232.268 | 0.70× | 82.021 | 1.29× | 86.540 | 1 |
-| transformer/clip-vit-b32 | Inductor / TileLang / PTO + ACLGraph | 242.924 | 0.67× | 81.989 | 1.29× | 100.861 | 1 |
-| transformer/qwen3-0_6b-prefill | torch.compile / eager | 458.587 | 1.00× | 333.285 | 1.00× | 265.158 | 0 |
-| transformer/qwen3-0_6b-prefill | torch.compile / npugraph_ex | 475.473 | 0.96× | 328.679 | 1.01× | 162.498 | 1 |
+| transformer/clip-vit-b32 | Inductor / TileLang / Ascend + ACLGraph | 281.281 | 0.77× | 89.192 | 1.29× | 135.017 | 1 |
+| transformer/clip-vit-b32 | Inductor / TileLang / PTO + ACLGraph | 257.947 | 0.84× | 90.551 | 1.27× | 117.872 | 1 |
+| transformer/qwen3-0_6b-prefill | torch.compile / eager | 474.697 | 1.00× | 349.761 | 1.00× | 233.586 | 0 |
+| transformer/qwen3-0_6b-prefill | torch.compile / npugraph_ex | 496.990 | 0.96× | 363.939 | 0.96× | 162.980 | 1 |
 | transformer/qwen3-0_6b-prefill | Inductor / Triton-Ascend + ACLGraph | error | — | — | — | — | — |
-| transformer/qwen3-0_6b-prefill | Inductor / TileLang / Ascend + ACLGraph | 371.116 | 1.24× | 264.199 | 1.26× | 114.477 | 1 |
-| transformer/qwen3-0_6b-prefill | Inductor / TileLang / PTO + ACLGraph | 371.477 | 1.23× | 267.446 | 1.25× | 115.534 | 1 |
-| transformer/qwen3-0_6b-prefill-bf16 | torch.compile / eager | 384.041 | 1.00× | 181.507 | 1.00× | 330.375 | 0 |
-| transformer/qwen3-0_6b-prefill-bf16 | torch.compile / npugraph_ex | 322.298 | 1.19× | 168.946 | 1.07× | 162.499 | 1 |
+| transformer/qwen3-0_6b-prefill | Inductor / TileLang / Ascend + ACLGraph | 413.786 | 1.15× | 291.961 | 1.20× | 144.476 | 1 |
+| transformer/qwen3-0_6b-prefill | Inductor / TileLang / PTO + ACLGraph | 382.439 | 1.24× | 294.518 | 1.19× | 109.339 | 1 |
+| transformer/qwen3-0_6b-prefill-bf16 | torch.compile / eager | 341.077 | 1.00× | 200.382 | 1.00× | 271.222 | 0 |
+| transformer/qwen3-0_6b-prefill-bf16 | torch.compile / npugraph_ex | 353.525 | 0.96× | 193.353 | 1.04× | 197.426 | 1 |
 | transformer/qwen3-0_6b-prefill-bf16 | Inductor / Triton-Ascend + ACLGraph | error | — | — | — | — | — |
-| transformer/qwen3-0_6b-prefill-bf16 | Inductor / TileLang / Ascend + ACLGraph | 258.533 | 1.49× | 93.655 | 1.94× | 112.203 | 1 |
-| transformer/qwen3-0_6b-prefill-bf16 | Inductor / TileLang / PTO + ACLGraph | 276.114 | 1.39× | 93.909 | 1.93× | 133.345 | 1 |
+| transformer/qwen3-0_6b-prefill-bf16 | Inductor / TileLang / Ascend + ACLGraph | 265.187 | 1.29× | 109.064 | 1.84× | 120.446 | 1 |
+| transformer/qwen3-0_6b-prefill-bf16 | Inductor / TileLang / PTO + ACLGraph | 291.142 | 1.17× | 113.066 | 1.77× | 150.907 | 1 |
 
-We repeated the Eager baseline on all three cases after another process appeared during startup. The table uses the repeat. Eager kernel sums changed by less than 1.1% across runs. The Qwen3 BF16 end-to-end median rose from 310.451 to 384.041 µs, so its end-to-end speedups are sensitive to the baseline.
+We repeated affected cases after other processes appeared or the profiler returned invalid counters. Each timing row uses all 200 samples and 20 profiled forwards from a single run.
 
 ## Errors
 
