@@ -89,6 +89,7 @@ def case_id(case):
 
 @pytest.fixture
 def offline_codegen(monkeypatch):
+    from torch._inductor.runtime.hints import DeviceProperties
     from torch_npu.npu import _backends
     from torch_npu.utils._dynamo import _NpuBackendScope
     from torch_npu.utils._dynamo_device import NpuInterface
@@ -114,6 +115,22 @@ def offline_codegen(monkeypatch):
         staticmethod(lambda device=None: props),
     )
     monkeypatch.setattr(_backends, "get_soc_version", lambda: 260)
+
+    # Without Triton-Ascend, Inductor's reduction planner queries the cached
+    # DeviceProperties factory directly. Keep fake NPU data out of its cache.
+    create = DeviceProperties.create
+
+    def device_properties(device):
+        if device.type != "npu":
+            return create(device)
+        return DeviceProperties(
+            type=device.type,
+            index=device.index,
+            multi_processor_count=props.vector_core_num,
+            cc=props.name,
+        )
+
+    monkeypatch.setattr(DeviceProperties, "create", staticmethod(device_properties))
 
     def codegen(fn, args, target, *, pattern_matcher=True):
         mode = FakeTensorMode()
