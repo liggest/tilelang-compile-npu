@@ -9,7 +9,7 @@ from torch._inductor.virtualized import V
 
 from ..codegen.embedding_bag import embedding_bag_source, embedding_bag_tiles
 from ..codegen.indexing import FLOAT_DTYPES
-from .indexing import _contiguous_shape, _storage_buffer
+from .indexing import _contiguous_shape, _freeze_contiguous_layout, _storage_buffer
 
 _BAG_OPS = (
     torch.ops.aten._embedding_bag.default,
@@ -179,11 +179,8 @@ def _try_embedding_bag(
         or max(rows * width, bags * width, count) > torch.iinfo(torch.int32).max // 2
     ):
         return None
-    # Preserve the checked dense strides when comprehensive padding is enabled.
     for tensor in inputs:
-        layout = tensor.get_layout()
-        if isinstance(layout, ir.FlexibleLayout):
-            tensor.freeze_layout_with_exact_strides(layout.stride)
+        _freeze_contiguous_layout(tensor)
     output = EmbeddingBagBuffer(*inputs, shape, count, bags, include_last_offset, mode)
     return ir.TensorBox.create(output), None, None, None
 

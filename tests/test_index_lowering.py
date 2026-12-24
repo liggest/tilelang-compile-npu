@@ -7,11 +7,13 @@ from types import SimpleNamespace
 import pytest
 import torch
 from test_codegen import CpuTileLang
-from torch._inductor import config, lowering
+from test_matmul_epilogue import offline_codegen as offline_codegen
+from torch._inductor import config, ir, lowering
 from torch._inductor.utils import run_and_get_code
 
 import tilelang_compile_npu as tlcn
 from tilelang_compile_npu.codegen.gather import gather_concat_source
+from tilelang_compile_npu.lowering import concat
 from tilelang_compile_npu.lowering.indexing import register_index_lowerings
 
 
@@ -144,11 +146,110 @@ def test_tensor_index_with_broadcast_indices_and_pointwise_consumer(target):
     assert "_tlcn_compile_kernel" in wrapper
 
 
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+@pytest.mark.parametrize("padding", [False, True])
+def test_bmm_index_concat_keeps_dense_strides(offline_codegen, target, padding):
+    def model(left, features, first, last):
+        dots = torch.bmm(features, features.transpose(1, 2))
+        return torch.cat((left.relu(), dots[:, first, last]), dim=1)
+
+    args = (
+        torch.empty(256, 16),
+        torch.empty(256, 5, 16),
+        torch.empty(10, dtype=torch.int64),
+        torch.empty(10, dtype=torch.int64),
+    )
+    # Make the 16-wide prefix eligible for padding to 32 floats.
+    with config.patch(comprehensive_padding=padding, padding_stride_threshold=0):
+        wrapper = offline_codegen(model, args, target)
+    assert "tl_bmm_" in wrapper
+    assert "tl_gather_concat_" in wrapper
+    assert "torch.ops.aten.index.Tensor(" not in wrapper
+    assert "torch.ops.aten.cat.default(" not in wrapper
+    assert "empty_strided((256, 16), (16, 1)" in wrapper
+    assert "empty_strided((256, 26), (26, 1)" in wrapper
+
+
+def test_index_concat_rejects_noncontiguous_prefix(offline_codegen):
+    def model(left, x, index):
+        return torch.cat((left, x[:, index]), dim=1)
+
+    args = (
+        torch.empty(16, 23).t(),
+        torch.empty(23, 5),
+        torch.empty(7, dtype=torch.int64),
+    )
+    with config.patch(comprehensive_padding=True):
+        wrapper = offline_codegen(model, args, "ascend")
+    assert "tl_gather_concat_" not in wrapper
+    assert "torch.ops.aten.index.Tensor(" in wrapper
+    assert "torch.ops.aten.cat.default(" in wrapper
+
+
+def test_rejected_index_concat_leaves_prefix_lazy(offline_codegen, monkeypatch):
+    def model(left, x, index):
+        return torch.cat((left.relu(), x[:, index]), dim=1)
+
+    # The native fallback may realize the prefix itself. Check the state
+    # immediately after the fusion attempt, before the fallback runs.
+    attempt = concat.try_gather_concat
+    seen = []
+
+    def observe(inputs, dim):
+        storage = inputs[0].data
+        prefix = storage.data
+        result = attempt(inputs, dim)
+        seen.append((type(prefix), storage.data is prefix))
+        return result
+
+    monkeypatch.setattr(concat, "try_gather_concat", observe)
+    args = (torch.empty(23, 19), torch.empty(23, 5), torch.empty(7, dtype=torch.int32))
+    wrapper = offline_codegen(model, args, "ascend")
+    assert seen == [(ir.Pointwise, True)]
+    assert "torch.ops.aten.index.Tensor(" in wrapper
+    assert "torch.ops.aten.cat.default(" in wrapper
+
+
 @pytest.mark.npu
 @pytest.mark.parametrize("target", ["ascend", "pto"])
-@pytest.mark.parametrize(
-    "reuse,padding", [(False, False), (True, False), (False, True)]
-)
+def test_index_concats_share_one_dense_prefix(target):
+    def model(left, x, first, second):
+        prefix = left.relu()
+        return torch.cat((prefix, x[:, first]), 1), torch.cat((prefix, x[:, second]), 1)
+
+    tlcn.install()
+    inputs = (
+        torch.randn(23, 19, device="npu"),
+        torch.randn(23, 29, device="npu"),
+        torch.tensor([0, 2, -1, 7], device="npu"),
+        torch.tensor([-29, 5, 8], device="npu"),
+    )
+    compiled = torch.compile(
+        model,
+        fullgraph=True,
+        dynamic=False,
+        options={"npu_backend": "tilelang", "tilelang_options": {"target": target}},
+    )
+    with (
+        torch.inference_mode(),
+        config.patch(
+            force_disable_caches=True,
+            comprehensive_padding=True,
+            padding_stride_threshold=0,
+        ),
+    ):
+        actual, (wrapper,) = run_and_get_code(compiled, *inputs)
+        torch.testing.assert_close(actual, model(*inputs), rtol=0, atol=0)
+    assert wrapper.count("empty_strided((23, 19), (19, 1)") == 1
+    assert "tl_gather_concat_" in wrapper
+    assert "torch.ops.aten.index.Tensor(" not in wrapper
+    assert "torch.ops.aten.cat.default(" not in wrapper
+
+
+@pytest.mark.npu
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+@pytest.mark.parametrize("reuse", [False, True])
+@pytest.mark.parametrize("padding", [False, True])
 def test_tensor_index_followed_by_concat(target, reuse, padding):
     def model(left, x, first, last):
         gathered = x[:, first, last]
@@ -180,8 +281,7 @@ def test_tensor_index_followed_by_concat(target, reuse, padding):
             torch.testing.assert_close(
                 compiled(*inputs), model(*inputs), rtol=0, atol=0
             )
-    native = reuse or padding
-    assert ("torch.ops.aten.index.Tensor(" in wrapper) == native
-    assert ("torch.ops.aten.cat.default(" in wrapper) == native
-    assert ("T.device_assert(" in wrapper) != native
-    assert ("tl_gather_concat_" in wrapper) != native
+    assert ("torch.ops.aten.index.Tensor(" in wrapper) == reuse
+    assert ("torch.ops.aten.cat.default(" in wrapper) == reuse
+    assert ("T.device_assert(" in wrapper) != reuse
+    assert ("tl_gather_concat_" in wrapper) != reuse

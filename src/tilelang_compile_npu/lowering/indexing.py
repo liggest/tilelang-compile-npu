@@ -3,7 +3,7 @@
 from math import prod
 
 import torch
-from torch._inductor import config, ir
+from torch._inductor import ir
 from torch._inductor.virtualized import V
 from torch._prims_common import check_contiguous_sizes_strides
 
@@ -70,13 +70,18 @@ def _contiguous_shape(buffer):
     return None
 
 
+def _freeze_contiguous_layout(buffer):
+    # These kernels address dense rows. freeze_layout() could still pad them.
+    # Exact strides disable padding for this producer across all its users.
+    # A later consumer requiring incompatible strides may need a copy, so
+    # only freeze after all eligibility checks have passed.
+    layout = buffer.get_layout()
+    if isinstance(layout, ir.FlexibleLayout):
+        buffer.freeze_layout_with_exact_strides(layout.stride)
+
+
 def try_gather_concat(inputs, dim):
-    if (
-        len(inputs) != 2
-        or dim not in (1, -1)
-        or not V.graph.is_inference
-        or config.comprehensive_padding
-    ):
+    if len(inputs) != 2 or dim not in (1, -1) or not V.graph.is_inference:
         return None
     leading, index = map(_storage_buffer, inputs)
     if (
@@ -101,11 +106,20 @@ def try_gather_concat(inputs, dim):
     if kwargs or len(args) != 2:
         return None
     data, indices = args
-    leading_shape = _contiguous_shape(leading)
+    if isinstance(leading, ir.Pointwise):
+        # A lazy prefix has no layout yet. Inspect its shape without forcing
+        # a buffer on a path that may still fall back to native concat.
+        try:
+            leading_shape = static_sizes(leading.get_size())
+        except NotImplementedError:
+            return None
+    else:
+        leading_shape = _contiguous_shape(leading)
     shape = _contiguous_shape(data)
     if (
         leading_shape is None
         or len(leading_shape) != 2
+        or leading_shape[1] == 0
         or shape is None
         or len(shape) < 2
         or leading_shape[0] != shape[0]
@@ -134,7 +148,11 @@ def try_gather_concat(inputs, dim):
         > torch.iinfo(torch.int32).max // 2
     ):
         return None
-    leading.freeze_layout()
+    if isinstance(leading, ir.Pointwise):
+        inputs[0].realize()
+        leading = _storage_buffer(inputs[0])
+    for tensor in (leading, data, *indices[1:]):
+        _freeze_contiguous_layout(tensor)
     return ir.TensorBox.create(
         GatherConcatBuffer(leading, data, indices[1:], shape, count, prefix_width)
     )

@@ -9,7 +9,7 @@ from torch._inductor import ir
 from torch._inductor.virtualized import V
 
 from ..codegen.indexing import FLOAT_DTYPES
-from .indexing import _contiguous_shape, _storage_buffer
+from .indexing import _contiguous_shape, _freeze_contiguous_layout, _storage_buffer
 
 
 def _gather(x, dim, index, *, sparse_grad=False):
@@ -52,11 +52,8 @@ def _gather(x, dim, index, *, sparse_grad=False):
     if max(prod(shape), prod(output)) > torch.iinfo(torch.int32).max // 2:
         return None
     for tensor in (data, ids):
-        if isinstance(tensor, ir.Pointwise):
-            continue
-        layout = tensor.get_layout()
-        if isinstance(layout, ir.FlexibleLayout):
-            tensor.freeze_layout_with_exact_strides(layout.stride)
+        if not isinstance(tensor, ir.Pointwise):
+            _freeze_contiguous_layout(tensor)
     return lowering.gather(x, dim, index, sparse_grad=sparse_grad)
 
 
