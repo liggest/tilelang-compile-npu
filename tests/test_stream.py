@@ -158,20 +158,20 @@ def test_same_stream_temporary_input_lifetime(stream_case, tmp_path):
 def extern_case(request, target, tmp_path):
     from torch._inductor.utils import run_and_get_code
 
-    # Exercise stream dependencies across a native MM with a partial M tile.
+    # A sliced weight with a nonzero storage offset keeps MM on the native path.
     if request.param == "mm_before":
 
         def fn(a, weight, bias):
-            return torch.relu(torch.mm(a, weight) + bias)
+            return torch.relu(torch.mm(a, weight[1:]) + bias)
 
-        shapes = ((17, 65), (65, 7), (7,))
+        shapes = ((17, 65), (66, 7), (7,))
     else:
 
         def fn(a, weight, bias):
             y = a + bias
-            return y * 0.5, torch.mm(y, weight)
+            return y * 0.5, torch.mm(y, weight[1:])
 
-        shapes = ((17, 65), (65, 7), (65,))
+        shapes = ((17, 65), (66, 7), (65,))
 
     tlcn.install()
     with torch.npu.device(0), torch.inference_mode():

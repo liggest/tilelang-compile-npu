@@ -143,6 +143,9 @@ def test_pipelined_projection(target, m, n, dtype):
         pytest.param(32, 64, 63, "nn", id="tail-k63"),
         pytest.param(3, 16, 2, "input-transpose", id="short-k2"),
         pytest.param(13, 48, 513, "graph-transpose", id="tail-k513"),
+        pytest.param(50, 128, 512, "input-transpose", id="partial-m"),
+        pytest.param(32, 63, 63, "nn", id="partial-n"),
+        pytest.param(65, 77, 257, "graph-transpose", id="partial-mnk"),
     ],
 )
 def test_compiled_cube_mm(m, n, k, layout, dtype, target, tmp_path):
@@ -340,6 +343,14 @@ def test_addmm_with_short_odd_m_and_k_tail(target, dtype):
     "op,m,n,k,dtype",
     [
         ("mm", 17, 64, 63, torch.float32),
+        ("mm", 17, 24, 63, torch.float32),
+        ("mm", 65, 77, 257, torch.bfloat16),
+        ("mm", 65, 2049, 257, torch.float32),
+        ("bmm", 65, 77, 257, torch.bfloat16),
+        ("bmm", 17, 65, 63, torch.float32),
+        ("addmm", 50, 128, 512, torch.float16),
+        ("addmm", 50, 55, 257, torch.bfloat16),
+        ("addmm", 17, 24, 63, torch.float32),
         ("mm", 50, 3072, 768, torch.float32),
         ("mm", 65, 2048, 257, torch.float32),
         ("mm", 68, 768, 768, torch.float32),
@@ -382,17 +393,11 @@ def test_output_tile_boundaries(target, op, m, n, k, dtype):
     torch.testing.assert_close(result.cpu(), fn(*args), rtol=0, atol=0)
 
 
-@pytest.mark.parametrize("case", ["partial-mn", "partial-n", "offset"])
-def test_compiled_mm_uses_native_fallback(case, tmp_path):
-    m = 17 if case == "partial-mn" else 32
-    k = 63
-    n = 63 if case == "partial-n" else (24 if case == "partial-mn" else 64)
-    dtype = torch.float32 if case == "partial-mn" else torch.float16
-    if case == "offset":
-        a = torch.randn(m * k + 1, device="npu", dtype=dtype)[1:].view(m, k)
-        assert a.is_contiguous() and a.storage_offset() == 1
-    else:
-        a = torch.randn(m, k, device="npu", dtype=dtype)
+def test_compiled_mm_uses_native_fallback_for_offset(tmp_path):
+    m, k, n = 32, 63, 64
+    dtype = torch.float16
+    a = torch.randn(m * k + 1, device="npu", dtype=dtype)[1:].view(m, k)
+    assert a.is_contiguous() and a.storage_offset() == 1
     b = torch.randn(k, n, device="npu", dtype=dtype)
     expected = direct_mm(a, b)
 

@@ -62,10 +62,8 @@ def make_plan(m, n, k, dtype, *, transpose_rhs, max_blocks=2):
         {"lhs_shape": (32, 64, 1)},
         {"lhs_shape": (sympy.Symbol("m", positive=True), 64)},
         {"lhs_shape": (0, 64)},
-        {"lhs_shape": (17, 64)},  # PTO FP16 L0C store.
-        {"lhs_shape": (17, 64), "rhs_shape": (64, 24), "dtype": torch.float32},
         {"lhs_shape": (32, 0), "rhs_shape": (0, 64), "lhs_stride": (0, 1)},
-        {"rhs_shape": (64, 63)},
+        {"rhs_shape": (64, 0)},
         {"rhs_shape": (32, 64)},
         {"lhs_stride": (1, 32)},
         {"rhs_stride": (1, 65)},
@@ -159,6 +157,11 @@ class CpuCube:
         (32, 64, 63, False, 64),
         (13, 48, 257, True, 256),
         (32, 64, 513, False, 256),
+        (50, 128, 512, True, 128),
+        (65, 77, 257, False, 256),
+        (17, 24, 63, True, 64),
+        (65, 129, 257, True, 256),
+        (7, 5, 63, False, 64),
     ],
 )
 def test_generated_matmul_dataflow(dtype, m, n, k, transpose_rhs, tile_k):
@@ -209,6 +212,8 @@ def check_cube_dataflow(
         (50, 3072, 256, ()),
         (65, 2048, 257, ()),
         (129, 768, 257, (3,)),
+        (65, 2049, 257, ()),
+        (129, 769, 257, (3,)),
     ],
 )
 def test_output_tail_dataflow(m, n, k, batch, transpose_rhs):
@@ -240,6 +245,7 @@ def test_fp32_tile_pads_mad_and_crops_output(transpose_rhs):
         (13, 48, 80, False),
         (96, 80, 48, False),
         (64, 128, 512, True),
+        (50, 128, 512, True),
     ],
 )
 def test_matmul_lowers_through_compiler_source_abi(

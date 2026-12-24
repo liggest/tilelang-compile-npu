@@ -81,7 +81,7 @@ def test_wide_row_bias_uses_one_mad():
 
 def test_partial_m_allows_epilogue_but_not_prologue():
     initial = initial_plan(50, 768, 768, transpose_rhs=True)
-    assert initial.supports_fp32_epilogue
+    assert initial.supports_epilogue
     assert not any(initial.supports_prologue(slot) for slot in (0, 1))
     plan = finalize_matmul(initial, epilogue=True)
     assert (plan.tile_m, plan.tile_n, plan.blocks) == (64, 32, 24)
@@ -115,4 +115,20 @@ def test_pto_dual_copy_guard_applies_when_tile_search_is_skipped():
     assert finalize_matmul(full, epilogue=True).tile_n == 16
     padded = initial_plan(16, 24, 64)
     assert padded.tile_n == 32
-    assert not padded.supports_fp32_epilogue
+    assert not padded.supports_epilogue
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_padded_n_only_fuses_with_a_single_fixed_width(dtype):
+    single = initial_plan(50, 55, 512, dtype=dtype)
+    single = finalize_matmul(single, epilogue=True)
+    assert single.tile_n == 64 and single.tiles_n == 1
+    multi = initial_plan(65, 77, 257, dtype=dtype)
+    assert finalize_matmul(multi).tiles_n == 2
+    assert not multi.supports_epilogue
+    with pytest.raises(NotImplementedError, match="epilogue tile"):
+        finalize_matmul(multi, epilogue=True)
+    assert not any(
+        initial_plan(64, 77, 512, dtype=dtype).supports_prologue(slot)
+        for slot in (0, 1)
+    )

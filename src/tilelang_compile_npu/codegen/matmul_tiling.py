@@ -80,19 +80,21 @@ class MatmulPlan:
         return self.m % self.tile_m == 0 and self.n % self.tile_n == 0
 
     @property
-    def supports_fp32_epilogue(self) -> bool:
+    def supports_epilogue(self) -> bool:
         # A single padded N tile needs a fixed copy width. It cannot be
         # narrowed to satisfy the PTO check without introducing an N tail.
-        return self.m >= CUBE_BLOCK and (
-            self.n % self.tile_n == 0
-            or (self.n < self.tile_n and _supports_dual_copy(self.tile_m, self.tile_n))
+        if self.dtype == torch.float32 and self.m < CUBE_BLOCK:
+            return False
+        return self.n % self.tile_n == 0 or (
+            self.n < self.tile_n and _supports_dual_copy(self.tile_m, self.tile_n)
         )
 
     def supports_prologue(self, slot: int) -> bool:
         """The Vector producer stages full tiles or one short first tile."""
         if self.batch is not None or self.k % PROLOGUE_TILE:
             return False
-        if self.m >= CUBE_BLOCK and self.m % CUBE_BLOCK:
+        # The RHS producer and the Vector handoff require complete columns.
+        if self.n % CUBE_BLOCK or (self.m >= CUBE_BLOCK and self.m % CUBE_BLOCK):
             return False
         if self.dtype != torch.float32:
             return True
@@ -162,14 +164,6 @@ def plan_matmul(
             return None
     if min(m, n, k) <= 0 or rhs_k != k:
         return None
-    # A narrow FP32 N tail can use one complete Cube tile and a cropped store.
-    if n % 16 and (dtype != torch.float32 or n > 32):
-        return None
-    # New M tails require aligned output columns. Preserve the existing
-    # FP16 fallback until PTO supports FP32-to-FP16 L0C stores (#4132).
-    partial_m = m >= CUBE_BLOCK and m % CUBE_BLOCK != 0
-    if partial_m and (n % CUBE_BLOCK or dtype == torch.float16):
-        return None
     if tuple(lhs_stride[-2:]) != (k, 1):
         return None
     rhs_transposed = tuple(rhs_stride[-2:]) == (1, k)
@@ -177,11 +171,13 @@ def plan_matmul(
         return None
 
     tile_m = 32 if m % 32 == 0 else 16
-    if partial_m:
+    if m >= CUBE_BLOCK and m % CUBE_BLOCK:
         # One padded tile for short matrices, bounded rows for larger ones.
         tile_m = min(64, ceildiv(m, CUBE_BLOCK) * CUBE_BLOCK)
-    if n % 16:
-        tile_n = 16 if n < 16 else 32
+    if n % CUBE_BLOCK:
+        # Pad the RHS in L1 and crop the GM store. Keep a power-of-two
+        # width for a single padded Vector tile as well as pure Cube.
+        tile_n = next((width for width in (16, 32) if n < width), 64)
     else:
         tile_n = next(tile for tile in (64, 32, 16) if n % tile == 0)
     if batch is None and k % 16 == 0:
@@ -269,7 +265,7 @@ def _plan_output_tiles(plan: MatmulPlan, *, epilogue: bool) -> MatmulPlan:
     if (
         plan.shared_l1
         or plan.m < CUBE_BLOCK
-        or plan.n % CUBE_BLOCK
+        or (epilogue and plan.n % CUBE_BLOCK)
         or plan.k < 4 * tk
         or (epilogue and not fp32 and not partial_m)
         or (not partial_m and plan.k % tk)
@@ -388,8 +384,8 @@ def finalize_matmul(
         raise NotImplementedError("TileLang matmul fusion requires 2D operands")
     if plan.simt_threads is not None:
         return replace(plan, stages=1)
-    if plan.dtype == torch.float32 and epilogue and not plan.supports_fp32_epilogue:
-        raise NotImplementedError("TileLang unsupported FP32 epilogue tile")
+    if epilogue and not plan.supports_epilogue:
+        raise NotImplementedError("TileLang unsupported matmul epilogue tile")
 
     if prologue_slots:
         if not all(plan.supports_prologue(slot) for slot in prologue_slots):

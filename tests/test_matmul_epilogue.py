@@ -554,3 +554,24 @@ def test_compiled_matmul_epilogue(case, target, monkeypatch, tmp_path):
         assert (
             actual.dtype == dtype and actual.shape == (m, n) and actual.is_contiguous()
         )
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+def test_variable_n_width_keeps_vector_consumer_separate(offline_codegen, dtype):
+    x = torch.empty(65, 257, dtype=dtype)
+    w = torch.empty(77, 257, dtype=dtype)
+
+    def fn(a, weight):
+        return torch.mm(a, weight.t()).relu()
+
+    for target in ("ascend", "pto"):
+        wrapper = offline_codegen(fn, (x, w), target)
+        cube, vector = wrapper_kernels(wrapper).values()
+        assert "T.gemm(" in cube and "T.MixedKernel" not in cube
+        assert "T.simd.vrelu(" in vector
+
+        bias = torch.empty(77, dtype=dtype)
+        wrapper = offline_codegen(torch.addmm, (bias, x, w.t()), target)
+        assert "torch.ops.aten.addmm.default(" in wrapper and not wrapper_kernels(
+            wrapper
+        )

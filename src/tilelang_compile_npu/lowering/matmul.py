@@ -172,7 +172,7 @@ def matmul_template(a, b, *, bias=None, alpha=1, beta=1):
     )
     if plan is None:
         return None
-    if addmm and dtype == torch.float32 and not plan.supports_fp32_epilogue:
+    if addmm and not plan.supports_epilogue:
         return None
 
     # Keep both physical views in the kernel ABI even when they share L1.

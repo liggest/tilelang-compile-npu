@@ -155,3 +155,24 @@ def test_deep_bmm_lowering(offline_codegen, shared, target):
         assert "asc_mmad(" in code
     else:
         assert "pto.mad " in PyCodeCache.load(code).main_kernel.compile().mlir_text()
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("batched", [False, True])
+def test_non_aligned_mnk_has_identical_target_source(offline_codegen, dtype, batched):
+    batch = (3,) if batched else ()
+    op = torch.bmm if batched else torch.mm
+    args = (
+        torch.empty(*batch, 65, 257, dtype=dtype),
+        torch.empty(*batch, 257, 77, dtype=dtype),
+    )
+    sources = []
+    for target in ("ascend", "pto"):
+        (source,) = wrapper_kernels(offline_codegen(op, args, target)).values()
+        assert "valid_m = T.min(65 - row, 64)" in source
+        assert "valid_n = T.min(77 - col, 64)" in source
+        assert "valid_k = T.min(257 - kk," in source
+        assert "T.fill(b_l1[valid_n:64, :], 0)" in source
+        assert "T.copy(acc[:valid_m, :valid_n]" in source
+        sources.append(source)
+    assert sources[0] == sources[1]

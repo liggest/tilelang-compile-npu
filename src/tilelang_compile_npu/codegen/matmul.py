@@ -306,7 +306,9 @@ def matmul_source(
                             source.writeline(
                                 f"T.copy(A[{batch_index}row:row + {valid_m}, kk:kk + {k_width}], a_l1{lhs_l1})"
                             )
-                            if (epilogue or full_precision) and short_rows:
+                            if (
+                                epilogue or full_precision or plan.shared_l1
+                            ) and short_rows:
                                 source.writeline(f"T.fill(a_l1[{valid_m}:{tm}, :], 0)")
                             if m_tail:
                                 source.writeline(f"if valid_m < {tm}:")
