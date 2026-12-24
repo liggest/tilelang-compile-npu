@@ -66,7 +66,9 @@ python -m benchmarks.run --suite pointwise --case add_relu_n1024 \
 - `op_table.md` 按测例和融合组对比各后端的 kernel 耗时、流水线耗时和相对 Eager 的加速比。
 - `op_analysis.md` 提供算子来源、任务序列和流水线明细。
 
-两份报告使用单独采集的诊断数据，耗时可能与 `report.md` 略有差异。若 `op_analysis.md` 显示任务序列不一致，请换一个输出目录复测后再对比。各流水线可并行，耗时不能直接相加。
+两份报告的算子分组和流水线明细来自单独的诊断采集。为统计流水线耗时，profiler 会启用硬件性能计数器，这可能使测得的 kernel 总耗时高于 `report.md` 中的常规测量值，即使任务序列一致，两次采集的加速比也可能不同。比较各后端的整体性能时，以 `report.md` 为准。
+
+若 `op_analysis.md` 显示任务序列不一致，请换一个输出目录复测后再对比。各流水线可并行，耗时不能直接相加。
 
 保留完整运行目录后，可用 `python -m benchmarks.op_analysis tmp/results/add-relu` 离线重新生成报告。
 
