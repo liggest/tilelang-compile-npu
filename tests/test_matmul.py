@@ -95,7 +95,7 @@ class CpuCube:
 
     Tensor = staticmethod(lambda shape, dtype: (shape, dtype))
     prim_func = staticmethod(lambda fn: fn)
-    serial = staticmethod(range)
+    serial = unroll = staticmethod(range)
     min = staticmethod(min)
     fill = staticmethod(torch.Tensor.fill_)
 
@@ -331,6 +331,10 @@ def test_projection_plan(m, n, k, dtype, tiles, blocks, stages):
         assert "T.fill(b_l1[valid_n:" in source
         rows = "" if m % plan.tile_m == 0 else str(m)
         assert f"T.copy(acc[:{rows}, :valid_n]" in source
+
+
+def test_hierarchical_bf16_dataflow():
+    check_cube_dataflow(torch.bfloat16, 16, 768, 3072, True, 128, max_blocks=28)
 
 
 def test_direct_m_tail_keeps_compact_l0_pitch():

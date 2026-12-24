@@ -182,6 +182,8 @@ def matmul_source(
         _emit_simt_bmm(source, plan)
         return source.getvalue()
     rounds, tail = divmod(tile_count, blocks)
+    l1_k = plan.l1_k or tk
+    b_l1_shape = (tn, l1_k) if b_transposed else (l1_k, tn)
     b_shape = (tn, tk) if b_transposed else (tk, tn)
     launch = (
         f"T.MixedKernel({blocks}) as (bx, sid)"
@@ -206,9 +208,9 @@ def matmul_source(
     if compact_m:
         mad_m = "padded_m"
         copy_rows = gemm_rows = "[:padded_m, :]"
-    steps = ceildiv(plan.k, tk)
+    steps = ceildiv(plan.k, l1_k)
     pipeline_tiles = steps == 1 and stages > 1
-    k_width = tk
+    k_width = l1_k
     lhs_l1, rhs_l1 = short_rows, short_rhs
     lhs_mad, rhs_mad = gemm_rows, ""
     if plan.k % tk:
@@ -235,9 +237,9 @@ def matmul_source(
         source.writeline(f"with {launch}:")
         with source.indent():
             source.writeline("")
-            source.writeline(f'a_l1 = T.alloc_l1(({tm}, {tk}), "{dtype}")')
+            source.writeline(f'a_l1 = T.alloc_l1(({tm}, {l1_k}), "{dtype}")')
             if not plan.shared_l1:
-                source.writeline(f'b_l1 = T.alloc_l1({b_shape}, "{dtype}")')
+                source.writeline(f'b_l1 = T.alloc_l1({b_l1_shape}, "{dtype}")')
             source.writeline(f'a_l0 = T.alloc_l0a(({tm}, {tk}), "{dtype}")')
             source.writeline(f'b_l0 = T.alloc_l0b({b_shape}, "{dtype}")')
             source.writeline(f'acc = T.alloc_l0c(({tm}, {tn}), "float32")')
@@ -295,7 +297,7 @@ def matmul_source(
                         source.writeline(f"for step in {k_loop}:")
                     with source.indent(0 if pipeline_tiles else 1):
                         source.writeline(
-                            "kk = 0" if pipeline_tiles else f"kk = step * {tk}"
+                            "kk = 0" if pipeline_tiles else f"kk = step * {l1_k}"
                         )
                         clear = "True" if pipeline_tiles else "step == 0"
                         if steps > 1 and plan.k % tk:
@@ -335,11 +337,19 @@ def matmul_source(
                                     source.writeline(
                                         f"T.fill(b_l1[valid_n:{tn}, :], 0)"
                                     )
-                        source.splice(f"""
-                            T.copy(a_l1{copy_rows}, a_l0{copy_rows})
-                            T.copy({b_l1_src}, b_l0)
-                            T.gemm(a_l0{lhs_mad}, b_l0{rhs_mad}, acc{gemm_rows}, transpose_B={b_transposed}, clear_accum={clear})
-                        """)
+                        inner_steps = l1_k // tk
+                        a_slice, b_slice = copy_rows, ""
+                        if inner_steps > 1:
+                            source.writeline(f"for inner in T.unroll({inner_steps}):")
+                            columns = f"inner * {tk}:inner * {tk} + {tk}"
+                            a_slice = b_slice = f"[:, {columns}]"
+                            clear = f"step * {inner_steps} + inner == 0"
+                        with source.indent(int(inner_steps > 1)):
+                            source.splice(f"""
+                                T.copy(a_l1{a_slice}, a_l0{copy_rows})
+                                T.copy({b_l1_src}{b_slice}, b_l0)
+                                T.gemm(a_l0{lhs_mad}, b_l0{rhs_mad}, acc{gemm_rows}, transpose_B={b_transposed}, clear_accum={clear})
+                            """)
                     if epilogue:
                         epilogue.emit_tile(source)
                     else:

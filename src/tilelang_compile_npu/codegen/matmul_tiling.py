@@ -37,6 +37,7 @@ class MatmulPlan:
     simt_threads: int | None = None
     shared_l1: bool = False
     stages: int | None = None  # Set by finalize_matmul together with the actual K step.
+    l1_k: int | None = None  # Optional GM-to-L1 step spanning multiple MADs.
 
     @property
     def tiles_m(self) -> int:
@@ -363,6 +364,20 @@ def _projection_pipeline(plan: MatmulPlan, tk: int) -> MatmulPlan | None:
         min_steps = 8 if min(plan.tile_m, plan.tile_n) >= 64 else 16
         if steps >= min_steps and _cube_stage_limit(plan, tk, tk) >= 3:
             return replace(plan, tile_k=tk, stages=3)
+
+    if (
+        tk == 256
+        and plan.m == plan.tile_m
+        and plan.tile_n == 64
+        and plan.n % plan.tile_n == 0
+        and steps >= 8
+    ):
+        # Two 64x256 RHS tiles fill L0B. Split each L1 load into two
+        # MADs to fit four L0 versions. Wider L1 loads can regress when
+        # successive projections read different weights.
+        mad_k = tk // 2
+        if _cube_stage_limit(plan, mad_k, tk) >= 4:
+            return replace(plan, tile_k=mad_k, l1_k=tk, stages=4)
     return None
 
 

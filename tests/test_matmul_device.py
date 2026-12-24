@@ -416,6 +416,10 @@ def test_compiled_mm_uses_native_fallback_for_offset(tmp_path):
     [
         (128, 1024, 3072, 24, 3, 1),
         (128, 1024, 1024, 8, 3, 1),
+        (16, 768, 3072, 12, 4, 2),
+        (16, 2304, 3072, 12, 4, 2),
+        (32, 1024, 4096, 16, 4, 2),
+        (16, 768, 3328, 13, 4, 2),
     ],
 )
 def test_long_bf16_projection(target, m, n, k, steps, stages, inner):

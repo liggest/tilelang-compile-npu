@@ -3,8 +3,8 @@
 import pytest
 import torch
 from test_bmm import gram
+from test_matmul_epilogue import lower_kernel_source, wrapper_kernels
 from test_matmul_epilogue import offline_codegen as offline_codegen
-from test_matmul_epilogue import wrapper_kernels
 from torch._inductor.codecache import PyCodeCache
 
 from tilelang_compile_npu.codegen.matmul import matmul_source
@@ -195,6 +195,95 @@ def test_long_bf16_pipeline_limits(m, n, k, tr, stages):
     plan = finalize_matmul(initial)
     assert plan.stages == stages
     assert plan.stages * plan.tile_k * max(plan.tile_m, plan.tile_n) * 2 <= 65536
+    assert plan.l1_k is None
+
+
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+@pytest.mark.parametrize(
+    "m,n,k,tk,width,stages",
+    [
+        (16, 768, 3072, 128, 256, 4),
+        (16, 2304, 3072, 128, 256, 4),  # Uneven second wave
+        (32, 1024, 4096, 128, 256, 4),
+        (16, 768, 3328, 128, 256, 4),
+    ],
+)
+def test_bf16_projection_lowering(offline_codegen, target, m, n, k, tk, width, stages):
+    a = torch.empty(m, k, dtype=torch.bfloat16)
+    w = torch.empty(n, k, dtype=torch.bfloat16)
+    (src,) = wrapper_kernels(
+        offline_codegen(lambda x, w: torch.mm(x, w.t()), (a, w), target)
+    ).values()
+    ratio = width // tk
+    assert f"b_l1 = T.alloc_l1((64, {width})" in src
+    assert f"b_l0 = T.alloc_l0b((64, {tk})" in src
+    assert f"T.Pipelined({k // width}, num_stages={stages})" in src
+    assert f"T.unroll({ratio})" in src
+    assert f"clear_accum=step * {ratio} + inner == 0" in src
+    assert "acc: " not in src
+    code = lower_kernel_source(PyCodeCache.load(src).main, target)
+    if target == "ascend":
+        assert "asc_mmad(" in code and f", {m}, {tk}, 64," in code
+    else:
+        ir = PyCodeCache.load(code).main_kernel.compile().mlir_text()
+        assert "pto.mad " in ir and "pto.mad_acc " in ir
+
+
+@pytest.mark.parametrize("cores", [28, 32, 36])
+@pytest.mark.parametrize(
+    "m,n,k,tr,schedule",
+    [
+        (16, 768, 3072, True, (128, 256, 4)),
+        (16, 1024, 4096, True, (128, 256, 4)),
+        (32, 768, 3072, True, (128, 256, 4)),
+        (32, 1024, 4096, True, (128, 256, 4)),
+        (16, 512, 2048, True, (128, 256, 4)),
+        (16, 768, 3328, True, (128, 256, 4)),
+        (16, 768, 1792, True, (256, None, 2)),
+        (16, 769, 3072, True, (256, None, 2)),
+        (16, 768, 3072, False, (256, None, 2)),
+        (16, 4032, 4096, True, (128, 256, 4)),
+        (64, 768, 3072, True, (256, None, 2)),
+    ],
+)
+def test_bf16_l1_transfer_limits(m, n, k, tr, schedule, cores):
+    initial = plan_matmul(
+        (m, k),
+        (k, n),
+        lhs_stride=(k, 1),
+        rhs_stride=(1, k) if tr else (n, 1),
+        dtype=torch.bfloat16,
+        max_blocks=cores,
+    )
+    plan = finalize_matmul(initial)
+    assert (plan.tile_k, plan.l1_k, plan.stages) == schedule
+    if plan.l1_k:
+        assert k % plan.l1_k == plan.l1_k % plan.tile_k == 0
+        assert plan.l1_k * (plan.tile_m + plan.tile_n) * 2 * plan.stages <= 512 * 1024
+        assert plan.tile_k * max(plan.tile_m, plan.tile_n) * 2 * plan.stages <= 65536
+        assert finalize_matmul(initial, epilogue=True).l1_k is None
+        assert finalize_matmul(initial, prologue_slots=(0,)).l1_k is None
+
+
+@pytest.mark.parametrize(
+    "dtype,batched",
+    [(torch.float16, False), (torch.float32, False), (torch.bfloat16, True)],
+)
+def test_projection_schedule_leaves_other_cube_paths_unchanged(dtype, batched):
+    batch = (1,) if batched else ()
+    m, n, k = 16, 768, 3072
+    plan = finalize_matmul(
+        plan_matmul(
+            (*batch, m, k),
+            (*batch, k, n),
+            lhs_stride=(m * k, k, 1) if batched else (k, 1),
+            rhs_stride=(n * k, 1, k) if batched else (1, k),
+            dtype=dtype,
+            max_blocks=28,
+        )
+    )
+    assert plan.l1_k is None and plan.stages == 2
+    assert plan.tile_k == (128 if dtype == torch.float32 else 256)
 
 
 @pytest.mark.parametrize("cores,stages", [(28, 3), (32, 3), (36, 2)])
