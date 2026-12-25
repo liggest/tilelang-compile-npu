@@ -54,10 +54,10 @@ def test_horizontal_extension_preserves_private_matmul_operand(reduction, target
     assert sum("T.MixedKernel(" in source for source in kernels) == 1
 
 
-@pytest.mark.parametrize("m,n", [(16, 32), (32, 16)])
-def test_fp32_short_prologue_tiles_keep_producer_separate(m, n, offline_codegen):
+@pytest.mark.parametrize("fn,m,n", [(scaled_lhs_mm, 16, 32), (scaled_mm, 32, 16)])
+def test_fp32_short_prologue_tiles_keep_producer_separate(fn, m, n, offline_codegen):
     args = (torch.empty(m, 64), torch.empty(n, 64), torch.empty(64))
-    wrapper = offline_codegen(scaled_mm, args, "ascend")
+    wrapper = offline_codegen(fn, args, "ascend")
     sources = wrapper_kernels(wrapper).values()
     assert len(sources) == 2
     assert any("T.set_hf32_mode(None)" in source for source in sources)
@@ -390,6 +390,12 @@ EXTENDED_CASES = [
     pytest.param("add-half", 65, 80, 97, id="dual-fp16-peeled-k-tail"),
     pytest.param("add", 50, 55, 47, id="dual-fp32-add-tail"),
     pytest.param("add-contiguous", 50, 55, 47, id="dual-fp32-contiguous-tail"),
+    pytest.param("fp32-rhs-contiguous", 48, 768, 768, id="fp32-ordinary-rhs-search"),
+    pytest.param("fp32-rhs", 48, 768, 767, id="fp32-transposed-rhs-search-tail"),
+    pytest.param("fp32-rhs-contiguous", 33, 768, 129, id="fp32-ordinary-rhs-odd-m"),
+    pytest.param("fp32-rhs-contiguous", 16, 16, 13, id="fp32-ordinary-rhs-short-k"),
+    pytest.param("fp32-rhs", 16, 32, 64, id="fp32-transposed-rhs-short-m"),
+    pytest.param("fp32-rhs-relu", 16, 32, 63, id="fp32-transposed-rhs-epilogue"),
     pytest.param("both-contiguous", 65, 80, 35, id="dual-contiguous-tail"),
     pytest.param("both", 128, 256, 512, id="pipeline-dual-k512"),
     pytest.param("both-contiguous", 256, 512, 320, id="pipeline-odd-k-steps"),
@@ -407,6 +413,21 @@ EXTENDED_CASES = [
 
 
 def extended_graph(case, m, n, k):
+    if case.startswith("fp32-rhs"):
+        transposed = not case.endswith("contiguous")
+
+        def fp32_rhs(x, w, bias):
+            rhs = w + bias
+            result = x @ (rhs.T if transposed else rhs)
+            return result.relu() if case.endswith("relu") else result
+
+        shape = (n, k) if transposed else (k, n)
+        rng = torch.Generator().manual_seed(911)
+        args = tuple(
+            torch.randint(-2, 3, s, generator=rng).float()
+            for s in ((m, k), shape, (shape[-1],))
+        )
+        return fp32_rhs, args, {1}
     x, weight, scale = inputs(k, m, n)
     if case == "ordinary":
 
@@ -490,7 +511,8 @@ def test_extended_prologue_source(
         wrapper = offline_codegen(fn, args, target)
         source = check_extended_wrapper(wrapper, slots)
         # These cases use 32-wide tiles for small shapes and 64 for large BF16.
-        tile_k = 64 if k >= 256 else 32
+        wide_k = k >= 256 and args[0].dtype == torch.bfloat16
+        tile_k = 64 if wide_k else 32
         remainder = k % tile_k
         peeled = k > 2 * tile_k and remainder != 0
         assert source.count("T.gemm(") == (2 if peeled else 1)
@@ -508,13 +530,26 @@ def test_extended_prologue_source(
             assert rounded < source.index("T.simd.vsts(", add)
         if case.endswith("contiguous") or case == "ordinary":
             assert "transpose_B=False" in source
-            if remainder and not peeled:
+            if remainder and not peeled and k > tile_k:
                 assert "b_l0[:valid_k, :]" in source
+        if case.startswith("fp32-rhs"):
+            assert "T.set_hf32_mode(None)" in source
+            assert ("T.dual_copy(acc" in source) == case.endswith("relu")
+            if k < tile_k:
+                assert f"b_l0[:{k}, :]" in source
+            if (m, n) == (48, 768):
+                # Direct stores use a 48-row pitch even in a 64-row tile.
+                assert "T.alloc_l0c((64, 32)," in source
+                assert "T.copy(a_l1[:48, :], a_l0[:48, :])" in source
+                assert source.count("acc[:48, :], transpose_B=") == (2 if peeled else 1)
         main = partial = source
         if peeled:
             main, partial = source.split(f"kk = {k - remainder}\n")
             assert "valid_k" not in source
-            assert "T.gemm(a_l0, b_l0, acc" in main
+            if (m, n) == (48, 768):
+                assert "T.gemm(a_l0[:48, :], b_l0, acc[:48, :]" in main
+            else:
+                assert "T.gemm(a_l0, b_l0, acc" in main
             assert "clear_accum=False" in partial
             rhs = (
                 f"b_l0[:{remainder}, :]"
@@ -540,7 +575,7 @@ def test_extended_prologue_source(
                 store = partial.index(f"T.simd.vsts({staged}", clear)
                 copy = partial.index(f"T.dual_copy({staged},", store)
                 assert clear < store < copy < partial.index("T.gemm(")
-        if k >= 256:
+        if wide_k:
             stages = (
                 2
                 if (m, n, k)

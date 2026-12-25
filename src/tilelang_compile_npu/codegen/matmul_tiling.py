@@ -109,10 +109,12 @@ class MatmulPlan:
             return False
         if self.dtype != torch.float32:
             return True
-        # FP32 needs at least 16 rows per AIV. Ordinary RHS splits K.
-        return self.tile_m >= 2 * CUBE_BLOCK and (
-            slot == 0 or not self.rhs_transposed or self.tile_n >= 2 * CUBE_BLOCK
-        )
+        # FP32 NZ scatter needs 16 rows per AIV on the producer's own axis.
+        # The ordinary RHS splits K, which the prologue tiles at 32 or wider
+        # even when the initial Cube plan has a shorter K step.
+        if slot == 0:
+            return self.tile_m >= 2 * CUBE_BLOCK
+        return not self.rhs_transposed or self.tile_n >= 2 * CUBE_BLOCK
 
 
 def plan_matmul(
@@ -298,7 +300,10 @@ def _plan_prologue(
         tn = min(tn, PROLOGUE_TILE)
     plan = replace(plan, tile_m=tm, tile_n=tn, tile_k=PROLOGUE_TILE, stages=1)
     if epilogue:
-        plan = replace(plan, tile_n=plan.default_epilogue_n)
+        # Narrowing N to match a short M can invalidate a transposed RHS.
+        narrow = replace(plan, tile_n=plan.default_epilogue_n)
+        if all(narrow.supports_prologue(slot) for slot in slots):
+            plan = narrow
     if (
         plan.k < 4 * PROLOGUE_TILE
         or plan.m * plan.n < plan.max_blocks * PROLOGUE_TILE**2

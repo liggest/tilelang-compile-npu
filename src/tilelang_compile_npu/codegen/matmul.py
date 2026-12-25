@@ -238,9 +238,10 @@ def matmul_source(
     # Match it in both the L0A copy and MAD if the last tile loses a fractal.
     padded_m = ceildiv(plan.m, CUBE_BLOCK) * CUBE_BLOCK
     compact_m = not epilogue and m_tail and padded_m % tm != 0
-    if compact_m:
-        mad_m = "padded_m"
-        copy_rows = gemm_rows = "[:padded_m, :]"
+    if compact_m or (not epilogue and full_precision and padded_m < tm):
+        # The prologue search can also pick a single oversized M tile.
+        mad_m = "padded_m" if compact_m else padded_m
+        copy_rows = gemm_rows = f"[:{mad_m}, :]"
     steps = ceildiv(plan.k, l1_k)
     pipeline_tiles = steps == 1 and stages > 1
     # With several full producer tiles, keep clipping and the short MAD

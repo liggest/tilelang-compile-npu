@@ -93,6 +93,24 @@ def test_fp32_prologue_requires_enough_rows_per_operand():
     initial = initial_plan(32, 16, 512, transpose_rhs=True)
     assert initial.supports_prologue(0)
     assert not initial.supports_prologue(1)
+    initial = initial_plan(16, 32, 64, transpose_rhs=True)
+    assert not initial.supports_prologue(0)
+    assert initial.supports_prologue(1)
+    mixed = finalize_matmul(initial, prologue_slots={1}, epilogue=True)
+    assert (mixed.tile_m, mixed.tile_n) == (16, 32)
+    with pytest.raises(NotImplementedError, match="prologue tile"):
+        finalize_matmul(initial, prologue_slots={0, 1})
+
+
+@pytest.mark.parametrize("cores", [28, 32, 36])
+@pytest.mark.parametrize("m,n,k", [(16, 16, 13), (48, 768, 768)])
+def test_fp32_ordinary_rhs_splits_k_independently_of_m_and_n(cores, m, n, k):
+    initial = initial_plan(m, n, k, cores=cores)
+    assert initial.tile_m == 16 and initial.supports_prologue(1)
+    cube = finalize_matmul(initial)
+    mixed = finalize_matmul(initial, prologue_slots={1})
+    assert mixed.tile_k == 32
+    assert initial.stages is None and finalize_matmul(initial) == cube
 
 
 @pytest.mark.parametrize("cores", [28, 32, 36])
