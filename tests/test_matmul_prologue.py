@@ -387,12 +387,22 @@ EXTENDED_CASES = [
     pytest.param("ordinary", 65, 77, 37, id="ordinary-mnk-tail"),
     pytest.param("both", 1, 16, 7, id="dual-empty-aiv-and-piece"),
     pytest.param("add-half", 65, 80, 35, id="dual-fp16-add-tail"),
+    pytest.param("add-half", 65, 80, 97, id="dual-fp16-peeled-k-tail"),
     pytest.param("add", 50, 55, 47, id="dual-fp32-add-tail"),
     pytest.param("add-contiguous", 50, 55, 47, id="dual-fp32-contiguous-tail"),
     pytest.param("both-contiguous", 65, 80, 35, id="dual-contiguous-tail"),
     pytest.param("both", 128, 256, 512, id="pipeline-dual-k512"),
     pytest.param("both-contiguous", 256, 512, 320, id="pipeline-odd-k-steps"),
     pytest.param("rhs", 128, 256, 512, id="pipeline-rhs-k512"),
+    pytest.param("both", 128, 256, 257, id="short-single-k-lane"),
+    pytest.param("both-contiguous", 128, 256, 321, id="short-ordinary-k-tail"),
+    pytest.param("lhs", 128, 256, 511, id="short-left-only-k-tail"),
+    pytest.param("rhs", 128, 256, 289, id="short-right-only-k-tail"),
+    pytest.param("both-contiguous", 128, 256, 513, id="pipeline-ordinary-k-tail"),
+    pytest.param("both", 128, 256, 1023, id="pipeline-dual-k-tail"),
+    pytest.param("both", 127, 240, 1023, id="dual-mnk-tail"),
+    pytest.param("both", 257, 272, 321, id="multi-wave-mnk-tail"),
+    pytest.param("both-contiguous", 128, 240, 512, id="ordinary-n-tail"),
 ]
 
 
@@ -457,7 +467,7 @@ def check_extended_wrapper(wrapper, slots):
     ]
     assert calls.count(kernel) == 1
     assert sum(name.startswith("empty_strided") for name in calls) == 1
-    assert source.count("T.MixedKernel(") == 1 and source.count("T.gemm(") == 1
+    assert source.count("T.MixedKernel(") == 1
     assert {
         slot for slot in range(2) if f"pre{slot}_staged = T.alloc_shared" in source
     } == slots
@@ -479,6 +489,11 @@ def test_extended_prologue_source(
     for target in ("ascend", "pto"):
         wrapper = offline_codegen(fn, args, target)
         source = check_extended_wrapper(wrapper, slots)
+        # These cases use 32-wide tiles for small shapes and 64 for large BF16.
+        tile_k = 64 if k >= 256 else 32
+        remainder = k % tile_k
+        peeled = k > 2 * tile_k and remainder != 0
+        assert source.count("T.gemm(") == (2 if peeled else 1)
         sources.append(source)
         if case == "affine":
             x, weight, scale, shift = args
@@ -493,19 +508,52 @@ def test_extended_prologue_source(
             assert rounded < source.index("T.simd.vsts(", add)
         if case.endswith("contiguous") or case == "ordinary":
             assert "transpose_B=False" in source
-            if k % 32:
+            if remainder and not peeled:
                 assert "b_l0[:valid_k, :]" in source
-        if k % 32:
+        main = partial = source
+        if peeled:
+            main, partial = source.split(f"kk = {k - remainder}\n")
+            assert "valid_k" not in source
+            assert "T.gemm(a_l0, b_l0, acc" in main
+            assert "clear_accum=False" in partial
+            rhs = (
+                f"b_l0[:{remainder}, :]"
+                if case.endswith("contiguous")
+                else f"b_l0[:, :{remainder}]"
+            )
+            assert rhs in partial
+            if (m, n) == (128, 256):
+                assert "T.simd.vdup(0.0," not in main
+                assert "T.dual_copy(arg" in main
+        if (m, n) == (127, 240):
+            for slot, guard in enumerate(("row + 32 <= 127", "col + 64 <= 240")):
+                start = main.index(f"if {guard}:")
+                end = main.index(f"T.dual_copy(pre{slot}_staged,", start)
+                full, edge = main[start:end].split("else:")
+                assert "T.dual_copy(arg" in full and "T.simd.vdup(" not in full
+                assert "T.simd.vdup(" in edge and "T.copy(arg" in edge
+        if remainder:
             for slot in slots:
                 staged = f"pre{slot}_staged"
-                clear = source.index(f"T.fill({staged}, 0)")
-                store = source.index(f"T.simd.vsts({staged}", clear)
-                copy = source.index(f"T.dual_copy({staged},", store)
-                assert clear < store < copy < source.index("T.gemm(")
+                flat = partial.index(f"T.reshape({staged},")
+                clear = partial.index("T.simd.vsts(flat[", flat)
+                store = partial.index(f"T.simd.vsts({staged}", clear)
+                copy = partial.index(f"T.dual_copy({staged},", store)
+                assert clear < store < copy < partial.index("T.gemm(")
         if k >= 256:
-            assert "num_stages=2" in source
-            assert "{a_l1: 2, b_l1: 2, a_l0: 2, b_l0: 2}" in source
-            assert f"T.Pipelined({k // 64}," in source
+            stages = (
+                2
+                if (m, n, k)
+                in {
+                    (128, 256, 512),
+                    (256, 512, 320),
+                    (128, 256, 513),
+                    (128, 256, 1023),
+                }
+                else 1
+            )
+            assert f"T.Pipelined({k // 64}, num_stages={stages})" in source
+            assert ("{a_l1: 2, b_l1: 2, a_l0: 2, b_l0: 2}" in source) == (stages == 2)
         code = compiler.compile_kernel(source, target=target)
         if target == "ascend":
             assert "asc_copy_ub2l1(" in code and "asc_mmad(" in code
@@ -537,6 +585,7 @@ def test_prologue_pieces_can_fill_one_wider_mad(offline_codegen, monkeypatch):
     sources = []
     for target in ("ascend", "pto"):
         source = check_extended_wrapper(offline_codegen(fn, args, target), slots)
+        assert source.count("T.gemm(") == 1
         assert "T.Pipelined(4, num_stages=2)" in source
         assert "for pre1_piece in T.unroll(2)" in source
         assert "b_l1[:, pre1_piece * 64:pre1_piece * 64 + 64]" in source
@@ -558,22 +607,45 @@ def test_keep_exposed_operand_in_dual_candidate(offline_codegen):
 
 
 @pytest.mark.parametrize(
-    "n,elements",
+    "n,k,elements",
     [
-        (32, 16 * 32 + 17 * 32 + 64 + 17 * 32),  # Includes NZ scratch.
-        (16, 8 * 16 + 11 * 16 + 64),  # One C0 per piece, direct to L1.
+        (32, 32, 16 * 32 + 17 * 32 + 64 + 17 * 32),  # Includes NZ scratch.
+        (32, 63, 16 * 32 + 17 * 32 + 64 + 17 * 32),  # Tail stays in the loop.
+        (16, 32, 8 * 16 + 11 * 16 + 64),  # One C0 per piece, direct to L1.
+        (16, 97, 8 * 16 + 11 * 16 + 64),  # No NZ scratch even with a peeled step.
     ],
 )
-def test_prologue_ub_budget(offline_codegen, n, elements):
+def test_prologue_ub_budget(offline_codegen, n, k, elements):
     from tilelang_compile_npu.lowering import matmul
 
-    args = inputs(32, n=n)
+    args = inputs(k, n=n)
     required = elements * torch.bfloat16.itemsize
     for limit, fused in [(required, True), (required - 1, False)]:
         with patch.object(matmul, "vector_ub_capacity", return_value=limit):
             wrapper = offline_codegen(scaled_mm, args, "ascend")
         assert ("pre1_staged" in wrapper) == fused
         assert len(wrapper_kernels(wrapper)) == (1 if fused else 2)
+
+
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+@pytest.mark.parametrize("k,copies", [(1024, 1), (1023, 2), (257, 2)])
+def test_prologue_ub_budget_counts_static_nz_copies(offline_codegen, target, k, copies):
+    from tilelang_compile_npu.lowering import matmul
+
+    fn, args, _ = extended_graph("both", 128, 256, k)
+    # Two staged operands, two dense inputs, two scales, accumulator and output.
+    explicit = (2 * (16 + 32) * 64 + 2 * 64) * 2 + 16 * 64 * (4 + 2)
+    nz_bytes = ((16 + 1) + (32 + 1)) * 64 * 2
+    required = explicit + copies * nz_bytes
+    for limit in (required - 1, required):
+        with patch.object(matmul, "vector_ub_capacity", return_value=limit):
+            kernels = wrapper_kernels(offline_codegen(fn, args, target))
+        if limit < required:
+            assert len(kernels) > 1
+        else:
+            (source,) = kernels.values()
+            for slot in (0, 1):
+                assert source.count(f"T.dual_copy(pre{slot}_staged,") == copies
 
 
 @pytest.mark.npu

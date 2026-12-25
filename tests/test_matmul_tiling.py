@@ -159,9 +159,20 @@ def test_producer_never_splits_nz_at_row_24():
 
 @pytest.mark.parametrize(
     "m,k,tk,stages",
-    [(128, 512, 64, 2), (128, 320, 64, 2), (128, 257, 32, 1), (129, 512, 32, 1)],
+    [
+        (128, 512, 64, 2),
+        (128, 320, 64, 2),
+        (128, 257, 64, 1),
+        (128, 511, 64, 1),
+        (128, 513, 64, 2),
+        (128, 1023, 64, 2),
+        (129, 512, 64, 1),
+        (127, 1023, 64, 1),
+        (127, 257, 64, 1),
+        (128, 255, 32, 1),
+    ],
 )
-def test_prologue_k_pipeline_requires_full_transfers(m, k, tk, stages):
+def test_prologue_k_pipeline_requires_full_output_tiles(m, k, tk, stages):
     initial = initial_plan(m, 256, k, transpose_rhs=True, dtype=torch.bfloat16)
     plan = finalize_matmul(initial, prologue_slots={0, 1}, epilogue=True)
     assert (plan.tile_k, plan.stages, plan.l1_k) == (tk, stages, None)

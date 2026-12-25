@@ -16,6 +16,12 @@ from .matmul_tiling import CUBE_BLOCK, MatmulPlan, finalize_matmul
 from .resources import DMA_ALIGNMENT, UBAllocation, UBUsage
 
 
+def _peel_k_tail(plan: MatmulPlan, prologues) -> bool:
+    # Only producers with at least two full steps get a separate short MAD.
+    step = plan.l1_k or plan.tile_k
+    return bool(prologues) and plan.k > 2 * step and plan.k % plan.tile_k != 0
+
+
 def _ub_tiles(plan, prologues, epilogue):
     if plan.initialize_bias:
         yield "ones_ub", (plan.tile_m // 2, CUBE_BLOCK), plan.dtype
@@ -126,8 +132,11 @@ class MatmulKernel:
             alignment = DMA_ALIGNMENT // dtype.itemsize
             elements = ceildiv(prod(shape), alignment) * alignment
             allocations.append(UBAllocation(name, elements, dtype, versions))
+        # InsertND2NZ allocates scratch per static UB-to-L1 copy site, not
+        # per pipeline stage. A peeled K step emits a second copy site.
+        copy_sites = 2 if _peel_k_tail(plan, self.prologues) else 1
         for prologue in self.prologues.values():
-            allocations.extend(prologue.nz_scratch())
+            allocations.extend(prologue.nz_scratch(copy_sites))
         if allocations:
             UBUsage(tuple(allocations)).check(template.ub_capacity_bytes)
 
@@ -234,29 +243,80 @@ def matmul_source(
         copy_rows = gemm_rows = "[:padded_m, :]"
     steps = ceildiv(plan.k, l1_k)
     pipeline_tiles = steps == 1 and stages > 1
-    k_width = l1_k
-    lhs_l1, rhs_l1 = short_rows, short_rhs
-    lhs_mad, rhs_mad = gemm_rows, ""
-    if plan.k % tk:
-        # The L1-to-L0 copy uses the full aligned K. Restrict MAD to the
-        # initialized columns so neither input needs a separate zero fill.
-        k_width = plan.k if steps == 1 else "valid_k"
-        lhs_l1 = f"[:{valid_m}, :{k_width}]"
-        rhs_l1 = f"[:{valid_n}, :{k_width}]"
-        lhs_mad = f"[:{mad_m}, :{k_width}]"
-        rhs_mad = f"[:, :{k_width}]" if b_transposed else f"[:{k_width}, :]"
-    k_end = k_width if plan.k % tk else ""
+    # With several full producer tiles, keep clipping and the short MAD
+    # out of the K pipeline. The last step reuses the same accumulator.
+    remainder = plan.k % tk
+    peel_k = _peel_k_tail(plan, prologues)
     if m_tail:
         valid_m = "valid_m"
-        lhs_l1 = f"[:valid_m, :{k_end}]"
     if n_tail:
         valid_n = "valid_n"
-        rhs_l1 = f"[:valid_n, :{k_end}]"
     output_region = ""
     if short_rows or short_rhs or m_tail or n_tail:
         m_end = valid_m if short_rows or short_rhs or m_tail else ""
         n_end = valid_n if short_rhs or n_tail else ""
         output_region = f"[:{m_end}, :{n_end}]"
+
+    def emit_k_step(k_width, clear):
+        # L1-to-L0 copies are aligned. Only MAD and the GM transfers need
+        # the valid K width. An ordinary RHS producer splits K along rows.
+        lhs_l1, rhs_l1 = short_rows, short_rhs
+        lhs_mad, rhs_mad = gemm_rows, ""
+        if k_width != l1_k:
+            lhs_l1 = f"[:{valid_m}, :{k_width}]"
+            rhs_l1 = f"[:{valid_n}, :{k_width}]"
+            lhs_mad = f"[:{mad_m}, :{k_width}]"
+            rhs_mad = f"[:, :{k_width}]" if b_transposed else f"[:{k_width}, :]"
+        else:
+            if m_tail:
+                lhs_l1 = "[:valid_m, :]"
+            if n_tail:
+                rhs_l1 = "[:valid_n, :]"
+        for prologue in prologues.values():
+            prologue.emit_tile(source, full_k=k_width == l1_k)
+        if 0 not in prologues:
+            source.writeline(
+                f"T.copy(A[{batch_index}row:row + {valid_m}, kk:kk + {k_width}], a_l1{lhs_l1})"
+            )
+            if (epilogue or full_precision or plan.shared_l1) and short_rows:
+                source.writeline(f"T.fill(a_l1[{valid_m}:{tm}, :], 0)")
+            if m_tail:
+                source.writeline(f"if valid_m < {tm}:")
+                with source.indent():
+                    source.writeline(f"T.fill(a_l1[valid_m:{tm}, :], 0)")
+        if 1 not in prologues and not plan.shared_l1:
+            if plan.rhs_transposed:
+                source.writeline(
+                    f"T.copy(B[{batch_index}col:col + {valid_n}, kk:kk + {k_width}], b_l1{rhs_l1})"
+                )
+            else:
+                source.writeline(
+                    f"T.copy(B[{batch_index}kk:kk + {k_width}, col:col + {valid_n}], b_l1{rhs_l1}, transpose=True)"
+                )
+            if short_rhs:
+                source.writeline(f"T.fill(b_l1[{valid_n}:{tn}, :], 0)")
+            if n_tail:
+                # MAD keeps a fixed N pitch. Only the final
+                # input transfer and output store are cropped.
+                source.writeline(f"if valid_n < {tn}:")
+                with source.indent():
+                    source.writeline(f"T.fill(b_l1[valid_n:{tn}, :], 0)")
+        inner_steps = l1_k // tk
+        a_slice, b_slice = copy_rows, ""
+        if inner_steps > 1:
+            source.writeline(f"for inner in T.unroll({inner_steps}):")
+            columns = f"inner * {tk}:inner * {tk} + {tk}"
+            a_slice = b_slice = f"[:, {columns}]"
+            clear = f"step * {inner_steps} + inner == 0"
+        if plan.initialize_bias:
+            clear = "False"
+        with source.indent(int(inner_steps > 1)):
+            source.splice(f"""
+                T.copy(a_l1{a_slice}, a_l0{copy_rows})
+                T.copy({b_l1_src}{b_slice}, b_l0)
+                T.gemm(a_l0{lhs_mad}, b_l0{rhs_mad}, acc{gemm_rows}, transpose_B={b_transposed}, clear_accum={clear})
+            """)
+
     with source.indent():
         source.writeline(f"with {launch}:")
         with source.indent():
@@ -332,70 +392,27 @@ def matmul_source(
                             T.gemm(ones_l0[:{mad_m}, :1], bias_l0[:, :1], acc{gemm_rows}, transpose_B=True, clear_accum=True)
                         """)
                     if not pipeline_tiles:
-                        if stages > 1:
-                            k_loop = f"T.Pipelined({steps}, num_stages={stages})"
-                        elif prologues:
-                            k_loop = f"T.Pipelined({steps}, num_stages=1)"
+                        count = steps - int(peel_k)
+                        if stages > 1 or prologues:
+                            k_loop = f"T.Pipelined({count}, num_stages={stages})"
                         else:
-                            k_loop = f"T.serial({steps})"
+                            k_loop = f"T.serial({count})"
                         source.writeline(f"for step in {k_loop}:")
                     with source.indent(0 if pipeline_tiles else 1):
                         source.writeline(
                             "kk = 0" if pipeline_tiles else f"kk = step * {l1_k}"
                         )
-                        clear = "True" if pipeline_tiles else "step == 0"
-                        if steps > 1 and plan.k % tk:
-                            source.writeline(f"valid_k = T.min({plan.k} - kk, {tk})")
-                        for prologue in prologues.values():
-                            prologue.emit_tile(source)
-                        if 0 not in prologues:
-                            source.writeline(
-                                f"T.copy(A[{batch_index}row:row + {valid_m}, kk:kk + {k_width}], a_l1{lhs_l1})"
-                            )
-                            if (
-                                epilogue or full_precision or plan.shared_l1
-                            ) and short_rows:
-                                source.writeline(f"T.fill(a_l1[{valid_m}:{tm}, :], 0)")
-                            if m_tail:
-                                source.writeline(f"if valid_m < {tm}:")
-                                with source.indent():
-                                    source.writeline(
-                                        f"T.fill(a_l1[valid_m:{tm}, :], 0)"
-                                    )
-                        if 1 not in prologues and not plan.shared_l1:
-                            if plan.rhs_transposed:
+                        width = l1_k
+                        if remainder and not peel_k:
+                            width = plan.k if steps == 1 else "valid_k"
+                            if steps > 1:
                                 source.writeline(
-                                    f"T.copy(B[{batch_index}col:col + {valid_n}, kk:kk + {k_width}], b_l1{rhs_l1})"
+                                    f"valid_k = T.min({plan.k} - kk, {tk})"
                                 )
-                            else:
-                                source.writeline(
-                                    f"T.copy(B[{batch_index}kk:kk + {k_width}, col:col + {valid_n}], b_l1{rhs_l1}, transpose=True)"
-                                )
-                            if short_rhs:
-                                source.writeline(f"T.fill(b_l1[{valid_n}:{tn}, :], 0)")
-                            if n_tail:
-                                # MAD keeps a fixed N pitch. Only the final
-                                # input transfer and output store are cropped.
-                                source.writeline(f"if valid_n < {tn}:")
-                                with source.indent():
-                                    source.writeline(
-                                        f"T.fill(b_l1[valid_n:{tn}, :], 0)"
-                                    )
-                        inner_steps = l1_k // tk
-                        a_slice, b_slice = copy_rows, ""
-                        if inner_steps > 1:
-                            source.writeline(f"for inner in T.unroll({inner_steps}):")
-                            columns = f"inner * {tk}:inner * {tk} + {tk}"
-                            a_slice = b_slice = f"[:, {columns}]"
-                            clear = f"step * {inner_steps} + inner == 0"
-                        if plan.initialize_bias:
-                            clear = "False"
-                        with source.indent(int(inner_steps > 1)):
-                            source.splice(f"""
-                                T.copy(a_l1{a_slice}, a_l0{copy_rows})
-                                T.copy({b_l1_src}{b_slice}, b_l0)
-                                T.gemm(a_l0{lhs_mad}, b_l0{rhs_mad}, acc{gemm_rows}, transpose_B={b_transposed}, clear_accum={clear})
-                            """)
+                        emit_k_step(width, "True" if pipeline_tiles else "step == 0")
+                    if peel_k:
+                        source.writeline(f"kk = {plan.k - remainder}")
+                        emit_k_step(remainder, "False")
                     if epilogue:
                         epilogue.emit_tile(source)
                     else:

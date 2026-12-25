@@ -6,7 +6,7 @@ from torch._inductor.utils import IndentedBuffer
 from torch._inductor.virtualized import V
 
 from .fusion import _pointwise_domain
-from .indexing import loop_indices, plan_access
+from .indexing import FLOAT_DTYPES, loop_indices, plan_access
 from .matmul_tiling import CUBE_BLOCK
 from .ops import TileLangOpsHandler
 from .resources import DMA_ALIGNMENT, LANES, UBAllocation
@@ -147,18 +147,21 @@ class MatmulPrologue:
                 "TileLang requires a dense prologue load and store"
             )
 
-    def nz_scratch(self):
+    def nz_scratch(self, copy_sites: int):
         # TileLang's InsertND2NZ pass adds an NZ buffer with pitch rows+1.
         # A single C0 can go directly to L1. Pieces reuse the same buffer.
         if self.width * self.dtype.itemsize > DMA_ALIGNMENT:
             yield UBAllocation(
-                f"pre{self.slot}_nz", (self.half_rows + 1) * self.width, self.dtype
+                f"pre{self.slot}_nz",
+                (self.half_rows + 1) * self.width,
+                self.dtype,
+                versions=copy_sites,
             )
 
-    def emit_tile(self, source):
+    def emit_tile(self, source, *, full_k):
         l1 = "b_l1" if self.slot else "a_l1"
         if self.pieces == 1:
-            self._emit_piece(source, self.col, l1)
+            self._emit_piece(source, self.col, l1, full_k)
         else:
             piece = f"pre{self.slot}_piece"
             offset = f"{piece} * {self.width}"
@@ -168,40 +171,73 @@ class MatmulPrologue:
                     source,
                     f"{self.col} + {offset}",
                     f"{l1}[:, {offset}:{offset} + {self.width}]",
+                    full_k,
                 )
 
-    def _emit_piece(self, source, col, destination):
-        rows, width = self.half_rows, self.width
-        partial = self.partial_rows or self.partial_cols
-        row = self.row
-        if partial:
-            row = f"pre{self.slot}_row"
-            source.writeline(f"{row} = {self.row} + sid * {self.half_rows}")
-            if self.partial_rows:
-                rows = f"pre{self.slot}_rows"
-                source.writeline(
-                    f"{rows} = T.min({self.half_rows}, {self.shape[0]} - {row})"
+    def _emit_piece(self, source, col, destination, full_k):
+        # During full K steps only the output axis can be short. Test that
+        # axis once per piece. A peeled K tail always needs the clipped path.
+        partial_rows = self.partial_rows and not (full_k and self.row == "kk")
+        partial_cols = self.partial_cols and not (full_k and self.col == "kk")
+        rows = 2 * self.half_rows
+        if not partial_rows and not partial_cols:
+            self._emit_compute(
+                source, self.row, col, self.half_rows, self.width, dual=True
+            )
+        elif full_k and self.shape[0] >= rows and self.shape[1] >= self.width:
+            if partial_rows:
+                source.writeline(f"if {self.row} + {rows} <= {self.shape[0]}:")
+            else:
+                source.writeline(f"if {col} + {self.width} <= {self.shape[1]}:")
+            with source.indent():
+                self._emit_compute(
+                    source, self.row, col, self.half_rows, self.width, dual=True
                 )
-            if self.partial_cols:
-                width = f"pre{self.slot}_cols"
-                source.writeline(
-                    f"{width} = T.min({self.width}, {self.shape[1]} - ({col}))"
-                )
-            # Only valid lanes store into the cleared tile. Even an add or
-            # NaN-producing expression cannot overwrite the padding.
-            source.writeline(f"T.fill({self.staged}, 0)")
-            source.writeline(f"if T.min({rows}, {width}) > 0:")
-        with source.indent(int(partial)):
-            self._emit_compute(source, row, col, rows, width)
+            source.writeline("else:")
+            with source.indent():
+                self._emit_partial(source, col, partial_rows, partial_cols)
+        else:
+            self._emit_partial(source, col, partial_rows, partial_cols)
         # Both AIVs participate, including an entirely padded partition.
         source.writeline(f"T.dual_copy({self.staged}, {destination})")
 
-    def _emit_compute(self, source, row, col, rows, width):
+    def _emit_partial(self, source, col, partial_rows, partial_cols):
+        rows, width = self.half_rows, self.width
+        row = f"pre{self.slot}_row"
+        source.writeline(f"{row} = {self.row} + sid * {self.half_rows}")
+        if partial_rows:
+            rows = f"pre{self.slot}_rows"
+            source.writeline(
+                f"{rows} = T.min({self.half_rows}, {self.shape[0]} - {row})"
+            )
+        if partial_cols:
+            width = f"pre{self.slot}_cols"
+            source.writeline(
+                f"{width} = T.min({self.width}, {self.shape[1]} - ({col}))"
+            )
+        # T.fill lowers to scalar UB stores here. Clear whole vectors, then
+        # store only valid lanes so bias or NaN cannot change the padding.
+        size = self.half_rows * self.width
+        lanes = LANES * torch.float32.itemsize // self.dtype.itemsize
+        assert size % lanes == 0
+        source.splice(f"""
+            with T.SimdVF():
+                flat = T.reshape({self.staged}, ({size},))
+                full = T.simd.update_mask({lanes}, {self.dtype.itemsize * 8})
+                zero = T.simd.vdup(0.0, "{FLOAT_DTYPES[self.dtype]}", full)
+                for z in T.serial({size // lanes}):
+                    T.simd.vsts(flat[z * {lanes}], zero, full)
+        """)
+        source.writeline(f"if T.min({rows}, {width}) > 0:")
+        with source.indent():
+            self._emit_compute(source, row, col, rows, width, dual=False)
+
+    def _emit_compute(self, source, row, col, rows, width, *, dual):
         cols = f"{col}:{col} + {width}"
         for param, tile, kind in self.loads:
             if kind == "bias":
                 source.writeline(f"T.copy({param}[{cols}], {tile}[:{width}])")
-            elif self.partial_rows or self.partial_cols:
+            elif not dual:
                 source.writeline(
                     f"T.copy({param}[{row}:{row} + {rows}, {cols}], {tile}[:{rows}, :{width}])"
                 )

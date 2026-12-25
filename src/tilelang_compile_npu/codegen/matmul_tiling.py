@@ -324,18 +324,18 @@ def _plan_prologue(
             if cost(candidate) < cost(best):
                 best = candidate
 
-    # Rotate only the L1 and L0 operands. The AIVs reuse a single UB piece
-    # and synchronize each handoff. Keep any partial transfers single-stage.
+    # M/N edges still need clipped transfers on each K step, where rotating
+    # the operands can cost more than it saves. A short K tail runs outside
+    # the pipeline, so only count the full steps towards its startup cost.
     if (
         best.dtype == torch.bfloat16
-        and best.has_full_output_tiles
         and min(best.tile_m, best.tile_n) >= 2 * CUBE_BLOCK
         and best.k >= 4 * LANES
-        and best.k % LANES == 0
     ):
-        # Keep a full SIMD row per MAD. A wider K step repeats the UB-to-L1
-        # handoff for each piece and can increase the time per output tile.
-        return replace(best, tile_k=LANES, stages=2)
+        steps, tail = divmod(best.k, LANES)
+        # Short pipelined loops followed by a separate MAD regressed on PTO.
+        pipeline = best.has_full_output_tiles and (not tail or steps >= 8)
+        return replace(best, tile_k=LANES, stages=2 if pipeline else 1)
     return best
 
 
