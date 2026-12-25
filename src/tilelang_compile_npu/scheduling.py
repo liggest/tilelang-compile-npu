@@ -299,6 +299,22 @@ class TileLangScheduling(BaseScheduling):
         self.free_buffers_in_scheduler()
 
     def codegen_template(self, template_node, epilogue_nodes, prologue_nodes):
+        template = template_node.node
+        # Wait for actual fusion. Lowering cannot tell whether a producer or
+        # consumer will be absorbed. Without either, native addmm preserves the
+        # bias order and avoids the extra K=1 MAD needed by the fused template.
+        if template.plan.initialize_bias and not (prologue_nodes or epilogue_nodes):
+            template_node.mark_run()
+            a, b, bias = (arg.codegen_reference() for arg in template.inputs)
+            # The template ABI stores W contiguously even for X @ W.T.
+            if template.plan.rhs_transposed:
+                b += ".t()"
+            V.graph.wrapper_code.writeline(
+                f"torch.ops.aten.addmm.out({bias}, {a}, {b}, out={template.get_name()})"
+            )
+            self.free_buffers_in_scheduler()
+            return
+
         kernel = self._matmul_kernel(
             self.scheduler.current_node, template_node, prologue_nodes, epilogue_nodes
         )

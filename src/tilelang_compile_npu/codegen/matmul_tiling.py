@@ -36,6 +36,7 @@ class MatmulPlan:
     batch: int | None = None
     simt_threads: int | None = None
     shared_l1: bool = False
+    initialize_bias: bool = False  # Seed FP32 L0C before the first K step.
     stages: int | None = None  # Set by finalize_matmul together with the actual K step.
     l1_k: int | None = None  # Optional GM-to-L1 step spanning multiple MADs.
 
@@ -308,6 +309,7 @@ def _plan_epilogue(
     full_k = L0_OPERAND_BYTES // (LANES * torch.bfloat16.itemsize)
     if (
         row_bias_addmm
+        and not plan.initialize_bias
         and plan.dtype == torch.bfloat16
         and not plan.rhs_transposed
         and plan.k == full_k
@@ -337,11 +339,18 @@ def _cube_stage_limit(plan: MatmulPlan, tk: int, l1_k: int) -> int:
     # Each L1 load consumes an MTE2-to-MTE1 event. Even a shared load
     # feeds two separate L0 operands, each sized for just one MAD.
     inputs = 1 if plan.shared_l1 else 2
-    operand = max(plan.tile_m, plan.tile_n) * tk * plan.dtype.itemsize
+    width = max(plan.tile_m, plan.tile_n) * plan.dtype.itemsize
+    # A bias load outside the K pipeline needs its own MTE2/MTE1 event.
+    # For a single K step it is scheduled inside the same output-tile loop.
+    bias_event = int(plan.initialize_bias and plan.k > l1_k)
+    # The K=1 initialization has its own aligned ones and bias tiles even
+    # when the two main operands share an L1 allocation.
+    reserve_k = CUBE_BLOCK if plan.initialize_bias else 0
+    bias_bytes = (plan.tile_m + plan.tile_n) * reserve_k * plan.dtype.itemsize
     return min(
-        8 // inputs,
-        L1_BYTES // _l1_input_bytes(plan, l1_k),
-        L0_OPERAND_BYTES // operand,
+        (8 - bias_event) // inputs,
+        (L1_BYTES - bias_bytes) // _l1_input_bytes(plan, l1_k),
+        (L0_OPERAND_BYTES - width * reserve_k) // (width * tk),
     )
 
 

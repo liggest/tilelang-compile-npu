@@ -2,10 +2,11 @@
 
 import math
 from ctypes import c_float
+from dataclasses import replace
 
 import sympy
 import torch
-from torch._inductor import ir
+from torch._inductor import config, ir
 from torch._inductor.virtualized import V
 from torch._prims_common import check_contiguous_sizes_strides, is_expandable_to
 from torch.utils._ordered_set import OrderedSet
@@ -193,6 +194,16 @@ def matmul_template(a, b, *, bias=None, alpha=1, beta=1):
             if bias_view is None:
                 return None
             inputs.append(bias_view)
+            # Native unit-scale row bias behaves like the initial FP32 accumulator.
+            # Even an FP32 add after the K reduction can round differently on
+            # cancellation. Matrix residuals and scaled addmm have other semantics.
+            if (
+                config.emulate_precision_casts
+                and dtype in (torch.float16, torch.bfloat16)
+                and addmm_scales == (1, 1)
+                and len(bias_view.get_size()) == 1
+            ):
+                plan = replace(plan, initialize_bias=True)
     prologue_inputs = OrderedSet()
     if a_storage.get_name() != b_storage.get_name():
         for slot, storage in enumerate((a_storage, b_storage)):

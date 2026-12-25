@@ -243,6 +243,18 @@ def matmul_source(
             source.writeline(f'a_l0 = T.alloc_l0a(({tm}, {tk}), "{dtype}")')
             source.writeline(f'b_l0 = T.alloc_l0b({b_shape}, "{dtype}")')
             source.writeline(f'acc = T.alloc_l0c(({tm}, {tn}), "float32")')
+            if plan.initialize_bias:
+                # Until T.gemm exposes BiasTable, seed L0C once per output tile
+                # with ones[M,1] @ bias[1,N]. Storage is aligned to a Cube block,
+                # but MAD reads only the single initialized K column.
+                source.splice(f"""
+                    ones_l1 = T.alloc_l1(({tm}, 16), "{dtype}")
+                    ones_ub = T.alloc_shared(({tm // 2}, 16), "{dtype}")
+                    bias_l1 = T.alloc_l1(({tn}, 16), "{dtype}")
+                    ones_l0 = T.alloc_l0a(({tm}, 16), "{dtype}")
+                    bias_l0 = T.alloc_l0b(({tn}, 16), "{dtype}")
+                    bias_gm = T.reshape(bias, (1, {plan.n}))
+                """)
             if full_precision:
                 source.writeline("T.set_hf32_mode(None)")
             for prologue in prologues.values():
@@ -287,6 +299,15 @@ def matmul_source(
                         source.writeline(f"padded_m = T.min({padded_m} - row, {tm})")
                     if n_tail:
                         source.writeline(f"valid_n = T.min({plan.n} - col, {tn})")
+                    if plan.initialize_bias:
+                        source.splice(f"""
+                            T.fill(ones_ub, 1)
+                            T.dual_copy(ones_ub, ones_l1)
+                            T.copy(bias_gm[0:1, col:col + {valid_n}], bias_l1[:{valid_n}, :1], transpose=True)
+                            T.copy(ones_l1, ones_l0)
+                            T.copy(bias_l1, bias_l0)
+                            T.gemm(ones_l0[:{mad_m}, :1], bias_l0[:, :1], acc{gemm_rows}, transpose_B=True, clear_accum=True)
+                        """)
                     if not pipeline_tiles:
                         if stages > 1:
                             k_loop = f"T.Pipelined({steps}, num_stages={stages})"
@@ -344,6 +365,8 @@ def matmul_source(
                             columns = f"inner * {tk}:inner * {tk} + {tk}"
                             a_slice = b_slice = f"[:, {columns}]"
                             clear = f"step * {inner_steps} + inner == 0"
+                        if plan.initialize_bias:
+                            clear = "False"
                         with source.indent(int(inner_steps > 1)):
                             source.splice(f"""
                                 T.copy(a_l1{a_slice}, a_l0{copy_rows})

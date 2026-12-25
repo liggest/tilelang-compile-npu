@@ -161,6 +161,11 @@ class MatmulEpilogue:
                 parameter="bias",
                 layout=bias.get_layout(),
             )
+            if self.template.plan.initialize_bias:
+                # Cube has already added the bias. Preserve the eager addmm
+                # rounding boundary before replaying the fused Vector ops.
+                self._store(self.template.get_name(), dtype, value, self.shape)
+                return
             if shape == self.shape:
                 operand = self._load_residual(param, dtype)
             else:

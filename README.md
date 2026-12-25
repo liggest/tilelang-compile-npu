@@ -123,6 +123,7 @@ python -m pytest -q -m npu
 - `bmm` 支持非对齐 M、N、K 和右矩阵末两维转置。大批量的极小 FP32 矩阵可走 SIMT。要求批次连续、零偏移。
 - `mm`、`addmm` 和 `bmm` 的 Cube 路径共用流水深度规划。对部分未融合的 BF16 `A @ W.T`，编译器会联合选择 K 分块、L1 搬运宽度和流水深度。计算 `A @ A.transpose(-2, -1)` 时，若两个输入分块完全重合，可复用同一份 L1 数据。
 - FP16 和 BF16 矩阵乘可以融合输入缩放、输出 bias、逐行缩放、残差和 ReLU。符合模板条件的 `addmm` 也支持非默认的 `alpha` 和 `beta`。[矩阵乘融合示例](examples/README.md#cube-与-vector-融合)
+- 开启 `emulate_precision_casts` 后，FP16、BF16 行偏置 `addmm`（`alpha=beta=1`）在没有融合时调用原生算子。融合前后处理时，TileLang 先用偏置初始化 FP32 累加器，以保留偏置与矩阵乘的累加顺序。
 - 支持在静态推理中使用 [ACLGraph 回放](examples/README.md#aclgraph-和-custom-op)。
 - 使用 TileLang 0.1.16 的 `pto` target 时，部分 `mm` 和 `bmm` 在以 FP32 累加并直接输出 FP16 时会编译失败。BF16 输出不受此限制。见 [TileLang #4132](https://github.com/tile-ai/tilelang/issues/4132)。
 - 当前范围限于静态推理。任意广播、通用非连续布局、其它 dtype 和更通用的归约在编译时可能报告不支持。

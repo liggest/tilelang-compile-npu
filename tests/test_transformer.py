@@ -194,3 +194,7 @@ def test_clip_low_precision_layer_norm_matches_eager(target, dtype):
         torch.testing.assert_close(actual, model(x), rtol=0, atol=0)
     assert "torch.ops.aten.native_layer_norm.default(" not in wrapper
     assert wrapper.count("# TileLang compute: layer_norm\n") == 4
+    # Q/K/V feed attention directly. Only the output projection, FC1 and
+    # FC2 can absorb pointwise consumers in each layer.
+    assert wrapper.count("torch.ops.aten.addmm.out(") == 6
+    assert wrapper.count("# TileLang compute: addmm,") == 6
