@@ -364,6 +364,10 @@ def scaled_both_contiguous(x, weight, x_scale, weight_scale):
     return ((x * x_scale) @ (weight * weight_scale)).relu()
 
 
+def shifted_addmm(x, weight, a, b, bias, residual):
+    return (torch.addmm(bias, x + a, (weight + b).T) + residual).relu()
+
+
 def affine_rhs(x, weight, scale, shift):
     return x @ (weight.float() * scale.float() + shift.float()).to(x.dtype).T
 
@@ -663,15 +667,19 @@ def test_prologue_ub_budget(offline_codegen, n, k, elements):
 
 
 @pytest.mark.parametrize("target", ["ascend", "pto"])
-@pytest.mark.parametrize("k,copies", [(1024, 1), (1023, 2), (257, 2)])
-def test_prologue_ub_budget_counts_static_nz_copies(offline_codegen, target, k, copies):
+@pytest.mark.parametrize("k,stages,peeled", [(1024, 2, 0), (1023, 2, 1), (257, 1, 1)])
+def test_prologue_ub_budget_counts_pipeline_and_tail(
+    offline_codegen, target, k, stages, peeled
+):
     from tilelang_compile_npu.lowering import matmul
 
     fn, args, _ = extended_graph("both", 128, 256, k)
-    # Two staged operands, two dense inputs, two scales, accumulator and output.
-    explicit = (2 * (16 + 32) * 64 + 2 * 64) * 2 + 16 * 64 * (4 + 2)
+    # Staged operands, dense inputs and scales may rotate. The accumulator
+    # and output are outside the K loop. Only NZ scratch has a second site.
+    producers = (2 * (16 + 32) * 64 + 2 * 64) * 2
+    epilogue = 16 * 64 * (4 + 2)
     nz_bytes = ((16 + 1) + (32 + 1)) * 64 * 2
-    required = explicit + copies * nz_bytes
+    required = stages * producers + epilogue + (stages + peeled) * nz_bytes
     for limit in (required - 1, required):
         with patch.object(matmul, "vector_ub_capacity", return_value=limit):
             kernels = wrapper_kernels(offline_codegen(fn, args, target))
@@ -680,14 +688,103 @@ def test_prologue_ub_budget_counts_static_nz_copies(offline_codegen, target, k, 
         else:
             (source,) = kernels.values()
             for slot in (0, 1):
-                assert source.count(f"T.dual_copy(pre{slot}_staged,") == copies
+                assert source.count(f"T.dual_copy(pre{slot}_staged,") == 1 + peeled
+
+
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+@pytest.mark.parametrize("k", [512, 513])
+def test_strict_addmm_prologue_ub_budget(offline_codegen, k, target):
+    from tilelang_compile_npu.lowering import matmul
+
+    shapes = [(128, k), (256, k), (k,), (k,), (256,), (128, 256)]
+    args = [torch.empty(shape, dtype=torch.bfloat16) for shape in shapes]
+    # Both backends access at least 34,048 bytes after lowering. With K=512
+    # counting only the static copy sites would allow fusion at 27,648 bytes.
+    for limit in (28_000, 34_047, 64 * 1024):
+        with (
+            config.patch(emulate_precision_casts=True),
+            patch.object(matmul, "vector_ub_capacity", return_value=limit),
+        ):
+            wrapper = offline_codegen(shifted_addmm, args, target)
+        if limit < 34_048:
+            assert len(wrapper_kernels(wrapper)) > 1
+        else:
+            source = check_extended_wrapper(wrapper, {0, 1})
+            assert "T.Pipelined(8, num_stages=2)" in source
+
+
+SHORT_M_CASES = [
+    ("direct", 33, 128),
+    ("relu", 33, 128),
+    ("addmm", 33, 128),
+    ("ordinary", 47, 129),
+    # M=48 starts with a 16-row tile, too narrow for an FP32 LHS producer.
+    ("addmm", 48, 128),
+    ("addmm", 49, 129),
+]
+
+
+def short_m_graph(case, m, k):
+    n = 1024
+    if case == "ordinary":
+        return extended_graph("add-contiguous", m, n, k)
+
+    def shifted_mm(x, weight, a):
+        product = (x + a) @ weight.T
+        return product if case == "direct" else product.relu()
+
+    shapes = [(m, k), (n, k), (k,)]
+    if case == "addmm":
+        shapes.extend([(k,), (n,), (m, n)])
+    # Small integers keep both FP16 and FP32 comparisons exact.
+    rng = torch.Generator().manual_seed(1714)
+    dtype = torch.float16 if case == "addmm" else torch.float32
+    args = tuple(torch.randint(-2, 3, s, generator=rng).to(dtype) for s in shapes)
+    if case == "addmm":
+        return shifted_addmm, args, {0, 1}
+    return shifted_mm, args, {0}
+
+
+@pytest.mark.parametrize("case,m,k", SHORT_M_CASES)
+def test_short_m_prologue_source(case, m, k, offline_codegen):
+    fn, args, slots = short_m_graph(case, m, k)
+    with config.patch(emulate_precision_casts=True):
+        ascend, pto = (
+            check_extended_wrapper(offline_codegen(fn, args, target), slots)
+            for target in ("ascend", "pto")
+        )
+    assert ascend == pto
+    assert "T.alloc_l0a((64, 32)," in ascend
+    copy = "T.copy(a_l1[:48, :], a_l0[:48, :])" if m <= 48 else "T.copy(a_l1, a_l0)"
+    assert ascend.count(copy) == (2 if k % 32 else 1)
+    if case == "direct":
+        assert "T.gemm(a_l0[:48, :], b_l0, acc[:48, :]" in ascend
+        assert "T.dual_copy(acc" not in ascend
+    else:
+        half = (m + 1) // 2
+        assert f"T.gemm(a_l0[:{2 * half}, :], b_l0, acc[:{2 * half}, :]" in ascend
+        assert f"T.dual_copy(acc[:{2 * half}, :], acc_ub[:{half}, :])" in ascend
+    if case == "ordinary":
+        assert "transpose_B=False" in ascend
+    if case == "addmm":
+        assert "T.gemm(ones_l0" in ascend
+
+
+@pytest.mark.npu
+@pytest.mark.parametrize("case,m,k", SHORT_M_CASES)
+def test_compiled_short_m_prologue(case, m, k, tmp_path):
+    with config.patch(emulate_precision_casts=True):
+        check_compiled_prologue(*short_m_graph(case, m, k), tmp_path, repeat=False)
 
 
 @pytest.mark.npu
 @pytest.mark.parametrize(("case", "m", "n", "k"), EXTENDED_CASES)
 def test_compiled_extended_prologue(case, m, n, k, tmp_path):
+    check_compiled_prologue(*extended_graph(case, m, n, k), tmp_path, repeat=k >= 256)
+
+
+def check_compiled_prologue(fn, cpu_args, slots, tmp_path, *, repeat):
     tlcn.install()
-    fn, cpu_args, slots = extended_graph(case, m, n, k)
 
     def guarded(x):
         # Keep zero storage offset but poison the GM region after the input.
@@ -710,7 +807,7 @@ def test_compiled_extended_prologue(case, m, n, k, tmp_path):
             actual, (wrapper,) = run_and_get_code(compiled, *args)
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
             sources.append(check_extended_wrapper(wrapper, slots))
-            if k >= 256:
+            if repeat:
                 changed = (-args[0], *args[1:])
                 for operands in (changed, args, changed):
                     torch.testing.assert_close(

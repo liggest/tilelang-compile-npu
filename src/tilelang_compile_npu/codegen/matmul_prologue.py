@@ -147,7 +147,7 @@ class MatmulPrologue:
                 "TileLang requires a dense prologue load and store"
             )
 
-    def nz_scratch(self, copy_sites: int):
+    def nz_scratch(self, versions: int):
         # TileLang's InsertND2NZ pass adds an NZ buffer with pitch rows+1.
         # A single C0 can go directly to L1. Pieces reuse the same buffer.
         if self.width * self.dtype.itemsize > DMA_ALIGNMENT:
@@ -155,7 +155,7 @@ class MatmulPrologue:
                 f"pre{self.slot}_nz",
                 (self.half_rows + 1) * self.width,
                 self.dtype,
-                versions=copy_sites,
+                versions=versions,
             )
 
     def emit_tile(self, source, *, full_k):

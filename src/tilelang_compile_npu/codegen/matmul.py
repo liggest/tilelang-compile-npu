@@ -23,12 +23,19 @@ def _peel_k_tail(plan: MatmulPlan, prologues) -> bool:
 
 
 def _ub_tiles(plan, prologues, epilogue):
+    # Only a pipeline over independent output tiles can overlap the bias
+    # initialization or epilogue. Producers also run inside a K pipeline.
+    output_versions = plan.stages if plan.k <= (plan.l1_k or plan.tile_k) else 1
     if plan.initialize_bias:
-        yield "ones_ub", (plan.tile_m // 2, CUBE_BLOCK), plan.dtype
+        yield ("ones_ub", (plan.tile_m // 2, CUBE_BLOCK), plan.dtype), output_versions
     for stage in prologues.values():
-        yield from stage.allocations
+        # TileLang chooses which producer buffers rotate during lowering.
+        # Budget all of them at the pipeline depth before that choice is known.
+        for tile in stage.allocations:
+            yield tile, plan.stages
     if epilogue:
-        yield from epilogue.allocations
+        for tile in epilogue.allocations:
+            yield tile, output_versions
 
 
 class MatmulArguments:
@@ -124,19 +131,18 @@ class MatmulKernel:
             self.args.bind(
                 template.get_name(), plan.output_shape, plan.dtype, parameter="C"
             )
-        # A K pipeline finishes before the epilogue. Only a pipeline over
-        # independent outputs can overlap multiple versions of the UB tiles.
-        versions = plan.stages if plan.k <= (plan.l1_k or plan.tile_k) else 1
         allocations = []
-        for name, shape, dtype in _ub_tiles(plan, self.prologues, self.epilogue):
+        for (name, shape, dtype), versions in _ub_tiles(
+            plan, self.prologues, self.epilogue
+        ):
             alignment = DMA_ALIGNMENT // dtype.itemsize
             elements = ceildiv(prod(shape), alignment) * alignment
             allocations.append(UBAllocation(name, elements, dtype, versions))
-        # InsertND2NZ allocates scratch per static UB-to-L1 copy site, not
-        # per pipeline stage. A peeled K step emits a second copy site.
-        copy_sites = 2 if _peel_k_tail(plan, self.prologues) else 1
+        # InsertND2NZ scratch at the loop copy can rotate independently of
+        # the separate, single-use scratch at a peeled K tail.
+        nz_versions = plan.stages + int(_peel_k_tail(plan, self.prologues))
         for prologue in self.prologues.values():
-            allocations.extend(prologue.nz_scratch(copy_sites))
+            allocations.extend(prologue.nz_scratch(nz_versions))
         if allocations:
             UBUsage(tuple(allocations)).check(template.ub_capacity_bytes)
 
@@ -230,13 +236,16 @@ def matmul_source(
     copy_rows = "" if epilogue or full_precision else short_rows
     mad_m = tm if full_precision else valid_m
     gemm_rows = copy_rows
+    padded_m = ceildiv(plan.m, CUBE_BLOCK) * CUBE_BLOCK
     if epilogue and short_rows:
-        # Both Vector subcores receive the same number of accumulator rows.
+        # MAD splits its logical rows evenly between the two Vector subcores.
+        # L0A uses the physical pitch rounded up to a whole Cube block.
         mad_m = epilogue.cube_rows
         gemm_rows = f"[:{mad_m}, :]"
+        if padded_m < tm:
+            copy_rows = f"[:{padded_m}, :]"
     # A direct L0C store infers its pitch from the valid rows rounded to 16.
     # Match it in both the L0A copy and MAD if the last tile loses a fractal.
-    padded_m = ceildiv(plan.m, CUBE_BLOCK) * CUBE_BLOCK
     compact_m = not epilogue and m_tail and padded_m % tm != 0
     if compact_m or (not epilogue and full_precision and padded_m < tm):
         # The prologue search can also pick a single oversized M tile.
@@ -341,7 +350,7 @@ def matmul_source(
                 """)
             if full_precision:
                 source.writeline("T.set_hf32_mode(None)")
-            for name, shape, ub_dtype in _ub_tiles(plan, prologues, epilogue):
+            for (name, shape, ub_dtype), _ in _ub_tiles(plan, prologues, epilogue):
                 source.writeline(
                     f'{name} = T.alloc_shared({shape}, "{FLOAT_DTYPES[ub_dtype]}")'
                 )
