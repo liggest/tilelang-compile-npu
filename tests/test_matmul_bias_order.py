@@ -1,6 +1,7 @@
 """Strict row-bias addmm dispatch and FP32 accumulation order."""
 
 from functools import partial
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -114,6 +115,25 @@ def test_bias_load_event_budget(offline_codegen, n, k, stages):
     code = lower_kernel_source(PyCodeCache.load(source).main, "pto")
     ir = PyCodeCache.load(code).main_kernel.compile().mlir_text()
     assert "pto.get_buf" not in ir and "pto.rls_buf" not in ir
+
+
+def test_bias_init_ub_budget(offline_codegen):
+    from tilelang_compile_npu.lowering import matmul
+
+    args = tuple(
+        torch.empty(shape, dtype=torch.float16)
+        for shape in ((32, 64), (64, 64), (64,), (32, 64))
+    )
+    # Per AIV: padded FP32 accumulator and FP16 residual, output, then ones.
+    required = 17 * 32 * (4 + 2) + 16 * 32 * 2 + 16 * 16 * 2
+    for limit, fused in [(required, True), (required - 1, False)]:
+        with (
+            patch.object(matmul, "vector_ub_capacity", return_value=limit),
+            config.patch(emulate_precision_casts=True),
+        ):
+            wrapper = offline_codegen(residual, args, "ascend")
+        assert ("T.gemm(ones_l0" in wrapper) == fused
+        assert (NATIVE in wrapper) != fused
 
 
 def test_strict_bias_prologue_only(offline_codegen):

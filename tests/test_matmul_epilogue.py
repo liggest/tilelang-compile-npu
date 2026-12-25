@@ -3,6 +3,7 @@
 import ast
 import re
 from collections import Counter
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -264,6 +265,157 @@ def lower_kernel_source(program, target):
             enable_host_codegen=False,
             enable_device_compile=False,
         ).kernel_source
+
+
+def scaled_outputs(a, weight, bias, residual, scale):
+    product = torch.addmm(bias, a, weight.T, alpha=1.5, beta=-0.5)
+    result = product + residual
+    return result, result.relu() * scale
+
+
+def scaled_inputs(m, n, dtype):
+    shapes = [(m, 768), (n, 768), (n,), (m, n), (m, 1)]
+    rng = torch.Generator().manual_seed(73)
+    return tuple(torch.randint(-1, 2, s, generator=rng).to(dtype) for s in shapes)
+
+
+@pytest.mark.parametrize(
+    "m,n,dtype,tm,tn",
+    [
+        (50, 1344, torch.float32, 64, 48),
+        (65, 640, torch.bfloat16, 48, 48),
+        (68, 768, torch.float32, 48, 64),
+        (97, 688, torch.float32, 48, 80),
+        (129, 768, torch.float32, 48, 96),
+        (50, 3072, torch.float32, 64, 112),
+        (50, 3072, torch.float16, 64, 112),
+    ],
+)
+def test_segmented_epilogue(offline_codegen, monkeypatch, m, n, dtype, tm, tn):
+    import tilelang
+
+    def lower_only(program, *, target, **kwargs):
+        return lower_kernel_source(program, target)
+
+    monkeypatch.setattr(tilelang, "compile", lower_only)
+    args = scaled_inputs(m, n, dtype)
+    sources = []
+    for target in ("ascend", "pto"):
+        wrapper = offline_codegen(scaled_outputs, args, target)
+        (source,) = wrapper_kernels(wrapper).values()
+        sources.append(source)
+        assert f"acc = T.alloc_l0c(({tm}, {tn})," in source
+        half = (min(m, tm) + 1) // 2
+        padded = half + int(tn % 64 != 0)
+        assert f"acc_ub = T.alloc_shared(({padded}, {tn})," in source
+        assert f"arg3_ub = T.alloc_shared(({padded}, {tn})," in source
+        assert source.count("l2_cache_ctrl=0") == 2
+        if n % tn:
+            assert "col:col + valid_n], " in source
+            assert "[:valid_n])" in source
+            rows = "valid_rows" if m > tm else str(half)
+            assert f"arg3_ub[:{rows}, :valid_n]" in source
+            assert source.count("col:col + valid_n], l2_cache_ctrl=0") == 2
+        if tn > 64:
+            width = "valid_n" if n % tn else str(tn)
+            segments = "(valid_n + 63) // 64" if n % tn else "2"
+            assert f"for segment in T.serial({segments})" in source
+            assert f"offset = vector * {tn} + segment_col" in source
+            assert f"T.simd.update_mask(T.min(64, {width} - segment_col), 32)" in source
+            bias = "arg2_ub" if dtype == torch.float32 else "bias_ub"
+            assert f"{bias} = T.alloc_shared((128,)" in source
+            assert f"{bias}[segment_col]" in source
+            assert "arg3_ub[vector, segment_col]" in source
+            if dtype == torch.float32:
+                assert source.count("[vector, segment_col],") == 2
+            else:
+                assert source.count('mask, "PK_B32")') == 2
+        if dtype != torch.float32:
+            assert "T.simd.vaxpy(" in source and '"UNPK_B16"' in source
+        if dtype == torch.bfloat16:
+            # The last M tile has only 17 valid rows. AIV1 still participates.
+            assert source.index("T.dual_copy(acc") < source.index("if valid_rows > 0:")
+        code = compiler.compile_kernel(source, target=target)
+        if target == "ascend":
+            assert "asc_copy_l0c2ub" in code and "asc_copy_ub2gm_align" in code
+        else:
+            mlir = PyCodeCache.load(code).main_kernel.compile().mlir_text()
+            assert "pto.mte_l0c_ub " in mlir and "pto.mte_ub_gm " in mlir
+            assert "dst_mode(split_m), nz2nd" in mlir
+    assert sources[0] == sources[1]
+
+
+def test_two_column_tiles_with_ordinary_rhs(offline_codegen, monkeypatch):
+    from tilelang_compile_npu.codegen import matmul_tiling
+
+    def force_tile(plan, **kwargs):
+        return replace(plan, tile_m=64, tile_n=64, tile_k=64)
+
+    def graph(a, b, bias, residual, scale):
+        return scaled_outputs(a, b.T, bias, residual, scale)
+
+    monkeypatch.setattr(matmul_tiling, "_plan_output_tiles", force_tile)
+    a, weight, *args = scaled_inputs(65, 96, torch.float32)
+    for target in ("ascend", "pto"):
+        wrapper = offline_codegen(graph, (a, weight.T.contiguous(), *args), target)
+        (source,) = wrapper_kernels(wrapper).values()
+        assert "valid_n = T.min(96 - col, 64)" in source
+        assert "b_l1[:valid_n, :], transpose=True" in source
+        assert "T.simd.update_mask(valid_n, 32)" in source
+        assert "arg3_ub[:valid_rows, :valid_n]" in source
+        assert source.count("col:col + valid_n], l2_cache_ctrl=0") == 2
+        lower_kernel_source(PyCodeCache.load(source).main, target)
+
+
+@pytest.mark.parametrize("tn,n", [(96, 192), (112, 160), (128, 256)])
+def test_wide_packed_epilogue_with_compatible_nz_pitch(
+    offline_codegen, monkeypatch, tn, n
+):
+    from tilelang_compile_npu.codegen import matmul_tiling
+
+    # Isolate the SIMD path from the search's 64-row cap and the PTO pitch check.
+    def force_tile(plan, **kwargs):
+        return replace(plan, tile_m=tn, tile_n=tn, tile_k=64)
+
+    monkeypatch.setattr(matmul_tiling, "_plan_output_tiles", force_tile)
+    args = scaled_inputs(tn, n, torch.float16)
+    for target in ("ascend", "pto"):
+        (source,) = wrapper_kernels(
+            offline_codegen(scaled_outputs, args, target)
+        ).values()
+        assert "T.simd.vaxpy(" in source
+        assert 'T.simd.vld(bias_ub[segment_col], "UNPK_B16")' in source
+        assert 'T.simd.vld(arg3_ub[vector, segment_col], "UNPK_B16")' in source
+        assert source.count('mask, "PK_B32")') == 2
+        if n % tn == 0:
+            assert "for segment in T.serial(2):" in source
+        code = lower_kernel_source(PyCodeCache.load(source).main, target)
+        if target == "pto":
+            mlir = PyCodeCache.load(code).main_kernel.compile().mlir_text()
+            assert "pto.mte_l0c_ub " in mlir
+
+
+def test_epilogue_budget_includes_padding_and_each_live_output(offline_codegen):
+    from tilelang_compile_npu.lowering import matmul
+
+    args = scaled_inputs(50, 1344, torch.float32)
+    # Two padded inputs, two outputs, bias and row scale (32-byte aligned).
+    required = (2 * 26 * 48 + 2 * 25 * 48 + 64 + 56) * 4
+    for limit, fused in [(required, True), (required - 1, False)]:
+        with patch.object(matmul, "vector_ub_capacity", return_value=limit) as query:
+            wrapper = offline_codegen(scaled_outputs, args, "ascend")
+        query.assert_called_once_with("Ascend950DT")
+        assert (len(wrapper_kernels(wrapper)) == 1) == fused
+
+
+def test_pure_cube_does_not_query_ub_capacity(offline_codegen):
+    from tilelang_compile_npu.lowering import matmul
+
+    args = torch.empty(32, 64), torch.empty(64, 32)
+    with patch.object(matmul, "vector_ub_capacity") as query:
+        wrapper = offline_codegen(torch.mm, args, "ascend")
+    assert "T.gemm(" in wrapper
+    query.assert_not_called()
 
 
 @pytest.mark.parametrize("case", FUSED_CASES, ids=case_id)

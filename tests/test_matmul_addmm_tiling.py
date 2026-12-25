@@ -83,16 +83,19 @@ def test_addmm_retains_legacy_tile(
 
 @pytest.mark.parametrize(
     "m,n,k,tm,tn",
-    [(33, 64, 96, 48, 32), (50, 768, 768, 64, 32), (68, 768, 768, 48, 32)],
+    [(33, 64, 96, 48, 32), (50, 768, 768, 64, 32), (68, 768, 768, 48, 64)],
 )
 def test_addmm_m_tail_handoff(offline_codegen, m, n, k, tm, tn):
     args = (torch.empty(m, k), torch.empty(n, k).t(), torch.empty(n))
+    sources = []
     for target in ("ascend", "pto"):
         (source,) = wrapper_kernels(
             offline_codegen(row_bias_addmm, args, target)
         ).values()
+        sources.append(source)
         assert f"acc = T.alloc_l0c(({tm}, {tn})," in source
         assert "T.dual_copy(acc" in source
         if m > tm:
             assert "if valid_rows > 0:" in source
             assert "padded_m" not in source
+    assert sources[0] == sources[1]

@@ -3,6 +3,7 @@
 import math
 from ctypes import c_float
 from dataclasses import replace
+from functools import cached_property
 
 import sympy
 import torch
@@ -13,6 +14,7 @@ from torch.utils._ordered_set import OrderedSet
 
 from ..codegen.indexing import FLOAT_DTYPES
 from ..codegen.matmul_tiling import plan_matmul
+from ..codegen.resources import vector_ub_capacity
 
 _FLOAT32_EPS = torch.finfo(torch.float32).eps
 
@@ -60,10 +62,16 @@ class TileLangMatmulBuffer(ir.TemplateBuffer):
             allowed_prologue_inps=prologue_inputs or None,
         )
         self.plan = plan
+        self.soc = getattr(properties, "name", "")
         self.l2_bytes = getattr(properties, "L2_cache_size", 0) or 0
         self.addmm_scales = addmm_scales
         if not prologue_inputs:
             self.allow_prologue_fusion = False
+
+    @cached_property
+    def ub_capacity_bytes(self) -> int | None:
+        # Share the query across fusion probes and skip it for pure Cube.
+        return vector_ub_capacity(self.soc)
 
 
 def _fixed_storage_and_layout(value):

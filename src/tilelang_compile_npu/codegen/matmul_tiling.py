@@ -63,6 +63,11 @@ class MatmulPlan:
         """True when the number of valid rows varies between tiles."""
         return self.m > self.tile_m and self.m % self.tile_m != 0
 
+    @property
+    def has_n_tail(self) -> bool:
+        """True when the number of valid columns varies between tiles."""
+        return self.n > self.tile_n and self.n % self.tile_n != 0
+
     def matrix_shape(self, rows: int, cols: int) -> tuple[int, ...]:
         return (rows, cols) if self.batch is None else (self.batch, rows, cols)
 
@@ -83,13 +88,20 @@ class MatmulPlan:
 
     @property
     def supports_epilogue(self) -> bool:
-        # A single padded N tile needs a fixed copy width. It cannot be
-        # narrowed to satisfy the PTO check without introducing an N tail.
         if self.dtype == torch.float32 and self.m < CUBE_BLOCK:
             return False
+        # Keep unaligned GM pitches on the existing single padded tile.
         return self.n % self.tile_n == 0 or (
-            self.n < self.tile_n and _supports_dual_copy(self.tile_m, self.tile_n)
+            self.n < self.tile_n and self.tile_n == self.default_epilogue_n
         )
+
+    @property
+    def default_epilogue_n(self) -> int:
+        """Preserve the small-product and prologue schedules outside the search."""
+        width = self.tile_n
+        while width > self.tile_m:
+            width //= 2
+        return width
 
     def supports_prologue(self, slot: int) -> bool:
         """The Vector producer stages full tiles or one short first tile."""
@@ -235,26 +247,6 @@ def _select_compute_engine(plan: MatmulPlan, vector_cores: int) -> MatmulPlan:
     return replace(plan, simt_threads=threads, max_blocks=vector_cores, shared_l1=False)
 
 
-def _supports_dual_copy(tm: int, tn: int) -> bool:
-    # TileLang 0.1.16 PTO checks src_stride >= n_size even for an M split.
-    # For compact NZ the source stride is M rounded up to 16.
-    # TODO: Drop this guard once PTO accepts tn > tm as Ascend already does.
-    return tn <= tm
-
-
-def _supports_vector_tile(tm: int, tn: int, n: int) -> bool:
-    """Filter new candidates for the shared Ascend and PTO epilogue."""
-    if not _supports_dual_copy(tm, tn):
-        return False
-    # One FP32 register per row. Even a masked row needs a full vld, and
-    # the UB padding formula (LANES // tn - 1) counts whole extra rows.
-    if LANES % tn:
-        return False
-    # The mask and the bias, residual and output copies reuse a static
-    # valid_n. Only the existing single padded tile can have a short N.
-    return n % tn == 0
-
-
 def _plan_output_tiles(plan: MatmulPlan, *, epilogue: bool) -> MatmulPlan:
     """Balance long reductions across Cube cores, including the last wave."""
     fp32 = plan.dtype == torch.float32
@@ -275,8 +267,8 @@ def _plan_output_tiles(plan: MatmulPlan, *, epilogue: bool) -> MatmulPlan:
     ):
         return plan
 
-    # Two K buffers must fit independently in 64 KiB L0A and L0B. Restrict
-    # FP32 M to 64 rows and keep Vector handoffs within one SIMD register.
+    # Two K buffers must fit independently in 64 KiB L0A and L0B.
+    # Limit Vector handoffs to at most 32 rows per subcore.
     width = L0_OPERAND_BYTES // (2 * tk * plan.dtype.itemsize)
     max_m = min(width, 64 if fp32 or epilogue else 128)
     max_m = min(max_m, ceildiv(plan.m, CUBE_BLOCK) * CUBE_BLOCK)
@@ -284,8 +276,6 @@ def _plan_output_tiles(plan: MatmulPlan, *, epilogue: bool) -> MatmulPlan:
     for tm in range(CUBE_BLOCK, max_m + 1, CUBE_BLOCK):
         rows = (plan.batch or 1) * ceildiv(plan.m, tm)
         for tn in range(CUBE_BLOCK, width + 1, CUBE_BLOCK):
-            if epilogue and not _supports_vector_tile(tm, tn, plan.n):
-                continue
             tiles = rows * ceildiv(plan.n, tn)
             waves = ceildiv(tiles, plan.max_blocks)
             # On the busiest core each wave costs one padded MAD plus two
@@ -319,15 +309,10 @@ def _plan_epilogue(
     ):
         return replace(plan, tile_m=LANES, tile_n=LANES, tile_k=full_k)
 
-    if not prologue:
-        plan = _plan_output_tiles(plan, epilogue=True)
-
-    # Paths that skip the search start with a power-of-two width. Halve
-    # it to preserve UB padding and divisibility even when M rounds to 48.
-    tile_n = plan.tile_n
-    while not _supports_dual_copy(plan.tile_m, tile_n):
-        tile_n //= 2
-    return replace(plan, tile_n=tile_n)
+    plan = replace(plan, tile_n=plan.default_epilogue_n)
+    if prologue:
+        return plan
+    return _plan_output_tiles(plan, epilogue=True)
 
 
 def _l1_input_bytes(plan: MatmulPlan, width: int) -> int:

@@ -6,10 +6,10 @@ from torch._inductor.utils import IndentedBuffer
 from torch._inductor.virtualized import V
 
 from .fusion import _pointwise_domain
-from .indexing import FLOAT_DTYPES, loop_indices, plan_access
+from .indexing import loop_indices, plan_access
 from .matmul_tiling import CUBE_BLOCK
 from .ops import TileLangOpsHandler
-from .resources import LANES
+from .resources import DMA_ALIGNMENT, LANES, UBAllocation
 
 
 class MatmulPrologue:
@@ -32,7 +32,7 @@ class MatmulPrologue:
         (self.slot,) = slots
         self.shape = tuple(map(int, template.inputs[self.slot].get_size()))
         self.staged = f"pre{self.slot}_staged"
-        self.allocations = IndentedBuffer()
+        self.allocations = []
         self.invariants = IndentedBuffer()
         self.compute = IndentedBuffer()
         self.simd = self.compute
@@ -62,18 +62,15 @@ class MatmulPrologue:
             param = self.args.bind(name, access.shape, access.dtype)
             tile = f"pre{self.slot}_{param}_ub"
             self.loads.append((param, tile, kind))
-            dtype = FLOAT_DTYPES[access.dtype]
             if dense:
                 # The FP32 computation reads up to 64 lanes even on a narrow tile.
                 extra_rows = (LANES - 1) // self.width
-                self.allocations.writeline(
-                    f'{tile} = T.alloc_shared(({self.half_rows + extra_rows}, {self.width}), "{dtype}")'
+                self.allocations.append(
+                    (tile, (self.half_rows + extra_rows, self.width), access.dtype)
                 )
                 value = self.ops.load_vector(f"{tile}[input_row, 0]", access.dtype)
             else:
-                self.allocations.writeline(
-                    f'{tile} = T.alloc_shared(({LANES},), "{dtype}")'
-                )
+                self.allocations.append((tile, (LANES,), access.dtype))
                 self.simd = self.invariants
                 value = self.ops.as_fp32(
                     self.ops.load_vector(f"{tile}[0]", access.dtype)
@@ -137,10 +134,7 @@ class MatmulPrologue:
             self.pieces = self.width // CUBE_BLOCK
             self.width = CUBE_BLOCK
         self.valid_rows = min(tile_rows, self.shape[0])
-        dtype = FLOAT_DTYPES[self.dtype]
-        self.allocations.writeline(
-            f'{self.staged} = T.alloc_shared(({self.half_rows}, {self.width}), "{dtype}")'
-        )
+        self.allocations.append((self.staged, (self.half_rows, self.width), self.dtype))
 
         producer = self.producer
         if _pointwise_domain(producer) != self.shape:
@@ -176,6 +170,14 @@ class MatmulPrologue:
                     )
                 if rows < half:
                     source.writeline(f"T.fill({tile}[{rows}:{half}, :], 0)")
+
+    def nz_scratch(self):
+        # TileLang's InsertND2NZ pass adds an NZ buffer with pitch rows+1.
+        # A single C0 can go directly to L1. Pieces reuse the same buffer.
+        if self.width * self.dtype.itemsize > DMA_ALIGNMENT:
+            yield UBAllocation(
+                f"pre{self.slot}_nz", (self.half_rows + 1) * self.width, self.dtype
+            )
 
     def emit_tile(self, source):
         l1 = "b_l1" if self.slot else "a_l1"

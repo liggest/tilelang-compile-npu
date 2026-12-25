@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from math import prod
+
 import torch
 from torch._inductor import ir
 from torch._inductor.utils import IndentedBuffer, ceildiv
@@ -11,6 +13,16 @@ from .indexing import FLOAT_DTYPES
 from .matmul_epilogue import MatmulEpilogue
 from .matmul_prologue import MatmulPrologue
 from .matmul_tiling import CUBE_BLOCK, MatmulPlan, finalize_matmul
+from .resources import DMA_ALIGNMENT, UBAllocation, UBUsage
+
+
+def _ub_tiles(plan, prologues, epilogue):
+    if plan.initialize_bias:
+        yield "ones_ub", (plan.tile_m // 2, CUBE_BLOCK), plan.dtype
+    for stage in prologues.values():
+        yield from stage.allocations
+    if epilogue:
+        yield from epilogue.allocations
 
 
 class MatmulArguments:
@@ -106,6 +118,18 @@ class MatmulKernel:
             self.args.bind(
                 template.get_name(), plan.output_shape, plan.dtype, parameter="C"
             )
+        # A K pipeline finishes before the epilogue. Only a pipeline over
+        # independent outputs can overlap multiple versions of the UB tiles.
+        versions = plan.stages if plan.k <= (plan.l1_k or plan.tile_k) else 1
+        allocations = []
+        for name, shape, dtype in _ub_tiles(plan, self.prologues, self.epilogue):
+            alignment = DMA_ALIGNMENT // dtype.itemsize
+            elements = ceildiv(prod(shape), alignment) * alignment
+            allocations.append(UBAllocation(name, elements, dtype, versions))
+        for prologue in self.prologues.values():
+            allocations.extend(prologue.nz_scratch())
+        if allocations:
+            UBUsage(tuple(allocations)).check(template.ub_capacity_bytes)
 
     def codegen(self):
         return matmul_source(
@@ -191,7 +215,7 @@ def matmul_source(
         else f"T.Kernel({blocks}) as bx"
     )
     m_tail = plan.has_m_tail
-    n_tail = plan.n > tn and plan.n % tn != 0
+    n_tail = plan.has_n_tail
     short_rows = f"[:{valid_m}, :]" if valid_m < tm else ""
     short_rhs = f"[:{valid_n}, :]" if valid_n < tn else ""
     copy_rows = "" if epilogue or full_precision else short_rows
@@ -249,7 +273,6 @@ def matmul_source(
                 # but MAD reads only the single initialized K column.
                 source.splice(f"""
                     ones_l1 = T.alloc_l1(({tm}, 16), "{dtype}")
-                    ones_ub = T.alloc_shared(({tm // 2}, 16), "{dtype}")
                     bias_l1 = T.alloc_l1(({tn}, 16), "{dtype}")
                     ones_l0 = T.alloc_l0a(({tm}, 16), "{dtype}")
                     bias_l0 = T.alloc_l0b(({tn}, 16), "{dtype}")
@@ -257,10 +280,10 @@ def matmul_source(
                 """)
             if full_precision:
                 source.writeline("T.set_hf32_mode(None)")
-            for prologue in prologues.values():
-                source.splice(prologue.allocations)
-            if epilogue:
-                source.splice(epilogue.allocations)
+            for name, shape, ub_dtype in _ub_tiles(plan, prologues, epilogue):
+                source.writeline(
+                    f'{name} = T.alloc_shared({shape}, "{FLOAT_DTYPES[ub_dtype]}")'
+                )
             # Mixed subcores need identical trip counts. A pipelined tile
             # loop must also avoid a branch around the last partial round.
             guard_tile = not (mixed or pipeline_tiles)

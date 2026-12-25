@@ -3,11 +3,11 @@
 import sympy
 import torch
 from torch._inductor import ir
-from torch._inductor.utils import IndentedBuffer
+from torch._inductor.utils import IndentedBuffer, ceildiv
 from torch._inductor.virtualized import V
 
 from .fusion import _pointwise_domain
-from .indexing import FLOAT_DTYPES, loop_indices, plan_access
+from .indexing import loop_indices, plan_access
 from .ops import PackedVector, TileLangOpsHandler
 from .resources import LANES
 
@@ -22,19 +22,19 @@ class MatmulEpilogue:
         self.index = sympy.Symbol("tilelang_index", integer=True, nonnegative=True)
         self.shape = (plan.m, plan.n)
         self.tile_n = plan.tile_n
-        self.valid_n = min(plan.n, plan.tile_n)
+        self.n_tail = plan.has_n_tail
+        self.valid_n = "valid_n" if self.n_tail else min(plan.n, plan.tile_n)
+        self.clear_residual = plan.has_m_tail or self.valid_n != self.tile_n
         self.valid_rows = min(plan.m, plan.tile_m)
         self.m_tail = plan.has_m_tail
         self.half_rows = (self.valid_rows + 1) // 2
         self.cube_rows = 2 * self.half_rows
-        # vld reads a full register even on the last row. The padding
-        # below assumes tile_n divides lanes. valid_n is constant across
-        # tiles, including the supported single padded N tile.
-        self.ub_rows = self.half_rows + LANES // self.tile_n - 1
-        self.allocations = IndentedBuffer()
-        self.allocations.writeline(
-            f'acc_ub = T.alloc_shared(({self.ub_rows}, {self.tile_n}), "float32")'
-        )
+        # Both FP32 vld and UNPK_B16 read LANES elements per segment.
+        # Keep the compact row pitch for dual_copy and pad only the end.
+        self.read_width = ceildiv(self.tile_n, LANES) * LANES
+        self.ub_rows = self.half_rows - 1 + ceildiv(self.read_width, self.tile_n)
+        self.segment_col = "segment_col" if self.tile_n > LANES else 0
+        self.allocations = [("acc_ub", (self.ub_rows, self.tile_n), torch.float32)]
         self.loads = IndentedBuffer()
         self.residuals = []
         self.compute = IndentedBuffer()
@@ -99,28 +99,24 @@ class MatmulEpilogue:
     def _load_row_bias(self, param, dtype):
         tile = f"{param}_ub"
         n = self.valid_n
-        self.allocations.writeline(
-            f'{tile} = T.alloc_shared(({LANES},), "{FLOAT_DTYPES[dtype]}")'
-        )
-        if n < LANES:
+        self.allocations.append((tile, (self.read_width,), dtype))
+        if self.n_tail:
+            self.loads.writeline(f"T.fill({tile}, 0)")
+        elif n < self.read_width:
             self.loads.writeline(f"T.fill({tile}[{n}:], 0)")
         self.loads.writeline(f"T.copy({param}[col:col + {n}], {tile}[:{n}])")
-        return self.ops.load_vector(f"{tile}[0]", dtype)
+        return self.ops.load_vector(f"{tile}[{self.segment_col}]", dtype)
 
     def _load_residual(self, param, dtype):
         tile = f"{param}_ub"
-        self.allocations.writeline(
-            f'{tile} = T.alloc_shared(({self.ub_rows}, {self.tile_n}), "{FLOAT_DTYPES[dtype]}")'
-        )
+        self.allocations.append((tile, (self.ub_rows, self.tile_n), dtype))
         self.residuals.append(param)
-        return self.ops.load_vector(f"{tile}[vector, 0]", dtype)
+        return self.ops.load_vector(f"{tile}[vector, {self.segment_col}]", dtype)
 
     def _load_row_scale(self, param, dtype):
         tile = f"{param}_ub"
         # Both Vector subcores can reuse these few scalars from the same M tile.
-        self.allocations.writeline(
-            f'{tile} = T.alloc_shared(({self.cube_rows},), "{FLOAT_DTYPES[dtype]}")'
-        )
+        self.allocations.append((tile, (self.cube_rows,), dtype))
         rows = "valid_m" if self.m_tail else self.valid_rows
         if self.m_tail:
             self.loads.writeline(f"T.fill({tile}, 0)")
@@ -144,7 +140,7 @@ class MatmulEpilogue:
                     f"T.copy({param}[{row}:{row} + {rows}, col:col + {n}], "
                     f"{tile}[:{rows}, {columns}])"
                 )
-            if not self.m_tail and rows < self.ub_rows:
+            if not self.clear_residual and rows < self.ub_rows:
                 source.writeline(f"T.fill({tile}[{rows}:, :], 0)")
 
     def addmm(self, dtype, bias, alpha, beta):
@@ -206,11 +202,9 @@ class MatmulEpilogue:
         param = self._bind_matrix(name, shape, dtype)
         tile = f"{param}_ub"
         tn = self.tile_n
-        self.allocations.writeline(
-            f'{tile} = T.alloc_shared(({self.half_rows}, {tn}), "{FLOAT_DTYPES[dtype]}")'
-        )
+        self.allocations.append((tile, (self.half_rows, tn), dtype))
         self.compute.writeline(
-            self.ops.render_vector_store(f"{tile}[vector, 0]", value)
+            self.ops.render_vector_store(f"{tile}[vector, {self.segment_col}]", value)
         )
         columns = ":" if self.valid_n == tn else f":{self.valid_n}"
         output_bytes = self.shape[0] * self.shape[1] * dtype.itemsize
@@ -246,9 +240,10 @@ class MatmulEpilogue:
                 f"valid_rows = T.min({self.half_rows}, {self.shape[0]} - out_row)"
             )
         if self.residuals:
-            if self.m_tail:
+            if self.clear_residual:
                 for param in self.residuals:
                     source.writeline(f"T.fill({param}_ub, 0)")
+            if self.m_tail:
                 source.writeline("if valid_rows > 0:")
                 with source.indent():
                     self._emit_residual_loads(source, "out_row", "valid_rows")
@@ -265,15 +260,11 @@ class MatmulEpilogue:
                     self._emit_residual_loads(
                         source, "residual_row", self.valid_rows - self.half_rows
                     )
-        source.splice(f"""
-            with T.SimdVF():
-                acc_flat = T.reshape(acc_ub, ({self.ub_rows * tn},))
-                for vector in T.serial({self.half_rows}):
-                    offset = vector * {tn}
-                    mask = T.simd.update_mask({self.valid_n}, 32)
-        """)
-        with source.indent(2):
-            source.splice(self.compute)
+        source.writeline("")
+        source.writeline("with T.SimdVF():")
+        with source.indent():
+            source.writeline(f"acc_flat = T.reshape(acc_ub, ({self.ub_rows * tn},))")
+            self._emit_segments(source)
         if self.m_tail:
             source.writeline("if valid_rows > 0:")
             with source.indent():
@@ -293,3 +284,32 @@ class MatmulEpilogue:
                     source.writeline(f"out_row = row + {subcore * self.half_rows}")
                     source.writeline(f"valid_rows = {rows}")
                     source.splice(self.stores)
+
+    def _emit_segments(self, source):
+        width = self.valid_n
+        offset = f"vector * {self.tile_n}"
+        if self.tile_n <= LANES:
+            self._emit_rows(source, offset, width)
+            return
+        # Each iteration defines fresh registers and its own mask.
+        # A short last tile never enters an empty segment.
+        segments = (
+            f"({width} + {LANES - 1}) // {LANES}"
+            if self.n_tail
+            else ceildiv(width, LANES)
+        )
+        source.writeline(f"for segment in T.serial({segments}):")
+        with source.indent():
+            source.writeline(f"segment_col = segment * {LANES}")
+            self._emit_rows(
+                source,
+                offset + " + segment_col",
+                f"T.min({LANES}, {width} - segment_col)",
+            )
+
+    def _emit_rows(self, source, offset, width):
+        source.writeline(f"for vector in T.serial({self.half_rows}):")
+        with source.indent():
+            source.writeline(f"offset = {offset}")
+            source.writeline(f"mask = T.simd.update_mask({width}, 32)")
+            source.splice(self.compute)

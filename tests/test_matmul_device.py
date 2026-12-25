@@ -1,5 +1,6 @@
 """End-to-end Cube matrix multiply on the caller's current NPU stream."""
 
+from dataclasses import replace
 from unittest.mock import patch
 
 import pytest
@@ -391,6 +392,100 @@ def test_output_tile_boundaries(target, op, m, n, k, dtype):
     assert "T.gemm(" in source
     assert ("T.dual_copy(acc" in source) == (op in ("residual", "addmm"))
     torch.testing.assert_close(result.cpu(), fn(*args), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+@pytest.mark.parametrize(
+    "m,n,dtype",
+    [
+        (50, 1344, torch.float32),
+        (50, 3072, torch.float32),
+        (50, 3072, torch.float16),
+        (68, 768, torch.float32),
+        (129, 768, torch.float32),
+        (65, 640, torch.bfloat16),
+        (97, 688, torch.float32),
+    ],
+)
+def test_epilogue_output_guards(m, n, dtype, target):
+    check_epilogue_output_guards(m, n, dtype, target)
+
+
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+@pytest.mark.parametrize(
+    "m,n,tm,tn,dtype,ordinary_rhs",
+    [
+        (65, 96, 64, 64, torch.float32, True),  # 64 + 32 columns, one final row.
+        (96, 192, 96, 96, torch.float16, False),
+        (112, 160, 112, 112, torch.float16, False),
+        (128, 256, 128, 128, torch.float16, False),
+        (50, 3072, 64, 112, torch.float16, False),
+        (50, 3072, 64, 112, torch.bfloat16, False),
+        (65, 144, 64, 128, torch.float32, False),
+        (64, 3072, 64, 112, torch.float16, False),
+    ],
+)
+def test_forced_epilogue_output_guards(
+    m, n, tm, tn, dtype, ordinary_rhs, target, monkeypatch
+):
+    from tilelang_compile_npu.codegen import matmul_tiling
+
+    # Exercise the transfer independently of the device's automatic tiling.
+    def force_tile(plan, **kwargs):
+        return replace(plan, tile_m=tm, tile_n=tn, tile_k=64)
+
+    monkeypatch.setattr(matmul_tiling, "_plan_output_tiles", force_tile)
+    source = check_epilogue_output_guards(
+        m, n, dtype, target, ordinary_rhs=ordinary_rhs
+    )
+    assert f"T.alloc_l0c(({tm}, {tn})," in source
+    assert f"T.alloc_l0a(({tm}, 64)," in source
+    if ordinary_rhs:
+        assert "b_l1[:valid_n, :], transpose=True" in source
+
+
+def check_epilogue_output_guards(m, n, dtype, target, *, ordinary_rhs=False):
+    from test_matmul_epilogue import scaled_inputs, scaled_outputs, wrapper_kernels
+
+    def ordinary(a, b, bias, residual, scale):
+        return scaled_outputs(a, b.T, bias, residual, scale)
+
+    cpu_args = scaled_inputs(m, n, dtype)
+    if ordinary_rhs:
+        a, weight, *rest = cpu_args
+        cpu_args = (a, weight.T.contiguous(), *rest)
+    fn = ordinary if ordinary_rhs else scaled_outputs
+    args = tuple(x.npu() for x in cpu_args)
+    expected = fn(*args)
+    guards = []
+    compile_kernel = compiler.compile_kernel
+
+    def observe(source, *compile_args, **options):
+        kernel = compile_kernel(source, *compile_args, **options)
+
+        def launch(*buffers):
+            guarded = list(buffers)
+            for i, buf in enumerate(buffers):
+                if any(buf.data_ptr() == x.data_ptr() for x in args):
+                    continue
+                storage = buf.new_full((buf.numel() + 128,), float("nan"))
+                guarded[i] = storage[64:-64].view_as(buf)
+                guards.append((storage, buf))
+            kernel(*guarded)
+            for storage, buf in guards:
+                buf.copy_(storage[64:-64].view_as(buf))
+
+        return launch
+
+    with patch.object(compiler, "compile_kernel", side_effect=observe):
+        actual, (wrapper,) = run_and_get_code(compile_mm(fn, target), *args)
+    (source,) = wrapper_kernels(wrapper).values()
+    assert "T.dual_copy(acc" in source
+    assert source.count("l2_cache_ctrl=") == len(guards) == 2
+    for storage, _ in guards:
+        assert storage[:64].isnan().all() and storage[-64:].isnan().all()
+    torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+    return source
 
 
 def test_compiled_mm_uses_native_fallback_for_offset(tmp_path):

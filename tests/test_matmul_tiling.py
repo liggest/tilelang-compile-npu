@@ -4,7 +4,6 @@ import pytest
 import torch
 
 from tilelang_compile_npu.codegen.matmul_tiling import (
-    _supports_vector_tile,
     finalize_matmul,
     plan_matmul,
 )
@@ -95,11 +94,13 @@ def test_fp32_prologue_requires_enough_rows_per_operand():
     assert not initial.supports_prologue(1)
 
 
-def test_vector_tile_requires_both_compatible_copy_and_static_row_width():
-    assert _supports_vector_tile(64, 64, 128)
-    assert not _supports_vector_tile(48, 64, 128)  # PTO source stride
-    assert not _supports_vector_tile(64, 48, 96)  # Last UB row needs padding
-    assert not _supports_vector_tile(64, 64, 96)  # Second tile needs a shorter mask
+@pytest.mark.parametrize("cores", [28, 32, 36])
+@pytest.mark.parametrize("m,n", [(50, 768), (50, 1344), (129, 768), (50, 3072)])
+def test_epilogue_keeps_cube_tiles(m, n, cores):
+    initial = initial_plan(m, n, 768, cores=cores, transpose_rhs=True)
+    cube = finalize_matmul(initial)
+    assert finalize_matmul(initial, epilogue=True) == cube
+    assert initial.stages is None
 
 
 def test_single_padded_n_tile_keeps_static_valid_width():
@@ -107,9 +108,7 @@ def test_single_padded_n_tile_keeps_static_valid_width():
     assert plan.tiles_n == 1 and plan.tile_n == 32
 
 
-def test_pto_dual_copy_guard_applies_when_tile_search_is_skipped():
-    # A small K skips the search. A full N tile can split into two, but a
-    # padded one cannot shrink without introducing a variable-width tail.
+def test_small_k_preserves_default_width_and_single_padded_tile_fallback():
     full = initial_plan(16, 32, 64)
     assert full.tile_n == 32
     assert finalize_matmul(full, epilogue=True).tile_n == 16
