@@ -5,6 +5,7 @@ import subprocess
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+import torch
 
 from tilelang_compile_npu import pto_patches
 from tilelang_compile_npu.compiler import compile_kernel
@@ -12,6 +13,84 @@ from tilelang_compile_npu.compiler import compile_kernel
 KEY = "tilelang_callback_ascend_postproc"
 SOURCE = 'def main(x):\n    return T.reinterpret(x, "int64x32")\n'
 ASSERT_SOURCE = "def main(x):\n    T.device_assert(x, no_stack_info=True)\n"
+
+
+def test_l0c_patch_only_matches_compact_m_splits():
+    from tilelang import tvm
+    from tvm import tirx
+
+    op = tvm.ir.Op.get("tl.ascend_copy_matrix_cc_to_ub")
+    args = [tirx.IntImm("int32", 0)] * 26
+    for index, value in {3: 112, 4: 50, 5: 112, 6: 64, 7: 1, 14: 1}.items():
+        args[index] = tirx.IntImm("int32", value)
+    call = tirx.Call("void", op, args)
+    fixed = pto_patches._fix_l0c_m_split(call)
+    assert isinstance(fixed.args[6], tirx.Mul)
+    assert int(tvm.arith.Analyzer().simplify(fixed.args[6])) == 64
+    assert all(fixed.args[i].same_as(arg) for i, arg in enumerate(args) if i != 6)
+    assert pto_patches._fix_l0c_m_split(fixed) is None
+    for index, value in [(7, 2), (7, 0), (14, 0), (6, 48), (5, 96), (4, 49)]:
+        changed = args.copy()
+        changed[index] = tirx.IntImm("int32", value)
+        assert pto_patches._fix_l0c_m_split(tirx.Call("void", op, changed)) is None
+
+
+def test_l0c_build_hooks_restore_after_error(monkeypatch):
+    import tilelang
+    import tvm_ffi
+
+    keys = ("target.build.tilelang_pto", "target.build.tilelang_pto_without_compile")
+    before = [tvm_ffi.get_global_func(key) for key in keys]
+    source = "T.dual_copy(acc[:50, :], acc_ub[:25, :])"
+    for version, target, expected in [
+        ("0.1.16", "ascend", False),
+        ("0.1.16", "pto", True),
+        ("0.1.17", "pto", False),
+    ]:
+        monkeypatch.setattr(tilelang, "__version__", version)
+        with pytest.raises(RuntimeError, match="build failure"):
+            with pto_patches.for_compile(
+                source, target=target, execution_backend="tvm_ffi"
+            ):
+                for key, orig in zip(keys, before, strict=True):
+                    assert (tvm_ffi.get_global_func(key) != orig) == expected
+                raise RuntimeError("build failure")
+        assert [tvm_ffi.get_global_func(key) for key in keys] == before
+
+
+@pytest.mark.npu
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+@pytest.mark.parametrize("m,n", [(64, 48), (64, 64), (48, 64), (64, 112)])
+def test_compact_l0c_m_split(target, m, n):
+    # Isolate the handoff from the matmul planner and SIMD epilogue.
+    source = f"""
+import tilelang.ascend.language as T
+
+@T.prim_func
+def main(A: T.Tensor(({m}, 64), "float32"), B: T.Tensor(({n}, 64), "float32"),
+         C: T.Tensor(({m}, {n}), "float32")):
+    with T.MixedKernel(1) as (bx, sid):
+        a1 = T.alloc_l1(({m}, 64), "float32")
+        b1 = T.alloc_l1(({n}, 64), "float32")
+        a0 = T.alloc_l0a(({m}, 64), "float32")
+        b0 = T.alloc_l0b(({n}, 64), "float32")
+        acc = T.alloc_l0c(({m}, {n}), "float32")
+        ub = T.alloc_shared(({m // 2}, {n}), "float32")
+        T.set_hf32_mode(None)
+        T.copy(A, a1)
+        T.copy(B, b1)
+        T.copy(a1, a0)
+        T.copy(b1, b0)
+        T.gemm(a0, b0, acc, transpose_B=True, clear_accum=True)
+        T.dual_copy(acc, ub)
+        T.copy(ub, C[sid * {m // 2}:(sid + 1) * {m // 2}, :])
+"""
+    kernel = compile_kernel(source, target=target)
+    rng = torch.Generator().manual_seed(73)
+    a, b = [torch.randint(-4, 5, (rows, 64), generator=rng).float() for rows in (m, n)]
+    c = torch.full((m, n), float("nan"), device="npu")
+    kernel(a.npu(), b.npu(), c)
+    torch.testing.assert_close(c.cpu(), a @ b.T, rtol=0, atol=0)
 
 
 @pytest.mark.parametrize(
