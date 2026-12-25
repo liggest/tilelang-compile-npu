@@ -14,7 +14,7 @@ from torch.utils._ordered_set import OrderedSet
 
 from ..codegen.indexing import FLOAT_DTYPES
 from ..codegen.matmul_tiling import plan_matmul
-from ..codegen.resources import vector_ub_capacity
+from ..codegen.resources import cube_capacity, vector_ub_capacity
 
 _FLOAT32_EPS = torch.finfo(torch.float32).eps
 
@@ -61,8 +61,9 @@ class TileLangMatmulBuffer(ir.TemplateBuffer):
             make_kernel_render=None,
             allowed_prologue_inps=prologue_inputs or None,
         )
-        self.plan = plan
         self.soc = getattr(properties, "name", "")
+        # Fusion probes and final emission share the same device limits.
+        self.plan = replace(plan, cube=cube_capacity(self.soc))
         self.l2_bytes = getattr(properties, "L2_cache_size", 0) or 0
         self.addmm_scales = addmm_scales
         if not prologue_inputs:

@@ -1,5 +1,7 @@
 """Cube buffering across output tiles or successive steps of a reduction."""
 
+from unittest.mock import patch
+
 import pytest
 import torch
 from test_bmm import gram
@@ -9,6 +11,26 @@ from torch._inductor.codecache import PyCodeCache
 
 from tilelang_compile_npu.codegen.matmul import matmul_source
 from tilelang_compile_npu.codegen.matmul_tiling import finalize_matmul, plan_matmul
+from tilelang_compile_npu.codegen.resources import CubeCapacity
+
+
+def test_fusion_and_emission_share_target_cube_capacity(offline_codegen):
+    def graph(a, b):
+        return (a @ b).relu()
+
+    args = (torch.empty(512, 32), torch.empty(32, 512))
+    capacity = CubeCapacity(l0c_bytes=32 * 32 * 4)
+    sources = []
+    for target in ("ascend", "pto"):
+        with patch(
+            "tilelang_compile_npu.lowering.matmul.cube_capacity", return_value=capacity
+        ) as query:
+            (source,) = wrapper_kernels(offline_codegen(graph, args, target)).values()
+        query.assert_called_once_with("Ascend950DT")
+        assert "T.dual_copy(acc" in source
+        assert "T.Pipelined(" not in source
+        sources.append(source)
+    assert sources[0] == sources[1]
 
 
 @pytest.mark.parametrize("op", ["mm", "addmm", "bmm"])

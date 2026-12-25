@@ -7,9 +7,8 @@ from torch._inductor.virtualized import V
 
 from .fusion import _pointwise_domain
 from .indexing import FLOAT_DTYPES, loop_indices, plan_access
-from .matmul_tiling import CUBE_BLOCK
 from .ops import TileLangOpsHandler
-from .resources import DMA_ALIGNMENT, LANES, UBAllocation
+from .resources import CUBE_BLOCK, DMA_ALIGNMENT, LANES, UBAllocation
 
 
 class MatmulPrologue:

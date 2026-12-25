@@ -1,4 +1,4 @@
-"""Per-core UB requirements and SIMD register pressure on Ascend Vector cores."""
+"""Per-core memory capacities and SIMD register pressure on Ascend."""
 
 from dataclasses import dataclass
 from itertools import accumulate
@@ -6,12 +6,44 @@ from itertools import accumulate
 import cann_cann
 import torch
 
+CUBE_BLOCK = 16  # Rows or columns in a Cube fractal.
 LANES = 64  # One 256-byte SIMD register in FP32.
 DMA_ALIGNMENT = 32  # Bytes.
 # Ascend 950 register counts guide unrolling. Exceeding them can cause
 # spilling, but does not imply any particular VF stack size or a compile error.
 VECTOR_REGISTERS = 32
 MASK_REGISTERS = 8
+
+
+@dataclass(frozen=True)
+class CubeCapacity:
+    """Per-core bytes, with Ascend 950 defaults for offline planning."""
+
+    l0a_bytes: int = 64 * 1024
+    l0b_bytes: int = 64 * 1024
+    l0c_bytes: int = 256 * 1024
+    l1_bytes: int = 512 * 1024
+
+
+def cube_capacity(soc: str) -> CubeCapacity:
+    """Read all four byte counts from the same target platform file."""
+    defaults = CubeCapacity()
+    if not soc:
+        return defaults
+    try:
+        spec = cann_cann.platform_config(npu_name=soc).ai_core_spec
+    except (cann_cann.CannCannError, OSError, ValueError):
+        return defaults
+
+    def size(value: int | None, default: int) -> int:
+        return value if value is not None and value > 0 else default
+
+    return CubeCapacity(
+        l0a_bytes=size(spec.l0_a_size, defaults.l0a_bytes),
+        l0b_bytes=size(spec.l0_b_size, defaults.l0b_bytes),
+        l0c_bytes=size(spec.l0_c_size, defaults.l0c_bytes),
+        l1_bytes=size(spec.l1_size, defaults.l1_bytes),
+    )
 
 
 def vector_ub_capacity(soc: str) -> int | None:

@@ -10,13 +10,8 @@ import torch
 from torch._inductor.utils import ceildiv
 
 from .indexing import FLOAT_DTYPES
-from .resources import LANES
+from .resources import CUBE_BLOCK, LANES, CubeCapacity
 
-# Ascend 950 per-core capacities. Each operand has a separate L0 buffer.
-L0_OPERAND_BYTES = 64 * 1024
-L0C_BYTES = 256 * 1024
-L1_BYTES = 512 * 1024
-CUBE_BLOCK = 16
 PROLOGUE_TILE = 32
 
 
@@ -39,6 +34,7 @@ class MatmulPlan:
     initialize_bias: bool = False  # Seed FP32 L0C before the first K step.
     stages: int | None = None  # Set by finalize_matmul together with the actual K step.
     l1_k: int | None = None  # Optional GM-to-L1 step spanning multiple MADs.
+    cube: CubeCapacity = CubeCapacity()
 
     @property
     def tiles_m(self) -> int:
@@ -90,6 +86,13 @@ class MatmulPlan:
     def bias_k(self) -> int:
         """K storage for the single-column MAD that seeds L0C with row bias."""
         return CUBE_BLOCK if self.initialize_bias else 0
+
+    @property
+    def l0_k_capacity(self) -> int:
+        """Total K elements available for rotating operands on both sides."""
+        a = self.cube.l0a_bytes // self.tile_m
+        b = self.cube.l0b_bytes // self.tile_n
+        return min(a, b) // self.dtype.itemsize - self.bias_k
 
     @property
     def supports_epilogue(self) -> bool:
@@ -270,8 +273,9 @@ def _plan_output_tiles(plan: MatmulPlan, *, epilogue: bool) -> MatmulPlan:
     # Both rotating K buffers and the optional bias seed must fit in
     # each of L0A and L0B, just as in _cube_stage_limit.
     # Limit Vector handoffs to at most 32 rows per subcore.
-    width = L0_OPERAND_BYTES // ((2 * tk + plan.bias_k) * plan.dtype.itemsize)
-    max_m = min(width, 64 if fp32 or epilogue else 128)
+    row_bytes = (2 * tk + plan.bias_k) * plan.dtype.itemsize
+    max_n = plan.cube.l0b_bytes // row_bytes
+    max_m = min(plan.cube.l0a_bytes // row_bytes, 64 if fp32 or epilogue else 128)
     max_m = min(max_m, ceildiv(plan.m, CUBE_BLOCK) * CUBE_BLOCK)
     steps = ceildiv(plan.k, tk)
     # Only charge for introducing clipping when a uniform grid is possible.
@@ -280,7 +284,11 @@ def _plan_output_tiles(plan: MatmulPlan, *, epilogue: bool) -> MatmulPlan:
     best = None
     for tm in range(CUBE_BLOCK, max_m + 1, CUBE_BLOCK):
         rows = (plan.batch or 1) * ceildiv(plan.m, tm)
-        for tn in range(CUBE_BLOCK, width + 1, CUBE_BLOCK):
+        for tn in range(CUBE_BLOCK, max_n + 1, CUBE_BLOCK):
+            if (tm + tn) * row_bytes > plan.cube.l1_bytes:
+                break
+            if tm * tn * torch.float32.itemsize > plan.cube.l0c_bytes:
+                break
             tiles = rows * ceildiv(plan.n, tn)
             waves = ceildiv(tiles, plan.max_blocks)
             # On the busiest core each wave costs one padded MAD plus two
@@ -300,8 +308,8 @@ def _plan_output_tiles(plan: MatmulPlan, *, epilogue: bool) -> MatmulPlan:
             score = cost, waves, tails, -tm
             if best is None or score < best[0]:
                 best = score, tm, tn
-    # The aligned 16x16 candidate is legal for every admitted layout.
-    assert best is not None
+    if best is None:
+        return plan
     _, tm, tn = best
     return replace(plan, tile_m=tm, tile_n=tn, tile_k=tk)
 
@@ -366,13 +374,18 @@ def _plan_prologue(
 def _plan_epilogue(plan: MatmulPlan, *, row_bias_addmm: bool) -> MatmulPlan:
     # BF16 row bias can consume the entire K in one MAD, with no need
     # for double buffering when every Cube core gets its own output tile.
-    full_k = L0_OPERAND_BYTES // (LANES * torch.bfloat16.itemsize)
+    full_k = min(plan.cube.l0a_bytes, plan.cube.l0b_bytes) // (
+        LANES * torch.bfloat16.itemsize
+    )
     if (
         row_bias_addmm
         and not plan.initialize_bias
         and plan.dtype == torch.bfloat16
         and not plan.rhs_transposed
         and plan.k == full_k
+        and full_k % CUBE_BLOCK == 0
+        and 2 * LANES * full_k * plan.dtype.itemsize <= plan.cube.l1_bytes
+        and LANES * LANES * torch.float32.itemsize <= plan.cube.l0c_bytes
         and plan.m % LANES == 0
         and plan.n % LANES == 0
         and (plan.m // LANES) * (plan.n // LANES) >= plan.max_blocks
@@ -392,18 +405,23 @@ def _cube_stage_limit(plan: MatmulPlan, tk: int, l1_k: int) -> int:
     # Each L1 load consumes an MTE2-to-MTE1 event. Even a shared load
     # feeds two separate L0 operands, each sized for just one MAD.
     inputs = 1 if plan.shared_l1 else 2
-    width = max(plan.tile_m, plan.tile_n) * plan.dtype.itemsize
     # A bias load outside the K pipeline needs its own MTE2/MTE1 event.
     # For a single K step it is scheduled inside the same output-tile loop.
     bias_event = int(plan.initialize_bias and plan.k > l1_k)
     # The K=1 initialization has its own aligned ones and bias tiles even
     # when the two main operands share an L1 allocation.
     bias_bytes = (plan.tile_m + plan.tile_n) * plan.bias_k * plan.dtype.itemsize
-    return min(
+    limit = min(
         (8 - bias_event) // inputs,
-        (L1_BYTES - bias_bytes) // _l1_input_bytes(plan, l1_k),
-        (L0_OPERAND_BYTES - width * plan.bias_k) // (width * tk),
+        (plan.cube.l1_bytes - bias_bytes) // _l1_input_bytes(plan, l1_k),
+        plan.l0_k_capacity // tk,
     )
+    # Only a pipeline across independent outputs rotates the accumulator.
+    acc_bytes = plan.tile_m * plan.tile_n * torch.float32.itemsize
+    accumulators = plan.cube.l0c_bytes // acc_bytes
+    if plan.k <= l1_k:
+        return min(limit, accumulators)
+    return limit if accumulators else 0
 
 
 def _projection_pipeline(
@@ -455,9 +473,8 @@ def _plan_cube_pipeline(plan: MatmulPlan, *, epilogue: bool) -> MatmulPlan:
     # Shorten full Cube tiles if necessary to fit two copies in L0A/L0B.
     # Keep the wide single-MAD addmm tile and partial K tiles intact.
     if not epilogue and plan.k >= tk:
-        width = max(plan.tile_m, plan.tile_n)
-        limit = L0_OPERAND_BYTES // (2 * width * plan.dtype.itemsize)
-        tk = min(tk, limit // CUBE_BLOCK * CUBE_BLOCK)
+        limit = plan.l0_k_capacity // 2
+        tk = min(tk, max(1, limit // CUBE_BLOCK) * CUBE_BLOCK)
 
     # Overlap K steps or independent outputs, never both. A partial Vector
     # store can branch on the subcore, so keep it out of the pipelined loop.
@@ -478,10 +495,6 @@ def _plan_cube_pipeline(plan: MatmulPlan, *, epilogue: bool) -> MatmulPlan:
         if projection is not None:
             return projection
 
-    stages = min(stages, _cube_stage_limit(plan, tk, tk))
-    if steps == 1:
-        acc_bytes = plan.tile_m * plan.tile_n * torch.float32.itemsize
-        stages = min(stages, L0C_BYTES // acc_bytes)
     return replace(plan, tile_k=tk, stages=stages)
 
 
@@ -504,11 +517,15 @@ def finalize_matmul(
     if prologue_slots:
         if not all(plan.supports_prologue(slot) for slot in prologue_slots):
             raise NotImplementedError("TileLang unsupported matmul prologue tile")
-        return _plan_prologue(plan, prologue_slots, epilogue=epilogue)
-
-    if epilogue:
-        plan = _plan_epilogue(plan, row_bias_addmm=row_bias_addmm)
+        plan = _plan_prologue(plan, prologue_slots, epilogue=epilogue)
     else:
-        plan = _plan_output_tiles(plan, epilogue=False)
+        if epilogue:
+            plan = _plan_epilogue(plan, row_bias_addmm=row_bias_addmm)
+        else:
+            plan = _plan_output_tiles(plan, epilogue=False)
+        plan = _plan_cube_pipeline(plan, epilogue=epilogue)
 
-    return _plan_cube_pipeline(plan, epilogue=epilogue)
+    limit = _cube_stage_limit(plan, plan.tile_k, plan.l1_k or plan.tile_k)
+    if limit < 1:
+        raise NotImplementedError("TileLang matmul tile exceeds Cube memory capacity")
+    return replace(plan, stages=limit) if plan.stages > limit else plan

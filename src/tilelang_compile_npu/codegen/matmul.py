@@ -12,8 +12,8 @@ from torch._inductor.virtualized import V
 from .indexing import FLOAT_DTYPES
 from .matmul_epilogue import MatmulEpilogue
 from .matmul_prologue import MatmulPrologue
-from .matmul_tiling import CUBE_BLOCK, MatmulPlan, finalize_matmul
-from .resources import DMA_ALIGNMENT, UBAllocation, UBUsage
+from .matmul_tiling import MatmulPlan, finalize_matmul
+from .resources import CUBE_BLOCK, DMA_ALIGNMENT, UBAllocation, UBUsage
 
 
 def _peel_k_tail(plan: MatmulPlan, prologues) -> bool:
@@ -342,10 +342,10 @@ def matmul_source(
                 # with ones[M,1] @ bias[1,N]. Storage is aligned to a Cube block,
                 # but MAD reads only the single initialized K column.
                 source.splice(f"""
-                    ones_l1 = T.alloc_l1(({tm}, 16), "{dtype}")
-                    bias_l1 = T.alloc_l1(({tn}, 16), "{dtype}")
-                    ones_l0 = T.alloc_l0a(({tm}, 16), "{dtype}")
-                    bias_l0 = T.alloc_l0b(({tn}, 16), "{dtype}")
+                    ones_l1 = T.alloc_l1(({tm}, {plan.bias_k}), "{dtype}")
+                    bias_l1 = T.alloc_l1(({tn}, {plan.bias_k}), "{dtype}")
+                    ones_l0 = T.alloc_l0a(({tm}, {plan.bias_k}), "{dtype}")
+                    bias_l0 = T.alloc_l0b(({tn}, {plan.bias_k}), "{dtype}")
                     bias_gm = T.reshape(bias, (1, {plan.n}))
                 """)
             if full_precision:

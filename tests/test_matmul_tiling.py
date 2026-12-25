@@ -1,7 +1,10 @@
 """Static matmul planning before and after fusion, without an NPU."""
 
 from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import patch
 
+import cann_cann
 import pytest
 import torch
 
@@ -9,6 +12,7 @@ from tilelang_compile_npu.codegen.matmul_tiling import (
     finalize_matmul,
     plan_matmul,
 )
+from tilelang_compile_npu.codegen.resources import CubeCapacity, cube_capacity
 
 
 def initial_plan(m, n, k, *, cores=28, transpose_rhs=False, dtype=torch.float32):
@@ -22,6 +26,55 @@ def initial_plan(m, n, k, *, cores=28, transpose_rhs=False, dtype=torch.float32)
     )
     assert plan is not None
     return plan
+
+
+def test_cube_capacity_uses_only_the_target_soc():
+    with patch.object(cann_cann, "platform_config") as query:
+        assert cube_capacity("") == CubeCapacity()
+        query.assert_not_called()
+        query.return_value.ai_core_spec = SimpleNamespace(
+            l0_a_size=32768, l0_b_size=65536, l0_c_size=131072, l1_size=1048576
+        )
+        assert cube_capacity("target") == CubeCapacity(32768, 65536, 131072, 1048576)
+        query.assert_called_once_with(npu_name="target")
+
+
+def test_cube_capacity_keeps_available_limits_when_others_are_missing():
+    with patch.object(cann_cann, "platform_config") as query:
+        query.return_value.ai_core_spec = SimpleNamespace(
+            l0_a_size=None, l0_b_size=-1, l0_c_size=131072, l1_size=0
+        )
+        assert cube_capacity("partial") == CubeCapacity(l0c_bytes=131072)
+        query.side_effect = cann_cann.PlatformConfigNotFoundError()
+        assert cube_capacity("unknown") == CubeCapacity()
+
+
+@pytest.mark.parametrize("a,b,tk", [(32768, 65536, 128), (65536, 32768, 64)])
+def test_l0_capacity_follows_each_operand(a, b, tk):
+    initial = initial_plan(32, 64, 1024)
+    cube = CubeCapacity(l0a_bytes=a, l0b_bytes=b)
+    plan = finalize_matmul(replace(initial, cube=cube))
+    assert (plan.tile_k, plan.stages) == (tk, 2)
+
+
+def test_l0c_rotates_for_outputs_but_not_k_steps():
+    cube = CubeCapacity(l0c_bytes=32 * 64 * 4)
+    outputs = initial_plan(512, 512, 32)
+    assert finalize_matmul(outputs).stages == 2
+    assert finalize_matmul(replace(outputs, cube=cube)).stages == 1
+    reduction = initial_plan(32, 64, 1024)
+    assert finalize_matmul(replace(reduction, cube=cube)).stages == 2
+    with pytest.raises(NotImplementedError, match="Cube memory"):
+        finalize_matmul(replace(reduction, cube=CubeCapacity(l0c_bytes=8191)))
+
+
+def test_fused_output_search_respects_l1_and_accumulator_capacity():
+    initial = initial_plan(128, 3072, 1024, dtype=torch.bfloat16)
+    for cube in (CubeCapacity(l1_bytes=65536), CubeCapacity(l0c_bytes=16384)):
+        plan = finalize_matmul(replace(initial, cube=cube), epilogue=True)
+        inputs = (plan.tile_m + plan.tile_n) * plan.tile_k * plan.dtype.itemsize
+        assert inputs * plan.stages <= cube.l1_bytes
+        assert plan.tile_m * plan.tile_n * 4 <= cube.l0c_bytes
 
 
 @pytest.mark.parametrize(
