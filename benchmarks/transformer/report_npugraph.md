@@ -1,6 +1,8 @@
 # NPU benchmark — transformer · ACLGraph
 
-Device 0 · Ascend950PR_957b · `aa9117f` · 2026-12-24
+FP32 · Device 6 (visible as 0) · Ascend950PR_957b · `644e8cb` with short-M copy and UB budget fixes · 2026-12-25
+
+BF16 · Device 0 · Ascend950PR_957b · `644e8cb` with short-M copy, UB budget and BF16 projection scheduling fixes · 2026-12-25
 
 torch 2.14.0+cpu · torch-npu 2.14.0 · triton-ascend 3.6.0.post2 · tilelang 0.1.16 · ptoas 0.76 · cann-cann 0.2.1 · CANN 9.2.0
 
@@ -14,23 +16,23 @@ Standalone `npugraph_ex` uses `sync=True` for native attention without dropout.
 
 | Case | Backend | End-to-end median (µs) | E2E speedup | Kernel sum (µs) | Kernel speedup | Host median (µs) | Replays/call |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
-| transformer/clip-vit-b32 | torch.compile / eager | 223.640 | 1.00× | 105.971 | 1.00× | 155.088 | 0 |
-| transformer/clip-vit-b32 | torch.compile / npugraph_ex | 249.294 | 0.90× | 99.759 | 1.06× | 90.486 | 1 |
+| transformer/clip-vit-b32 | torch.compile / eager | 192.935 | 1.00× | 105.793 | 1.00× | 120.100 | 0 |
+| transformer/clip-vit-b32 | torch.compile / npugraph_ex | 254.897 | 0.76× | 99.291 | 1.07× | 91.627 | 1 |
 | transformer/clip-vit-b32 | Inductor / Triton-Ascend + ACLGraph | error | — | — | — | — | — |
-| transformer/clip-vit-b32 | Inductor / TileLang / Ascend + ACLGraph | 245.012 | 0.91× | 76.622 | 1.38× | 101.207 | 1 |
-| transformer/clip-vit-b32 | Inductor / TileLang / PTO + ACLGraph | 246.595 | 0.91× | 76.523 | 1.38× | 104.291 | 1 |
-| transformer/qwen3-0_6b-prefill | torch.compile / eager | 452.443 | 1.00× | 333.146 | 1.00× | 258.277 | 0 |
-| transformer/qwen3-0_6b-prefill | torch.compile / npugraph_ex | 484.788 | 0.93× | 330.914 | 1.01× | 175.028 | 1 |
+| transformer/clip-vit-b32 | Inductor / TileLang / Ascend + ACLGraph | 221.953 | 0.87× | 71.289 | 1.48× | 81.733 | 1 |
+| transformer/clip-vit-b32 | Inductor / TileLang / PTO + ACLGraph | 217.677 | 0.89× | 73.251 | 1.44× | 77.802 | 1 |
+| transformer/qwen3-0_6b-prefill | torch.compile / eager | 486.295 | 1.00× | 327.617 | 1.00× | 249.815 | 0 |
+| transformer/qwen3-0_6b-prefill | torch.compile / npugraph_ex | 444.738 | 1.09× | 322.968 | 1.01× | 140.185 | 1 |
 | transformer/qwen3-0_6b-prefill | Inductor / Triton-Ascend + ACLGraph | error | — | — | — | — | — |
-| transformer/qwen3-0_6b-prefill | Inductor / TileLang / Ascend + ACLGraph | 385.674 | 1.17× | 260.339 | 1.28× | 129.594 | 1 |
-| transformer/qwen3-0_6b-prefill | Inductor / TileLang / PTO + ACLGraph | 402.063 | 1.13× | 256.665 | 1.30× | 153.215 | 1 |
-| transformer/qwen3-0_6b-prefill-bf16 | torch.compile / eager | 369.895 | 1.00× | 181.293 | 1.00× | 316.606 | 0 |
-| transformer/qwen3-0_6b-prefill-bf16 | torch.compile / npugraph_ex | 321.512 | 1.15× | 170.244 | 1.06× | 162.594 | 1 |
+| transformer/qwen3-0_6b-prefill | Inductor / TileLang / Ascend + ACLGraph | 383.591 | 1.27× | 251.542 | 1.30× | 140.771 | 1 |
+| transformer/qwen3-0_6b-prefill | Inductor / TileLang / PTO + ACLGraph | 376.120 | 1.29× | 244.986 | 1.34× | 139.359 | 1 |
+| transformer/qwen3-0_6b-prefill-bf16 | torch.compile / eager | 269.314 | 1.00× | 181.585 | 1.00× | 210.260 | 0 |
+| transformer/qwen3-0_6b-prefill-bf16 | torch.compile / npugraph_ex | 325.769 | 0.83× | 168.173 | 1.08× | 163.866 | 1 |
 | transformer/qwen3-0_6b-prefill-bf16 | Inductor / Triton-Ascend + ACLGraph | error | — | — | — | — | — |
-| transformer/qwen3-0_6b-prefill-bf16 | Inductor / TileLang / Ascend + ACLGraph | 263.331 | 1.40× | 88.687 | 2.04× | 116.279 | 1 |
-| transformer/qwen3-0_6b-prefill-bf16 | Inductor / TileLang / PTO + ACLGraph | 269.765 | 1.37× | 92.333 | 1.96× | 124.822 | 1 |
+| transformer/qwen3-0_6b-prefill-bf16 | Inductor / TileLang / Ascend + ACLGraph | 255.779 | 1.05× | 80.386 | 2.26× | 112.224 | 1 |
+| transformer/qwen3-0_6b-prefill-bf16 | Inductor / TileLang / PTO + ACLGraph | 275.328 | 0.98× | 83.533 | 2.17× | 131.648 | 1 |
 
-We collected each row in an idle window on the same device and repeated cases affected by contention or device startup failures. Host load on the shared server can affect the end-to-end times. Triton-Ascend launcher extensions used `TLCN_TRITON_CXX=/usr/bin/g++-13`.
+We measured each backend in an idle window on the listed device. Host load on the shared server can affect end-to-end times. Triton-Ascend launcher extensions used `TLCN_TRITON_CXX=/usr/bin/g++-13`.
 
 ## Errors
 

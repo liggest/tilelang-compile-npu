@@ -2,6 +2,8 @@
 
 [常规性能报告](report.md)
 
+FP32 测例于 2026-12-25 在 7 号卡采集，使用 `644e8cb` 加短 M 块搬运和 UB 预算修复。Qwen3 BF16 同日在 7 号卡采集，另含 BF16 投影分块和 K 流水修复。
+
 总表和分组均取诊断采集的每次 forward 均值。算子个数按 kernel 执行次数统计。组号沿用[详细报告](op_analysis.md)，省略无设备任务的组。
 
 加速比 = 同一测例或组内的 Eager kernel 总耗时 / 该后端 kernel 总耗时。耗时先汇总再取三位小数。
@@ -12,291 +14,271 @@ MTE2、MTE3、SCALAR 分别合计 Cube 和 Vector 的同名流水线耗时。—
 
 | 后端 | 算子个数 | kernel 总耗时 (μs) | 加速比 |
 | --- | ---: | ---: | ---: |
-| Eager | 18 | 110.770 | 1.00x |
-| Triton | 15 | 94.909 | 1.17x |
-| TileLang Ascend | 11 | 76.881 | 1.44x |
-| TileLang PTO | 11 | 77.159 | 1.44x |
+| Eager | 18 | 110.394 | 1.00x |
+| Triton | 15 | 95.401 | 1.16x |
+| TileLang Ascend | 9 | 72.403 | 1.52x |
+| TileLang PTO | 9 | 74.406 | 1.48x |
 
 ### 第 01 组 · layer_norm
 
 | 后端 | 算子 | kernel(μs) | 加速比 | MAC(μs) | FIXPIPE(μs) | MTE1(μs) | MTE2(μs) | MTE3(μs) | VEC(μs) | SCALAR(μs) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | `aclnnLayerNormWithImplMode_LayerNormV4_LayerNormV4` | 5.268 | 1.00x | — | — | — | 1.013 | 1.717 | 0.423 | 2.635 |
-| Triton | `triton_per_fused_native_layer_norm_0` | 2.617 | 2.01x | — | — | — | 0.284 | 0.317 | 0.471 | 0.800 |
-| TileLang Ascend | `tl_sum_div_sub_square_sum_sub_div_add_rsqrt_51b31d04_kernel` | 2.761 | 1.91x | — | — | — | 0.599 | 0.415 | 0.765 | 0.535 |
-| TileLang PTO | `tl_sum_div_sub_square_sum_sub_div_add_rsqrt_f793dcf6_kernel` | 2.718 | 1.94x | — | — | — | 0.584 | 0.412 | 0.742 | 0.533 |
+| Eager | `aclnnLayerNormWithImplMode_LayerNormV4_LayerNormV4` | 5.391 | 1.00x | — | — | — | 0.968 | 1.900 | 0.432 | 2.651 |
+| Triton | `triton_per_fused_native_layer_norm_0` | 2.612 | 2.06x | — | — | — | 0.274 | 0.313 | 0.472 | 0.805 |
+| TileLang Ascend | `tl_sum_div_sub_square_sum_sub_div_add_rsqrt_51b31d04_kernel` | 2.861 | 1.88x | — | — | — | 0.505 | 0.414 | 0.793 | 0.761 |
+| TileLang PTO | `tl_sum_div_sub_square_sum_sub_div_add_rsqrt_f793dcf6_kernel` | 2.797 | 1.93x | — | — | — | 0.502 | 0.421 | 0.708 | 0.788 |
 
 ### 第 02 组 · Linear
 
 | 后端 | 算子 | kernel(μs) | 加速比 | MAC(μs) | FIXPIPE(μs) | MTE1(μs) | MTE2(μs) | MTE3(μs) | VEC(μs) | SCALAR(μs) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | `aclnnAddmm_MatMulV3Common_MatMulV3` | 7.098 | 1.00x | 4.067 | 5.202 | 0.849 | 2.534 | 0.001 | — | 1.626 |
-| Triton | `aclnnAddmm_MatMulV3Common_MatMulV3` | 7.088 | 1.00x | 4.075 | 5.190 | 0.850 | 2.500 | 0.001 | — | 1.648 |
-| TileLang Ascend | `tl_addmm_2b353518_kernel` | 6.595 | 1.08x | 4.343 | 0.053 | 1.324 | 4.238 | 0.168 | 0.055 | 1.934 |
-| TileLang PTO | `tl_addmm_ea7eb78a_kernel` | 6.551 | 1.08x | 4.328 | 0.054 | 1.332 | 4.264 | 0.166 | 0.041 | 1.981 |
+| Eager | `aclnnAddmm_MatMulV3Common_MatMulV3` | 7.084 | 1.00x | 4.077 | 5.206 | 0.851 | 2.543 | 0.001 | — | 1.640 |
+| Triton | `aclnnAddmm_MatMulV3Common_MatMulV3` | 7.112 | 1.00x | 4.093 | 5.202 | 0.854 | 2.502 | 0.001 | — | 1.681 |
+| TileLang Ascend | `tl_addmm_2b353518_kernel` | 6.423 | 1.10x | 4.270 | 0.053 | 1.331 | 4.247 | 0.168 | 0.055 | 1.736 |
+| TileLang PTO | `tl_addmm_ea7eb78a_kernel` | 6.464 | 1.10x | 4.304 | 0.054 | 1.320 | 4.226 | 0.167 | 0.041 | 1.858 |
 
 ### 第 05 组 · Linear
 
 | 后端 | 算子 | kernel(μs) | 加速比 | MAC(μs) | FIXPIPE(μs) | MTE1(μs) | MTE2(μs) | MTE3(μs) | VEC(μs) | SCALAR(μs) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | `aclnnAddmm_MatMulV3Common_MatMulV3` | 6.948 | 1.00x | 4.099 | 5.040 | 0.855 | 2.145 | 0.001 | — | 1.647 |
-| Triton | `aclnnAddmm_MatMulV3Common_MatMulV3` | 6.941 | 1.00x | 4.092 | 5.038 | 0.854 | 2.147 | 0.001 | — | 1.655 |
-| TileLang Ascend | `tl_addmm_2b353518_kernel` | 6.420 | 1.08x | 4.418 | 0.055 | 1.218 | 3.357 | 0.216 | 0.055 | 1.636 |
-| TileLang PTO | `tl_addmm_ea7eb78a_kernel` | 6.464 | 1.07x | 4.443 | 0.056 | 1.226 | 3.431 | 0.216 | 0.041 | 1.713 |
+| Eager | `aclnnAddmm_MatMulV3Common_MatMulV3` | 6.945 | 1.00x | 4.103 | 5.031 | 0.856 | 2.143 | 0.001 | — | 1.667 |
+| Triton | `aclnnAddmm_MatMulV3Common_MatMulV3` | 6.965 | 1.00x | 4.115 | 5.040 | 0.858 | 2.122 | 0.001 | — | 1.694 |
+| TileLang Ascend | `tl_addmm_2b353518_kernel` | 6.732 | 1.03x | 4.513 | 0.056 | 1.224 | 3.233 | 0.224 | 0.055 | 2.160 |
+| TileLang PTO | `tl_addmm_ea7eb78a_kernel` | 6.638 | 1.05x | 4.525 | 0.057 | 1.220 | 3.195 | 0.224 | 0.041 | 2.118 |
 
 ### 第 08 组 · Linear
 
 | 后端 | 算子 | kernel(μs) | 加速比 | MAC(μs) | FIXPIPE(μs) | MTE1(μs) | MTE2(μs) | MTE3(μs) | VEC(μs) | SCALAR(μs) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | `aclnnAddmm_MatMulV3Common_MatMulV3` | 6.913 | 1.00x | 4.085 | 5.041 | 0.852 | 2.174 | 0.001 | — | 1.606 |
-| Triton | `aclnnAddmm_MatMulV3Common_MatMulV3` | 6.979 | 0.99x | 4.098 | 5.055 | 0.855 | 2.169 | 0.001 | — | 1.675 |
-| TileLang Ascend | `tl_addmm_2b353518_kernel` | 6.901 | 1.00x | 4.569 | 0.057 | 1.223 | 3.222 | 0.222 | 0.055 | 2.410 |
-| TileLang PTO | `tl_addmm_ea7eb78a_kernel` | 6.879 | 1.00x | 4.584 | 0.057 | 1.247 | 3.324 | 0.222 | 0.041 | 2.473 |
+| Eager | `aclnnAddmm_MatMulV3Common_MatMulV3` | 6.913 | 1.00x | 4.099 | 5.043 | 0.855 | 2.160 | 0.001 | — | 1.633 |
+| Triton | `aclnnAddmm_MatMulV3Common_MatMulV3` | 6.999 | 0.99x | 4.119 | 5.063 | 0.859 | 2.151 | 0.001 | — | 1.706 |
+| TileLang Ascend | `tl_addmm_2b353518_kernel` | 6.664 | 1.04x | 4.496 | 0.056 | 1.212 | 3.208 | 0.225 | 0.055 | 2.117 |
+| TileLang PTO | `tl_addmm_ea7eb78a_kernel` | 6.628 | 1.04x | 4.499 | 0.056 | 1.216 | 3.182 | 0.225 | 0.041 | 2.169 |
 
 ### 第 11 组 · scaled_dot_product_attention + transpose + reshape
 
 | 后端 | 算子 | kernel(μs) | 加速比 | MAC(μs) | FIXPIPE(μs) | MTE1(μs) | MTE2(μs) | MTE3(μs) | VEC(μs) | SCALAR(μs) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | `aclnnFlashAttentionScoreV4_TransposeAiCore_Transpose` × 3 | 11.496 |  | — | — | — | 3.041 | 0.010 | 2.103 | 5.316 |
-| Eager | `aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 6.310 |  | 1.391 | 0.147 | 0.214 | 0.796 | 0.521 | 0.272 | 6.769 |
-| Eager | `aclnnInplaceCopy_TransposeAiCore_Transpose` | 4.545 |  | — | — | — | 1.120 | 0.003 | 0.987 | 1.920 |
-| Eager | 单算子汇总 | 22.350 | 1.00x | 1.391 | 0.147 | 0.214 | 4.957 | 0.534 | 3.362 | 14.005 |
-| Triton | `aclnnFlashAttentionScoreV4_TransposeAiCore_Transpose` × 3 | 11.304 |  | — | — | — | 2.982 | 0.010 | 2.013 | 5.320 |
-| Triton | `aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 6.302 |  | 1.384 | 0.147 | 0.213 | 0.815 | 0.521 | 0.272 | 6.767 |
-| Triton | `triton_poi_fused_clone_transpose_1` | 1.924 |  | — | — | — | 0.256 | 0.197 | 0.207 | 0.700 |
-| Triton | Triton 汇总 | 19.530 | 1.14x | 1.384 | 0.147 | 0.213 | 4.054 | 0.728 | 2.492 | 12.787 |
-| TileLang Ascend | `aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 6.217 | 3.59x | 1.353 | 0.143 | 0.208 | 0.737 | 0.511 | 0.272 | 6.904 |
-| TileLang PTO | `aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 6.376 | 3.51x | 1.377 | 0.146 | 0.212 | 0.748 | 0.509 | 0.272 | 7.113 |
+| Eager | `aclnnFlashAttentionScoreV4_TransposeAiCore_Transpose` × 3 | 11.336 |  | — | — | — | 2.949 | 0.010 | 2.079 | 5.257 |
+| Eager | `aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 6.214 |  | 1.375 | 0.146 | 0.211 | 0.815 | 0.515 | 0.272 | 6.758 |
+| Eager | `aclnnInplaceCopy_TransposeAiCore_Transpose` | 4.521 |  | — | — | — | 0.912 | 0.003 | 0.979 | 2.117 |
+| Eager | 单算子汇总 | 22.071 | 1.00x | 1.375 | 0.146 | 0.211 | 4.676 | 0.528 | 3.330 | 14.132 |
+| Triton | `aclnnFlashAttentionScoreV4_TransposeAiCore_Transpose` × 3 | 11.728 |  | — | — | — | 3.236 | 0.010 | 2.090 | 5.432 |
+| Triton | `aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 6.264 |  | 1.404 | 0.149 | 0.216 | 0.812 | 0.520 | 0.272 | 6.690 |
+| Triton | `triton_poi_fused_clone_transpose_1` | 1.829 |  | — | — | — | 0.245 | 0.201 | 0.079 | 0.711 |
+| Triton | Triton 汇总 | 19.821 | 1.11x | 1.404 | 0.149 | 0.216 | 4.293 | 0.731 | 2.440 | 12.833 |
+| TileLang Ascend | `aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 6.201 | 3.56x | 1.355 | 0.143 | 0.208 | 0.724 | 0.505 | 0.272 | 6.793 |
+| TileLang PTO | `aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 6.258 | 3.53x | 1.358 | 0.144 | 0.209 | 0.747 | 0.508 | 0.272 | 6.901 |
 
 ### 第 12 组 · Linear + add + layer_norm + Linear + add
 
 | 后端 | 算子 | kernel(μs) | 加速比 | MAC(μs) | FIXPIPE(μs) | MTE1(μs) | MTE2(μs) | MTE3(μs) | VEC(μs) | SCALAR(μs) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | `aclnnAddmm_MatMulV3Common_MatMulV3` | 7.076 |  | 4.065 | 5.198 | 0.848 | 2.525 | 0.001 | — | 1.618 |
-| Eager | `aclnnAdd_AddAiCore_Add` | 2.722 |  | — | — | — | 0.820 | 0.620 | 0.094 | 0.967 |
-| Eager | `aclnnLayerNormWithImplMode_LayerNormV4_LayerNormV4` | 5.367 |  | — | — | — | 1.014 | 1.785 | 0.558 | 2.405 |
-| Eager | `aclnnAddmm_MatMulV3Common_MatMulV3` | 18.393 |  | 15.365 | 16.402 | 3.266 | 11.794 | 0.001 | — | 2.907 |
-| Eager | `aclnnAdd_AddAiCore_Add` | 2.305 |  | — | — | — | 0.679 | 0.545 | 0.105 | 1.100 |
-| Eager | 单算子汇总 | 35.863 | 1.00x | 19.430 | 21.600 | 4.114 | 16.831 | 2.953 | 0.757 | 8.996 |
-| Triton | `aclnnMm_MatMulV3Common_MatMulV3` | 7.075 |  | 4.088 | 5.170 | 0.850 | 2.516 | 0.001 | — | 1.620 |
-| Triton | `triton_per_fused_addmm_native_layer_norm_2` | 2.783 |  | — | — | — | 0.516 | 0.315 | 0.510 | 0.833 |
-| Triton | `aclnnMm_MatMulV3Common_MatMulV3` | 18.249 |  | 15.379 | 16.337 | 3.266 | 11.032 | 0.001 | — | 2.826 |
-| Triton | `triton_poi_fused_addmm_4` | 2.965 |  | — | — | — | 0.709 | 0.265 | 0.247 | 1.228 |
-| Triton | Triton 汇总 | 31.071 | 1.15x | 19.467 | 21.506 | 4.116 | 14.773 | 0.582 | 0.757 | 6.507 |
-| TileLang Ascend | `tl_mm_479823d7_kernel` | 5.877 |  | 4.113 | 0.156 | 1.195 | 3.866 | 0.001 | — | 0.597 |
-| TileLang Ascend | `tl_add_add_sum_div_add_add_sub_square_sum_a_98a2b272_kernel` | 3.165 |  | — | — | — | 0.607 | 0.449 | 0.793 | 0.973 |
-| TileLang Ascend | `tl_mm_8a6a0d44_kernel` | 17.186 |  | 15.381 | 0.266 | 4.521 | 15.568 | 0.001 | — | 1.152 |
-| TileLang Ascend | `tl_add_add_add_add_f44e63c6_kernel` | 2.630 |  | — | — | — | 0.638 | 0.476 | 0.097 | 1.108 |
-| TileLang Ascend | TileLang Ascend 汇总 | 28.858 | 1.24x | 19.494 | 0.421 | 5.717 | 20.681 | 0.926 | 0.890 | 3.831 |
-| TileLang PTO | `tl_mm_db013bbf_kernel` | 5.884 |  | 4.119 | 0.157 | 1.200 | 3.877 | 0.001 | — | 0.610 |
-| TileLang PTO | `tl_add_add_sum_div_add_add_sub_square_sum_a_8917ced8_kernel` | 3.273 |  | — | — | — | 0.647 | 0.465 | 0.785 | 1.055 |
-| TileLang PTO | `tl_mm_4096b027_kernel` | 17.168 |  | 15.379 | 0.268 | 4.535 | 15.552 | 0.001 | — | 1.163 |
-| TileLang PTO | `tl_add_add_add_add_0db21bab_kernel` | 2.716 |  | — | — | — | 0.630 | 0.491 | 0.093 | 1.184 |
-| TileLang PTO | TileLang PTO 汇总 | 29.040 | 1.23x | 19.499 | 0.425 | 5.736 | 20.707 | 0.959 | 0.878 | 4.013 |
+| Eager | `aclnnAddmm_MatMulV3Common_MatMulV3` | 7.137 |  | 4.095 | 5.217 | 0.854 | 2.514 | 0.001 | — | 1.676 |
+| Eager | `aclnnAdd_AddAiCore_Add` | 2.765 |  | — | — | — | 0.827 | 0.621 | 0.093 | 0.986 |
+| Eager | `aclnnLayerNormWithImplMode_LayerNormV4_LayerNormV4` | 5.438 |  | — | — | — | 1.032 | 1.860 | 0.556 | 2.372 |
+| Eager | `aclnnAddmm_MatMulV3Common_MatMulV3` | 18.356 |  | 15.369 | 16.384 | 3.267 | 12.085 | 0.001 | — | 2.911 |
+| Eager | `aclnnAdd_AddAiCore_Add` | 2.300 |  | — | — | — | 0.670 | 0.552 | 0.108 | 1.091 |
+| Eager | 单算子汇总 | 35.997 | 1.00x | 19.464 | 21.601 | 4.121 | 17.128 | 3.034 | 0.758 | 9.036 |
+| Triton | `aclnnMm_MatMulV3Common_MatMulV3` | 7.132 |  | 4.111 | 5.193 | 0.855 | 2.459 | 0.001 | — | 1.674 |
+| Triton | `triton_per_fused_addmm_native_layer_norm_2` | 2.818 |  | — | — | — | 0.515 | 0.315 | 0.505 | 0.835 |
+| Triton | `aclnnMm_MatMulV3Common_MatMulV3` | 18.264 |  | 15.387 | 16.360 | 3.268 | 11.358 | 0.001 | — | 2.827 |
+| Triton | `triton_poi_fused_addmm_4` | 2.884 |  | — | — | — | 0.713 | 0.262 | 0.203 | 1.204 |
+| Triton | Triton 汇总 | 31.097 | 1.16x | 19.498 | 21.553 | 4.122 | 15.044 | 0.579 | 0.708 | 6.540 |
+| TileLang Ascend | `tl_mm_479823d7_kernel` | 6.049 |  | 4.157 | 0.157 | 1.228 | 4.063 | 0.001 | — | 0.610 |
+| TileLang Ascend | `tl_add_add_sum_div_add_add_sub_square_sum_a_98a2b272_kernel` | 2.976 |  | — | — | — | 0.637 | 0.430 | 0.778 | 0.742 |
+| TileLang Ascend | `tl_mm_add_add_add_add_db5af180_kernel` | 17.587 |  | 15.695 | 0.049 | 4.264 | 14.074 | 0.226 | 0.073 | 2.264 |
+| TileLang Ascend | TileLang Ascend 汇总 | 26.612 | 1.35x | 19.852 | 0.206 | 5.491 | 18.774 | 0.657 | 0.851 | 3.615 |
+| TileLang PTO | `tl_mm_db013bbf_kernel` | 5.859 |  | 4.124 | 0.157 | 1.194 | 3.893 | 0.001 | — | 0.615 |
+| TileLang PTO | `tl_add_add_sum_div_add_add_sub_square_sum_a_8917ced8_kernel` | 2.998 |  | — | — | — | 0.633 | 0.444 | 0.747 | 0.810 |
+| TileLang PTO | `tl_mm_add_add_add_add_a4b28b92_kernel` | 17.659 |  | 15.776 | 0.050 | 4.264 | 13.632 | 0.234 | 0.059 | 2.505 |
+| TileLang PTO | TileLang PTO 汇总 | 26.516 | 1.36x | 19.900 | 0.207 | 5.458 | 18.158 | 0.678 | 0.806 | 3.930 |
 
 ### 第 13 组 · Linear + mul + Sigmoid + mul
 
 | 后端 | 算子 | kernel(μs) | 加速比 | MAC(μs) | FIXPIPE(μs) | MTE1(μs) | MTE2(μs) | MTE3(μs) | VEC(μs) | SCALAR(μs) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | `aclnnAddmm_MatMulV3Common_MatMulV3` | 17.667 |  | 13.520 | 11.513 | 1.604 | 3.732 | 0.001 | — | 2.258 |
-| Eager | `aclnnMuls_MulAiCore_Mul` | 3.000 |  | — | — | — | 0.789 | 0.631 | 0.489 | 1.130 |
-| Eager | `aclnnSigmoid_SigmoidAiCore_Sigmoid` | 3.361 |  | — | — | — | 0.950 | 0.209 | 0.260 | 1.350 |
-| Eager | `aclnnMul_MulAiCore_Mul` | 2.303 |  | — | — | — | 0.721 | 0.378 | 0.197 | 1.124 |
-| Eager | 单算子汇总 | 26.330 | 1.00x | 13.520 | 11.513 | 1.604 | 6.193 | 1.219 | 0.946 | 5.863 |
-| Triton | `aclnnMm_MatMulV3Common_MatMulV3` | 17.673 |  | 13.512 | 11.572 | 1.593 | 3.713 | 0.001 | — | 2.221 |
-| Triton | `triton_poi_fused_addmm_mul_sigmoid_view_3` | 3.010 |  | — | — | — | 0.509 | 0.283 | 0.680 | 0.930 |
-| Triton | Triton 汇总 | 20.682 | 1.27x | 13.512 | 11.572 | 1.593 | 4.222 | 0.284 | 0.680 | 3.150 |
-| TileLang Ascend | `tl_mm_cc2d587e_kernel` | 15.898 |  | 13.575 | 0.518 | 1.695 | 7.230 | 0.001 | — | 0.632 |
-| TileLang Ascend | `tl_add_add_mul_sigmoid_mul_d9061867_kernel` | 3.229 |  | — | — | — | 0.889 | 1.216 | 1.130 | 0.713 |
-| TileLang Ascend | TileLang Ascend 汇总 | 19.127 | 1.38x | 13.575 | 0.518 | 1.695 | 8.119 | 1.217 | 1.130 | 1.345 |
-| TileLang PTO | `tl_mm_e4d3766c_kernel` | 15.909 |  | 13.595 | 0.522 | 1.695 | 7.396 | 0.001 | — | 0.617 |
-| TileLang PTO | `tl_add_add_mul_sigmoid_mul_1aa62e39_kernel` | 3.222 |  | — | — | — | 0.888 | 1.183 | 1.161 | 0.662 |
-| TileLang PTO | TileLang PTO 汇总 | 19.131 | 1.38x | 13.595 | 0.522 | 1.695 | 8.284 | 1.184 | 1.161 | 1.278 |
+| Eager | `aclnnAddmm_MatMulV3Common_MatMulV3` | 17.627 |  | 13.504 | 11.497 | 1.602 | 3.687 | 0.001 | — | 2.292 |
+| Eager | `aclnnMuls_MulAiCore_Mul` | 2.871 |  | — | — | — | 0.794 | 0.624 | 0.477 | 1.041 |
+| Eager | `aclnnSigmoid_SigmoidAiCore_Sigmoid` | 3.239 |  | — | — | — | 0.956 | 0.205 | 0.257 | 1.253 |
+| Eager | `aclnnMul_MulAiCore_Mul` | 2.256 |  | — | — | — | 0.707 | 0.375 | 0.198 | 1.103 |
+| Eager | 单算子汇总 | 25.993 | 1.00x | 13.504 | 11.497 | 1.602 | 6.144 | 1.205 | 0.932 | 5.689 |
+| Triton | `aclnnMm_MatMulV3Common_MatMulV3` | 17.701 |  | 13.542 | 11.599 | 1.596 | 3.691 | 0.001 | — | 2.260 |
+| Triton | `triton_poi_fused_addmm_mul_sigmoid_view_3` | 3.094 |  | — | — | — | 0.667 | 0.275 | 0.354 | 1.062 |
+| Triton | Triton 汇总 | 20.795 | 1.25x | 13.542 | 11.599 | 1.596 | 4.358 | 0.276 | 0.354 | 3.321 |
+| TileLang Ascend | `tl_mm_add_add_mul_sigmoid_mul_22c04ba6_kernel` | 16.910 | 1.54x | 14.009 | 0.103 | 1.743 | 7.083 | 0.332 | 0.811 | 1.901 |
+| TileLang PTO | `tl_mm_add_add_mul_sigmoid_mul_6298dbe3_kernel` | 19.106 | 1.36x | 14.109 | 0.104 | 1.757 | 6.414 | 0.322 | 2.745 | 2.192 |
 
 ## transformer/qwen3-0_6b-prefill
 
 | 后端 | 算子个数 | kernel 总耗时 (μs) | 加速比 |
 | --- | ---: | ---: | ---: |
-| Eager | 43 | 345.581 | 1.00x |
-| Triton | 21 | 276.601 | 1.25x |
-| TileLang Ascend | 15 | 247.360 | 1.40x |
-| TileLang PTO | 15 | 250.998 | 1.38x |
+| Eager | 43 | 343.688 | 1.00x |
+| Triton | 21 | 276.391 | 1.24x |
+| TileLang Ascend | 13 | 240.549 | 1.43x |
+| TileLang PTO | 13 | 246.065 | 1.40x |
 
 ### 第 02 组 · square + mean + add + rsqrt + mul + mul
 
 | 后端 | 算子 | kernel(μs) | 加速比 | MAC(μs) | FIXPIPE(μs) | MTE1(μs) | MTE2(μs) | MTE3(μs) | VEC(μs) | SCALAR(μs) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | `aclnnPowTensorScalar_SquareAiCore_Square` | 2.478 |  | — | — | — | 0.246 | 0.347 | 0.083 | 1.077 |
-| Eager | `aclnnMean_ReduceMeanAiCore_ReduceMean` | 5.336 |  | — | — | — | 1.025 | 0.220 | 0.285 | 2.143 |
-| Eager | `aclnnAdds_AddAiCore_Add` | 1.299 |  | — | — | — | 0.110 | 0.083 | 0.141 | 0.628 |
-| Eager | `aclnnRsqrt_RsqrtAiCore_Rsqrt` | 1.434 |  | — | — | — | 0.103 | 0.080 | 0.122 | 0.624 |
-| Eager | `aclnnMul_MulAiCore_Mul` | 4.120 |  | — | — | — | 1.815 | 0.342 | 0.250 | 1.240 |
-| Eager | `aclnnMul_MulAiCore_Mul` | 3.368 |  | — | — | — | 1.037 | 0.299 | 0.416 | 1.407 |
-| Eager | 单算子汇总 | 18.035 | 1.00x | — | — | — | 4.336 | 1.371 | 1.298 | 7.119 |
-| Triton | `triton_per_fused_add_mean_mul_pow_rsqrt_0` | 2.645 | 6.82x | — | — | — | 0.463 | 0.290 | 0.344 | 0.772 |
-| TileLang Ascend | `tl_mul_sum_mul_add_rsqrt_mul_mul_a9e829fa_kernel` | 3.582 | 5.03x | — | — | — | 0.639 | 1.020 | 0.822 | 0.581 |
-| TileLang PTO | `tl_mul_sum_mul_add_rsqrt_mul_mul_aee30219_kernel` | 4.521 | 3.99x | — | — | — | 0.582 | 1.030 | 1.412 | 0.636 |
+| Eager | `aclnnPowTensorScalar_SquareAiCore_Square` | 2.500 |  | — | — | — | 0.248 | 0.348 | 0.082 | 1.095 |
+| Eager | `aclnnMean_ReduceMeanAiCore_ReduceMean` | 4.686 |  | — | — | — | 0.925 | 0.197 | 0.226 | 1.921 |
+| Eager | `aclnnAdds_AddAiCore_Add` | 1.304 |  | — | — | — | 0.116 | 0.090 | 0.135 | 0.616 |
+| Eager | `aclnnRsqrt_RsqrtAiCore_Rsqrt` | 1.411 |  | — | — | — | 0.110 | 0.088 | 0.117 | 0.588 |
+| Eager | `aclnnMul_MulAiCore_Mul` | 4.037 |  | — | — | — | 1.784 | 0.343 | 0.251 | 1.255 |
+| Eager | `aclnnMul_MulAiCore_Mul` | 3.359 |  | — | — | — | 1.010 | 0.290 | 0.424 | 1.421 |
+| Eager | 单算子汇总 | 17.298 | 1.00x | — | — | — | 4.194 | 1.356 | 1.236 | 6.896 |
+| Triton | `triton_per_fused_add_mean_mul_pow_rsqrt_0` | 2.632 | 6.57x | — | — | — | 0.365 | 0.297 | 0.350 | 0.795 |
+| TileLang Ascend | `tl_mul_sum_mul_add_rsqrt_mul_mul_a9e829fa_kernel` | 3.937 | 4.39x | — | — | — | 0.668 | 1.050 | 0.907 | 0.571 |
+| TileLang PTO | `tl_mul_sum_mul_add_rsqrt_mul_mul_aee30219_kernel` | 5.036 | 3.43x | — | — | — | 0.638 | 0.914 | 1.465 | 0.573 |
 
 ### 第 04 组 · Linear
 
 | 后端 | 算子 | kernel(μs) | 加速比 | MAC(μs) | FIXPIPE(μs) | MTE1(μs) | MTE2(μs) | MTE3(μs) | VEC(μs) | SCALAR(μs) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 29.180 | 1.00x | 25.499 | 16.514 | 2.348 | 8.242 | 0.001 | — | 2.339 |
-| Triton | `aclnnMm_MatMulV3Common_MatMulV3` | 29.209 | 1.00x | 25.496 | 16.602 | 2.348 | 8.037 | 0.001 | — | 2.315 |
-| TileLang Ascend | `tl_mm_977d9a89_kernel` | 28.774 | 1.01x | 25.749 | 1.171 | 3.684 | 16.889 | 0.001 | — | 1.008 |
-| TileLang PTO | `tl_mm_03450305_kernel` | 28.410 | 1.03x | 25.479 | 1.122 | 3.633 | 16.588 | 0.001 | — | 1.219 |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 29.129 | 1.00x | 25.476 | 16.496 | 2.346 | 8.133 | 0.001 | — | 2.345 |
+| Triton | `aclnnMm_MatMulV3Common_MatMulV3` | 29.238 | 1.00x | 25.554 | 16.607 | 2.353 | 7.975 | 0.001 | — | 2.326 |
+| TileLang Ascend | `tl_mm_977d9a89_kernel` | 28.395 | 1.03x | 25.487 | 1.048 | 3.640 | 16.360 | 0.001 | — | 0.944 |
+| TileLang PTO | `tl_mm_03450305_kernel` | 28.346 | 1.03x | 25.454 | 1.042 | 3.636 | 16.615 | 0.001 | — | 1.249 |
 
 ### 第 05 组 · Q 分支 RMSNorm + RoPE
 
 | 后端 | 算子 | kernel(μs) | 加速比 | MAC(μs) | FIXPIPE(μs) | MTE1(μs) | MTE2(μs) | MTE3(μs) | VEC(μs) | SCALAR(μs) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | `aclnnPowTensorScalar_SquareAiCore_Square` | 3.075 |  | — | — | — | 0.596 | 0.513 | 0.114 | 1.403 |
-| Eager | `aclnnMean_ReduceMeanAiCore_ReduceMean` | 3.570 |  | — | — | — | 0.946 | 0.214 | 0.362 | 1.648 |
-| Eager | `aclnnAdds_AddAiCore_Add` | 2.057 |  | — | — | — | 0.245 | 0.466 | 0.312 | 0.873 |
-| Eager | `aclnnRsqrt_RsqrtAiCore_Rsqrt` | 1.740 |  | — | — | — | 0.155 | 0.121 | 0.332 | 0.616 |
-| Eager | `aclnnMul_MulAiCore_Mul` | 4.673 |  | — | — | — | 2.000 | 0.349 | 0.273 | 1.467 |
-| Eager | `aclnnMul_MulAiCore_Mul` | 3.967 |  | — | — | — | 1.787 | 0.461 | 0.268 | 1.367 |
-| Eager | `aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 4.432 |  | — | — | — | 1.152 | 0.380 | 0.449 | 1.882 |
-| Eager | 单算子汇总 | 23.513 | 1.00x | — | — | — | 6.881 | 2.504 | 2.109 | 9.256 |
-| Triton | `triton_per_fused_add_mean_mul_npu_rotary_mul_p_1` | 3.726 |  | — | — | — | 0.718 | 0.409 | 0.839 | 1.023 |
-| Triton | `aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 4.193 |  | — | — | — | 1.316 | 0.420 | 0.350 | 1.784 |
-| Triton | Triton 汇总 | 7.919 | 2.97x | — | — | — | 2.034 | 0.829 | 1.188 | 2.807 |
-| TileLang Ascend | `tl_rmsnorm_rope_5057d266_kernel` | 4.353 | 5.40x | — | — | — | 0.661 | 0.398 | 1.999 | 0.501 |
-| TileLang PTO | `tl_rmsnorm_rope_385972e0_kernel` | 4.359 | 5.39x | — | — | — | 0.648 | 0.464 | 1.994 | 0.517 |
+| Eager | `aclnnPowTensorScalar_SquareAiCore_Square` | 3.023 |  | — | — | — | 0.591 | 0.469 | 0.112 | 1.405 |
+| Eager | `aclnnMean_ReduceMeanAiCore_ReduceMean` | 3.518 |  | — | — | — | 0.947 | 0.226 | 0.262 | 1.716 |
+| Eager | `aclnnAdds_AddAiCore_Add` | 2.047 |  | — | — | — | 0.246 | 0.490 | 0.321 | 0.865 |
+| Eager | `aclnnRsqrt_RsqrtAiCore_Rsqrt` | 2.115 |  | — | — | — | 0.162 | 0.131 | 0.410 | 0.639 |
+| Eager | `aclnnMul_MulAiCore_Mul` | 4.538 |  | — | — | — | 1.988 | 0.348 | 0.270 | 1.430 |
+| Eager | `aclnnMul_MulAiCore_Mul` | 3.941 |  | — | — | — | 1.746 | 0.469 | 0.272 | 1.362 |
+| Eager | `aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 5.070 |  | — | — | — | 1.059 | 0.449 | 0.486 | 1.867 |
+| Eager | 单算子汇总 | 24.250 | 1.00x | — | — | — | 6.739 | 2.583 | 2.133 | 9.284 |
+| Triton | `triton_per_fused_add_mean_mul_npu_rotary_mul_p_1` | 3.528 |  | — | — | — | 0.654 | 0.443 | 0.669 | 0.840 |
+| Triton | `aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 4.132 |  | — | — | — | 1.151 | 0.394 | 0.354 | 1.821 |
+| Triton | Triton 汇总 | 7.660 | 3.17x | — | — | — | 1.805 | 0.838 | 1.023 | 2.661 |
+| TileLang Ascend | `tl_rmsnorm_rope_5057d266_kernel` | 4.374 | 5.54x | — | — | — | 0.654 | 0.469 | 1.961 | 0.508 |
+| TileLang PTO | `tl_rmsnorm_rope_385972e0_kernel` | 4.946 | 4.90x | — | — | — | 0.658 | 0.455 | 2.077 | 0.601 |
 
 ### 第 08 组 · Linear
 
 | 后端 | 算子 | kernel(μs) | 加速比 | MAC(μs) | FIXPIPE(μs) | MTE1(μs) | MTE2(μs) | MTE3(μs) | VEC(μs) | SCALAR(μs) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 16.706 | 1.00x | 13.069 | 8.416 | 1.741 | 5.346 | 0.001 | — | 2.140 |
-| Triton | `aclnnMm_MatMulV3Common_MatMulV3` | 16.576 | 1.01x | 13.019 | 8.413 | 1.734 | 5.187 | 0.001 | — | 2.132 |
-| TileLang Ascend | `tl_mm_77b52018_kernel` | 14.950 | 1.12x | 12.985 | 0.552 | 1.868 | 7.087 | 0.001 | — | 0.679 |
-| TileLang PTO | `tl_mm_f9a2fe57_kernel` | 15.067 | 1.11x | 12.999 | 0.562 | 1.866 | 8.642 | 0.001 | — | 0.703 |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 16.725 | 1.00x | 13.134 | 8.467 | 1.750 | 5.154 | 0.001 | — | 2.147 |
+| Triton | `aclnnMm_MatMulV3Common_MatMulV3` | 16.611 | 1.01x | 13.121 | 8.462 | 1.748 | 4.814 | 0.001 | — | 2.185 |
+| TileLang Ascend | `tl_mm_77b52018_kernel` | 14.972 | 1.12x | 13.067 | 0.555 | 1.877 | 6.281 | 0.001 | — | 0.580 |
+| TileLang PTO | `tl_mm_f9a2fe57_kernel` | 15.088 | 1.11x | 13.102 | 0.557 | 1.888 | 5.480 | 0.001 | — | 0.726 |
 
 ### 第 09 组 · K 分支 RMSNorm + RoPE
 
 | 后端 | 算子 | kernel(μs) | 加速比 | MAC(μs) | FIXPIPE(μs) | MTE1(μs) | MTE2(μs) | MTE3(μs) | VEC(μs) | SCALAR(μs) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | `aclnnPowTensorScalar_SquareAiCore_Square` | 2.710 |  | — | — | — | 0.564 | 0.300 | 0.080 | 1.196 |
-| Eager | `aclnnMean_ReduceMeanAiCore_ReduceMean` | 2.869 |  | — | — | — | 1.005 | 0.159 | 0.247 | 1.448 |
-| Eager | `aclnnAdds_AddAiCore_Add` | 1.716 |  | — | — | — | 0.249 | 0.369 | 0.248 | 0.813 |
-| Eager | `aclnnRsqrt_RsqrtAiCore_Rsqrt` | 1.834 |  | — | — | — | 0.328 | 0.263 | 0.306 | 0.593 |
-| Eager | `aclnnMul_MulAiCore_Mul` | 3.973 |  | — | — | — | 2.077 | 0.343 | 0.256 | 1.263 |
-| Eager | `aclnnMul_MulAiCore_Mul` | 3.680 |  | — | — | — | 1.684 | 0.457 | 0.255 | 1.212 |
-| Eager | `aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 3.700 |  | — | — | — | 0.985 | 0.344 | 0.212 | 2.216 |
-| Eager | 单算子汇总 | 20.481 | 1.00x | — | — | — | 6.892 | 2.236 | 1.602 | 8.740 |
-| Triton | `triton_per_fused_add_mean_mul_npu_rotary_mul_p_2` | 3.076 |  | — | — | — | 0.461 | 0.228 | 0.458 | 0.959 |
-| Triton | `aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 3.666 |  | — | — | — | 1.218 | 0.380 | 0.204 | 1.908 |
-| Triton | Triton 汇总 | 6.742 | 3.04x | — | — | — | 1.680 | 0.608 | 0.663 | 2.867 |
-| TileLang Ascend | `tl_rmsnorm_rope_09054631_kernel` | 3.563 | 5.75x | — | — | — | 0.324 | 0.341 | 1.302 | 0.618 |
-| TileLang PTO | `tl_rmsnorm_rope_98c6a5f0_kernel` | 3.579 | 5.72x | — | — | — | 0.311 | 0.427 | 1.291 | 0.603 |
+| Eager | `aclnnPowTensorScalar_SquareAiCore_Square` | 2.756 |  | — | — | — | 0.558 | 0.310 | 0.080 | 1.247 |
+| Eager | `aclnnMean_ReduceMeanAiCore_ReduceMean` | 2.912 |  | — | — | — | 1.009 | 0.166 | 0.250 | 1.474 |
+| Eager | `aclnnAdds_AddAiCore_Add` | 1.711 |  | — | — | — | 0.258 | 0.364 | 0.259 | 0.824 |
+| Eager | `aclnnRsqrt_RsqrtAiCore_Rsqrt` | 1.795 |  | — | — | — | 0.316 | 0.269 | 0.306 | 0.557 |
+| Eager | `aclnnMul_MulAiCore_Mul` | 3.976 |  | — | — | — | 2.064 | 0.346 | 0.258 | 1.283 |
+| Eager | `aclnnMul_MulAiCore_Mul` | 3.657 |  | — | — | — | 1.643 | 0.456 | 0.258 | 1.230 |
+| Eager | `aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 3.658 |  | — | — | — | 1.016 | 0.367 | 0.208 | 2.127 |
+| Eager | 单算子汇总 | 20.466 | 1.00x | — | — | — | 6.864 | 2.279 | 1.619 | 8.741 |
+| Triton | `triton_per_fused_add_mean_mul_npu_rotary_mul_p_2` | 3.123 |  | — | — | — | 0.528 | 0.336 | 0.403 | 0.893 |
+| Triton | `aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 3.556 |  | — | — | — | 0.983 | 0.382 | 0.212 | 2.035 |
+| Triton | Triton 汇总 | 6.679 | 3.06x | — | — | — | 1.511 | 0.718 | 0.615 | 2.928 |
+| TileLang Ascend | `tl_rmsnorm_rope_09054631_kernel` | 3.526 | 5.80x | — | — | — | 0.323 | 0.450 | 1.276 | 0.550 |
+| TileLang PTO | `tl_rmsnorm_rope_98c6a5f0_kernel` | 4.095 | 5.00x | — | — | — | 0.334 | 0.442 | 1.375 | 0.681 |
 
 ### 第 12 组 · Linear
 
 | 后端 | 算子 | kernel(μs) | 加速比 | MAC(μs) | FIXPIPE(μs) | MTE1(μs) | MTE2(μs) | MTE3(μs) | VEC(μs) | SCALAR(μs) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 16.793 | 1.00x | 13.065 | 8.415 | 1.740 | 5.437 | 0.001 | — | 2.194 |
-| Triton | `aclnnMm_MatMulV3Common_MatMulV3` | 16.608 | 1.01x | 13.099 | 8.501 | 1.745 | 4.813 | 0.001 | — | 2.160 |
-| TileLang Ascend | `tl_mm_77b52018_kernel` | 15.454 | 1.09x | 13.279 | 0.740 | 1.912 | 6.426 | 0.001 | — | 0.685 |
-| TileLang PTO | `tl_mm_f9a2fe57_kernel` | 15.411 | 1.09x | 13.169 | 0.767 | 1.893 | 7.847 | 0.001 | — | 0.702 |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 16.865 | 1.00x | 13.192 | 8.497 | 1.757 | 5.155 | 0.001 | — | 2.212 |
+| Triton | `aclnnMm_MatMulV3Common_MatMulV3` | 16.740 | 1.01x | 13.172 | 8.574 | 1.755 | 4.872 | 0.001 | — | 2.195 |
+| TileLang Ascend | `tl_mm_77b52018_kernel` | 15.314 | 1.10x | 13.299 | 0.601 | 1.917 | 6.574 | 0.001 | — | 0.749 |
+| TileLang PTO | `tl_mm_f9a2fe57_kernel` | 14.980 | 1.13x | 13.119 | 0.474 | 1.882 | 7.255 | 0.001 | — | 0.682 |
 
 ### 第 13 组 · view + transpose + transpose + transpose + scaled_dot_product_attention + transpose + flatten
 
 | 后端 | 算子 | kernel(μs) | 加速比 | MAC(μs) | FIXPIPE(μs) | MTE1(μs) | MTE2(μs) | MTE3(μs) | VEC(μs) | SCALAR(μs) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | `aclnnLogicalNot_LogicalNotAiCore_LogicalNot` | 2.172 |  | — | — | — | 0.501 | 0.248 | 0.193 | 0.613 |
-| Eager | `aclnnFlashAttentionScoreV4_TransposeAiCore_Transpose` × 3 | 13.744 |  | — | — | — | 2.929 | 0.009 | 4.229 | 5.194 |
-| Eager | `aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 18.035 |  | 10.868 | 0.406 | 0.811 | 2.027 | 0.826 | 0.942 | 8.562 |
-| Eager | `aclnnInplaceCopy_TransposeAiCore_Transpose` | 5.347 |  | — | — | — | 0.980 | 0.003 | 2.016 | 1.786 |
-| Eager | 单算子汇总 | 39.298 | 1.00x | 10.868 | 0.406 | 0.811 | 6.437 | 1.086 | 7.381 | 16.155 |
-| Triton | `triton_poi_fused_logical_not_npu_fusion_attent_3` | 2.841 |  | — | — | — | 0.417 | 0.434 | 0.108 | 1.051 |
-| Triton | `aclnnFlashAttentionScoreV4_TransposeAiCore_Transpose` × 3 | 13.534 |  | — | — | — | 2.878 | 0.009 | 4.580 | 4.976 |
-| Triton | `aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 18.071 |  | 10.924 | 0.408 | 0.817 | 2.063 | 1.001 | 0.938 | 8.464 |
-| Triton | `triton_poi_fused_clone_transpose_4` | 2.762 |  | — | — | — | 0.499 | 0.667 | 0.000 | 0.958 |
-| Triton | Triton 汇总 | 37.208 | 1.06x | 10.924 | 0.408 | 0.817 | 5.857 | 2.111 | 5.625 | 15.449 |
-| TileLang Ascend | `tl_logical_not_07b7d0af_kernel` | 2.110 |  | — | — | — | 0.164 | 0.411 | 0.057 | 0.476 |
-| TileLang Ascend | `aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 18.382 |  | 10.758 | 0.402 | 0.788 | 2.936 | 0.863 | 0.974 | 7.990 |
-| TileLang Ascend | TileLang Ascend 汇总 | 20.492 | 1.92x | 10.758 | 0.402 | 0.788 | 3.099 | 1.274 | 1.031 | 8.466 |
-| TileLang PTO | `tl_logical_not_160190b7_kernel` | 2.120 |  | — | — | — | 0.162 | 0.414 | 0.057 | 0.499 |
-| TileLang PTO | `aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 18.740 |  | 10.913 | 0.407 | 0.798 | 2.645 | 0.861 | 0.925 | 8.836 |
-| TileLang PTO | TileLang PTO 汇总 | 20.860 | 1.88x | 10.913 | 0.407 | 0.798 | 2.807 | 1.274 | 0.983 | 9.335 |
+| Eager | `aclnnLogicalNot_LogicalNotAiCore_LogicalNot` | 2.182 |  | — | — | — | 0.170 | 0.268 | 0.213 | 0.648 |
+| Eager | `aclnnFlashAttentionScoreV4_TransposeAiCore_Transpose` × 3 | 13.845 |  | — | — | — | 2.729 | 0.009 | 4.156 | 5.000 |
+| Eager | `aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 17.868 |  | 10.789 | 0.403 | 0.805 | 2.016 | 0.760 | 0.958 | 8.363 |
+| Eager | `aclnnInplaceCopy_TransposeAiCore_Transpose` | 5.252 |  | — | — | — | 0.818 | 0.003 | 1.989 | 1.888 |
+| Eager | 单算子汇总 | 39.147 | 1.00x | 10.789 | 0.403 | 0.805 | 5.733 | 1.040 | 7.317 | 15.900 |
+| Triton | `triton_poi_fused_logical_not_npu_fusion_attent_3` | 2.357 |  | — | — | — | 0.248 | 0.512 | 0.125 | 0.908 |
+| Triton | `aclnnFlashAttentionScoreV4_TransposeAiCore_Transpose` × 3 | 13.661 |  | — | — | — | 2.954 | 0.009 | 4.509 | 5.075 |
+| Triton | `aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 18.143 |  | 10.975 | 0.409 | 0.819 | 2.047 | 0.883 | 0.933 | 8.603 |
+| Triton | `triton_poi_fused_clone_transpose_4` | 2.780 |  | — | — | — | 0.510 | 0.682 | 0.000 | 0.982 |
+| Triton | Triton 汇总 | 36.941 | 1.06x | 10.975 | 0.409 | 0.819 | 5.759 | 2.085 | 5.567 | 15.568 |
+| TileLang Ascend | `tl_logical_not_07b7d0af_kernel` | 2.088 |  | — | — | — | 0.170 | 0.429 | 0.059 | 0.469 |
+| TileLang Ascend | `aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 18.706 |  | 10.898 | 0.407 | 0.798 | 2.738 | 0.860 | 0.930 | 8.808 |
+| TileLang Ascend | TileLang Ascend 汇总 | 20.794 | 1.88x | 10.898 | 0.407 | 0.798 | 2.908 | 1.289 | 0.989 | 9.277 |
+| TileLang PTO | `tl_logical_not_160190b7_kernel` | 2.565 |  | — | — | — | 0.175 | 0.437 | 0.060 | 0.562 |
+| TileLang PTO | `aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 18.543 |  | 10.779 | 0.402 | 0.789 | 2.786 | 0.870 | 0.982 | 8.252 |
+| TileLang PTO | TileLang PTO 汇总 | 21.108 | 1.85x | 10.779 | 0.402 | 0.789 | 2.961 | 1.307 | 1.043 | 8.814 |
 
 ### 第 14 组 · Linear
 
 | 后端 | 算子 | kernel(μs) | 加速比 | MAC(μs) | FIXPIPE(μs) | MTE1(μs) | MTE2(μs) | MTE3(μs) | VEC(μs) | SCALAR(μs) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 29.245 | 1.00x | 25.467 | 16.667 | 3.412 | 10.105 | 0.001 | — | 3.045 |
-| Triton | `aclnnMm_MatMulV3Common_MatMulV3` | 29.205 | 1.00x | 25.456 | 16.621 | 3.411 | 9.807 | 0.001 | — | 3.039 |
-| TileLang Ascend | `tl_mm_20367e4f_kernel` | 27.563 | 1.06x | 25.566 | 0.541 | 3.561 | 14.669 | 0.001 | — | 0.829 |
-| TileLang PTO | `tl_mm_515a7b0c_kernel` | 28.105 | 1.04x | 25.804 | 0.803 | 3.598 | 16.310 | 0.001 | — | 0.951 |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 29.146 | 1.00x | 25.433 | 16.651 | 3.408 | 10.049 | 0.001 | — | 3.022 |
+| Triton | `aclnnMm_MatMulV3Common_MatMulV3` | 29.237 | 1.00x | 25.486 | 16.687 | 3.415 | 9.942 | 0.001 | — | 3.066 |
+| TileLang Ascend | `tl_mm_20367e4f_kernel` | 27.558 | 1.06x | 25.524 | 0.543 | 3.558 | 13.830 | 0.001 | — | 0.947 |
+| TileLang PTO | `tl_mm_515a7b0c_kernel` | 27.530 | 1.06x | 25.556 | 0.540 | 3.556 | 13.875 | 0.001 | — | 0.827 |
 
-### 第 15 组 · add + square + mean + add + rsqrt + mul + mul + add
-
-| 后端 | 算子 | kernel(μs) | 加速比 | MAC(μs) | FIXPIPE(μs) | MTE1(μs) | MTE2(μs) | MTE3(μs) | VEC(μs) | SCALAR(μs) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | `aclnnAdd_AddAiCore_Add` | 3.425 |  | — | — | — | 1.159 | 0.656 | 0.198 | 0.797 |
-| Eager | `aclnnPowTensorScalar_SquareAiCore_Square` | 2.633 |  | — | — | — | 0.248 | 0.346 | 0.081 | 1.227 |
-| Eager | `aclnnMean_ReduceMeanAiCore_ReduceMean` | 4.734 |  | — | — | — | 0.947 | 0.205 | 0.264 | 1.962 |
-| Eager | `aclnnAdds_AddAiCore_Add` | 1.526 |  | — | — | — | 0.105 | 0.250 | 0.136 | 0.695 |
-| Eager | `aclnnRsqrt_RsqrtAiCore_Rsqrt` | 1.402 |  | — | — | — | 0.103 | 0.081 | 0.123 | 0.583 |
-| Eager | `aclnnMul_MulAiCore_Mul` | 4.584 |  | — | — | — | 1.827 | 0.332 | 0.243 | 1.243 |
-| Eager | `aclnnMul_MulAiCore_Mul` | 3.728 |  | — | — | — | 1.009 | 0.424 | 0.499 | 1.400 |
-| Eager | `aclnnAdd_AddAiCore_Add` | 2.862 |  | — | — | — | 0.824 | 0.629 | 0.157 | 0.980 |
-| Eager | 单算子汇总 | 24.894 | 1.00x | — | — | — | 6.224 | 2.923 | 1.700 | 8.887 |
-| Triton | `triton_per_fused_add_mean_mul_pow_rsqrt_5` | 3.243 |  | — | — | — | 0.664 | 0.355 | 0.443 | 0.892 |
-| Triton | `triton_poi_fused_7` | 3.181 |  | — | — | — | 0.752 | 0.344 | 0.274 | 1.174 |
-| Triton | Triton 汇总 | 6.424 | 3.88x | — | — | — | 1.416 | 0.699 | 0.717 | 2.065 |
-| TileLang Ascend | `tl_add_mul_sum_add_mul_add_rsqrt_mul_mul_66060d4c_kernel` | 3.615 |  | — | — | — | 0.878 | 1.075 | 0.757 | 0.567 |
-| TileLang Ascend | `tl_add_add_7b425360_kernel` | 3.006 |  | — | — | — | 0.976 | 0.565 | 0.403 | 0.476 |
-| TileLang Ascend | TileLang Ascend 汇总 | 6.621 | 3.76x | — | — | — | 1.854 | 1.640 | 1.160 | 1.043 |
-| TileLang PTO | `tl_add_mul_sum_add_mul_add_rsqrt_mul_mul_0a66146d_kernel` | 4.318 |  | — | — | — | 0.840 | 0.941 | 1.355 | 0.583 |
-| TileLang PTO | `tl_add_add_76f73f02_kernel` | 3.127 |  | — | — | — | 0.704 | 0.527 | 0.384 | 0.572 |
-| TileLang PTO | TileLang PTO 汇总 | 7.445 | 3.34x | — | — | — | 1.544 | 1.469 | 1.739 | 1.155 |
-
-### 第 18 组 · Linear + silu + mul
+### 第 15 组 · add + square + mean + add + rsqrt + mul + mul + Linear + add
 
 | 后端 | 算子 | kernel(μs) | 加速比 | MAC(μs) | FIXPIPE(μs) | MTE1(μs) | MTE2(μs) | MTE3(μs) | VEC(μs) | SCALAR(μs) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 39.212 |  | 35.418 | 22.729 | 2.655 | 8.917 | 0.001 | — | 2.326 |
-| Eager | `aclnnSilu_SiluAiCore_Swish` | 3.375 |  | — | — | — | 0.663 | 0.305 | 0.438 | 0.757 |
-| Eager | `aclnnMul_MulAiCore_Mul` | 4.370 |  | — | — | — | 1.780 | 0.876 | 0.379 | 0.873 |
-| Eager | 单算子汇总 | 46.957 | 1.00x | 35.418 | 22.729 | 2.655 | 11.359 | 1.182 | 0.817 | 3.956 |
-| Triton | `aclnnMm_MatMulV3Common_MatMulV3` | 39.627 |  | 35.560 | 23.097 | 2.665 | 8.823 | 0.001 | — | 2.350 |
-| Triton | `triton_poi_fused_matmul_silu_6` | 3.894 |  | — | — | — | 1.102 | 0.423 | 0.542 | 0.993 |
-| Triton | Triton 汇总 | 43.522 | 1.08x | 35.560 | 23.097 | 2.665 | 9.925 | 0.424 | 0.542 | 3.343 |
-| TileLang Ascend | `tl_mm_18f4130e_kernel` | 38.484 |  | 35.564 | 1.133 | 4.199 | 19.693 | 0.001 | — | 0.857 |
-| TileLang Ascend | `tl_neg_exp_add_div_mul_6634622e_kernel` | 4.837 |  | — | — | — | 2.160 | 2.147 | 2.414 | 0.628 |
-| TileLang Ascend | TileLang Ascend 汇总 | 43.321 | 1.08x | 35.564 | 1.133 | 4.199 | 21.853 | 2.148 | 2.414 | 1.486 |
-| TileLang PTO | `tl_mm_4dd1757b_kernel` | 39.315 |  | 35.929 | 1.568 | 4.242 | 18.692 | 0.001 | — | 0.989 |
-| TileLang PTO | `tl_neg_exp_add_div_mul_ad976726_kernel` | 4.929 |  | — | — | — | 2.156 | 1.959 | 2.388 | 0.738 |
-| TileLang PTO | TileLang PTO 汇总 | 44.243 | 1.06x | 35.929 | 1.568 | 4.242 | 20.849 | 1.960 | 2.388 | 1.727 |
+| Eager | `aclnnAdd_AddAiCore_Add` | 2.798 |  | — | — | — | 0.937 | 0.655 | 0.156 | 0.757 |
+| Eager | `aclnnPowTensorScalar_SquareAiCore_Square` | 2.723 |  | — | — | — | 0.252 | 0.353 | 0.082 | 1.295 |
+| Eager | `aclnnMean_ReduceMeanAiCore_ReduceMean` | 4.575 |  | — | — | — | 1.036 | 0.207 | 0.237 | 1.815 |
+| Eager | `aclnnAdds_AddAiCore_Add` | 1.485 |  | — | — | — | 0.112 | 0.223 | 0.131 | 0.676 |
+| Eager | `aclnnRsqrt_RsqrtAiCore_Rsqrt` | 1.446 |  | — | — | — | 0.109 | 0.088 | 0.117 | 0.621 |
+| Eager | `aclnnMul_MulAiCore_Mul` | 4.017 |  | — | — | — | 1.779 | 0.342 | 0.251 | 1.246 |
+| Eager | `aclnnMul_MulAiCore_Mul` | 3.463 |  | — | — | — | 0.997 | 0.412 | 0.425 | 1.412 |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 41.209 |  | 37.846 | 24.632 | 5.080 | 14.296 | 0.001 | — | 3.959 |
+| Eager | `aclnnAdd_AddAiCore_Add` | 2.717 |  | — | — | — | 0.822 | 0.631 | 0.156 | 0.842 |
+| Eager | 单算子汇总 | 64.434 | 1.00x | 37.846 | 24.632 | 5.080 | 20.341 | 2.912 | 1.555 | 12.623 |
+| Triton | `triton_per_fused_add_mean_mul_pow_rsqrt_5` | 3.204 |  | — | — | — | 0.639 | 0.355 | 0.443 | 0.879 |
+| Triton | `aclnnMm_MatMulV3Common_MatMulV3` | 41.142 |  | 37.849 | 24.728 | 5.080 | 14.103 | 0.001 | — | 3.890 |
+| Triton | `triton_poi_fused_7` | 3.427 |  | — | — | — | 1.095 | 0.577 | 0.166 | 1.232 |
+| Triton | Triton 汇总 | 47.773 | 1.35x | 37.849 | 24.728 | 5.080 | 15.837 | 0.932 | 0.609 | 6.001 |
+| TileLang Ascend | `tl_add_mul_sum_add_mul_add_rsqrt_mul_mul_66060d4c_kernel` | 3.895 |  | — | — | — | 0.881 | 1.085 | 0.818 | 0.664 |
+| TileLang Ascend | `tl_mm_add_add_b0ab0422_kernel` | 40.123 |  | 38.302 | 0.092 | 5.277 | 21.695 | 0.390 | 0.133 | 10.455 |
+| TileLang Ascend | TileLang Ascend 汇总 | 44.018 | 1.46x | 38.302 | 0.092 | 5.277 | 22.576 | 1.475 | 0.951 | 11.119 |
+| TileLang PTO | `tl_add_mul_sum_add_mul_add_rsqrt_mul_mul_0a66146d_kernel` | 5.085 |  | — | — | — | 0.847 | 0.982 | 1.386 | 0.712 |
+| TileLang PTO | `tl_mm_add_add_0cdfcd33_kernel` | 40.591 |  | 38.441 | 0.093 | 5.291 | 20.948 | 0.376 | 0.500 | 10.812 |
+| TileLang PTO | TileLang PTO 汇总 | 45.675 | 1.41x | 38.441 | 0.093 | 5.291 | 21.795 | 1.358 | 1.886 | 11.525 |
 
-### 第 19 组 · Linear
-
-| 后端 | 算子 | kernel(μs) | 加速比 | MAC(μs) | FIXPIPE(μs) | MTE1(μs) | MTE2(μs) | MTE3(μs) | VEC(μs) | SCALAR(μs) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 39.246 | 1.00x | 35.529 | 22.786 | 2.663 | 8.147 | 0.001 | — | 2.339 |
-| Triton | `aclnnMm_MatMulV3Common_MatMulV3` | 39.414 | 1.00x | 35.623 | 22.927 | 2.670 | 8.307 | 0.001 | — | 2.319 |
-| TileLang Ascend | `tl_mm_18f4130e_kernel` | 38.706 | 1.01x | 35.812 | 1.219 | 4.221 | 15.930 | 0.001 | — | 0.966 |
-| TileLang PTO | `tl_mm_4dd1757b_kernel` | 39.041 | 1.01x | 36.028 | 1.441 | 4.246 | 15.106 | 0.001 | — | 0.977 |
-
-### 第 20 组 · Linear
+### 第 18 组 · Linear + silu + Linear + mul
 
 | 后端 | 算子 | kernel(μs) | 加速比 | MAC(μs) | FIXPIPE(μs) | MTE1(μs) | MTE2(μs) | MTE3(μs) | VEC(μs) | SCALAR(μs) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 41.232 | 1.00x | 37.817 | 24.621 | 5.076 | 14.417 | 0.001 | — | 3.975 |
-| Triton | `aclnnMm_MatMulV3Common_MatMulV3` | 41.130 | 1.00x | 37.805 | 24.740 | 5.074 | 14.518 | 0.001 | — | 3.884 |
-| TileLang Ascend | `tl_mm_d0dcf733_kernel` | 39.981 | 1.03x | 37.858 | 0.578 | 5.269 | 27.635 | 0.001 | — | 0.941 |
-| TileLang PTO | `tl_mm_99057651_kernel` | 39.957 | 1.03x | 37.835 | 0.583 | 5.237 | 28.243 | 0.001 | — | 1.093 |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 39.223 |  | 35.411 | 22.726 | 2.654 | 8.989 | 0.001 | — | 2.346 |
+| Eager | `aclnnSilu_SiluAiCore_Swish` | 3.904 |  | — | — | — | 0.696 | 0.320 | 0.462 | 0.693 |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 39.233 |  | 35.553 | 22.803 | 2.665 | 7.958 | 0.001 | — | 2.313 |
+| Eager | `aclnnMul_MulAiCore_Mul` | 3.868 |  | — | — | — | 1.749 | 0.926 | 0.373 | 0.824 |
+| Eager | 单算子汇总 | 86.228 | 1.00x | 70.964 | 45.528 | 5.319 | 19.392 | 1.248 | 0.835 | 6.175 |
+| Triton | `aclnnMm_MatMulV3Common_MatMulV3` | 39.505 |  | 35.418 | 23.047 | 2.655 | 8.784 | 0.001 | — | 2.347 |
+| Triton | `aclnnMm_MatMulV3Common_MatMulV3` | 39.283 |  | 35.540 | 22.800 | 2.664 | 8.381 | 0.001 | — | 2.348 |
+| Triton | `triton_poi_fused_matmul_silu_6` | 4.092 |  | — | — | — | 1.274 | 0.496 | 0.570 | 0.852 |
+| Triton | Triton 汇总 | 82.881 | 1.04x | 70.958 | 45.847 | 5.319 | 18.439 | 0.498 | 0.570 | 5.547 |
+| TileLang Ascend | `tl_mm_18f4130e_kernel` | 38.682 |  | 35.854 | 0.997 | 4.227 | 20.469 | 0.001 | — | 0.942 |
+| TileLang Ascend | `tl_mm_neg_exp_add_div_mul_c4f1ecd5_kernel` | 38.980 |  | 36.049 | 0.223 | 4.255 | 15.189 | 0.674 | 1.701 | 11.078 |
+| TileLang Ascend | TileLang Ascend 汇总 | 77.662 | 1.11x | 71.903 | 1.220 | 8.481 | 35.658 | 0.675 | 1.701 | 12.020 |
+| TileLang PTO | `tl_mm_4dd1757b_kernel` | 38.198 |  | 35.606 | 0.828 | 4.204 | 17.617 | 0.001 | — | 0.844 |
+| TileLang PTO | `tl_mm_neg_exp_add_div_mul_e9c6aa67_kernel` | 41.062 |  | 35.745 | 0.228 | 4.216 | 14.454 | 0.487 | 1.727 | 25.252 |
+| TileLang PTO | TileLang PTO 汇总 | 79.260 | 1.09x | 71.351 | 1.056 | 8.420 | 32.071 | 0.488 | 1.727 | 26.096 |
 
 ## transformer/qwen3-0_6b-prefill-bf16
 
 | 后端 | 算子个数 | kernel 总耗时 (μs) | 加速比 |
 | --- | ---: | ---: | ---: |
-| Eager | 51 | 197.269 | 1.00x |
+| Eager | 51 | 193.897 | 1.00x |
 | Triton | N/A | N/A | N/A |
-| TileLang Ascend | 15 | 83.894 | 2.35x |
-| TileLang PTO | 15 | 83.483 | 2.36x |
+| TileLang Ascend | 13 | 74.397 | 2.61x |
+| TileLang PTO | 13 | 77.498 | 2.50x |
 
 Triton 诊断失败，未列入分组。
 
@@ -304,149 +286,135 @@ Triton 诊断失败，未列入分组。
 
 | 后端 | 算子 | kernel(μs) | 加速比 | MAC(μs) | FIXPIPE(μs) | MTE1(μs) | MTE2(μs) | MTE3(μs) | VEC(μs) | SCALAR(μs) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | `aclnnInplaceCopy_CastAiCore_Cast` | 2.947 |  | — | — | — | 0.220 | 0.296 | 0.269 | 0.877 |
-| Eager | `aclnnPowTensorScalar_SquareAiCore_Square` | 2.799 |  | — | — | — | 0.227 | 0.359 | 0.075 | 0.989 |
-| Eager | `aclnnMean_ReduceMeanAiCore_ReduceMean` | 4.720 |  | — | — | — | 0.937 | 0.192 | 0.229 | 1.961 |
-| Eager | `aclnnAdds_AddAiCore_Add` | 1.482 |  | — | — | — | 0.139 | 0.116 | 0.147 | 0.726 |
-| Eager | `aclnnRsqrt_RsqrtAiCore_Rsqrt` | 1.473 |  | — | — | — | 0.136 | 0.117 | 0.087 | 0.603 |
-| Eager | `aclnnMul_MulAiCore_Mul` | 4.018 |  | — | — | — | 1.787 | 0.344 | 0.252 | 1.261 |
-| Eager | `aclnnInplaceCopy_CastAiCore_Cast` | 3.331 |  | — | — | — | 0.239 | 0.348 | 0.305 | 1.286 |
-| Eager | `aclnnMul_MulAiCore_Mul` | 3.493 |  | — | — | — | 0.811 | 0.235 | 0.581 | 1.559 |
-| Eager | 单算子汇总 | 24.263 | 1.00x | — | — | — | 4.496 | 2.006 | 1.946 | 9.262 |
-| TileLang Ascend | `tl_cast_cast_cast_mul_sum_cast_cast_cast_mu_d77ae12d_kernel` | 3.825 | 6.34x | — | — | — | 0.675 | 0.965 | 1.147 | 0.913 |
-| TileLang PTO | `tl_cast_cast_cast_mul_sum_cast_cast_cast_mu_0a3fed5c_kernel` | 4.605 | 5.27x | — | — | — | 0.692 | 0.983 | 1.632 | 0.988 |
+| Eager | `aclnnInplaceCopy_CastAiCore_Cast` | 3.123 |  | — | — | — | 0.214 | 0.289 | 0.276 | 0.960 |
+| Eager | `aclnnPowTensorScalar_SquareAiCore_Square` | 2.713 |  | — | — | — | 0.227 | 0.361 | 0.076 | 0.847 |
+| Eager | `aclnnMean_ReduceMeanAiCore_ReduceMean` | 4.466 |  | — | — | — | 0.857 | 0.188 | 0.226 | 1.873 |
+| Eager | `aclnnAdds_AddAiCore_Add` | 1.388 |  | — | — | — | 0.119 | 0.086 | 0.142 | 0.636 |
+| Eager | `aclnnRsqrt_RsqrtAiCore_Rsqrt` | 1.462 |  | — | — | — | 0.111 | 0.085 | 0.106 | 0.604 |
+| Eager | `aclnnMul_MulAiCore_Mul` | 3.957 |  | — | — | — | 1.780 | 0.338 | 0.249 | 1.221 |
+| Eager | `aclnnInplaceCopy_CastAiCore_Cast` | 3.244 |  | — | — | — | 0.244 | 0.352 | 0.388 | 0.986 |
+| Eager | `aclnnMul_MulAiCore_Mul` | 3.401 |  | — | — | — | 0.815 | 0.233 | 0.574 | 1.495 |
+| Eager | 单算子汇总 | 23.755 | 1.00x | — | — | — | 4.368 | 1.934 | 2.037 | 8.621 |
+| TileLang Ascend | `tl_cast_cast_cast_mul_sum_cast_cast_cast_mu_d77ae12d_kernel` | 4.013 | 5.92x | — | — | — | 0.806 | 0.979 | 1.230 | 0.917 |
+| TileLang PTO | `tl_cast_cast_cast_mul_sum_cast_cast_cast_mu_0a3fed5c_kernel` | 4.675 | 5.08x | — | — | — | 0.690 | 0.980 | 1.519 | 1.017 |
 
 ### 第 02 组 · Linear
 
 | 后端 | 算子 | kernel(μs) | 加速比 | MAC(μs) | FIXPIPE(μs) | MTE1(μs) | MTE2(μs) | MTE3(μs) | VEC(μs) | SCALAR(μs) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 6.964 | 1.00x | 2.006 | 4.785 | 1.242 | 4.161 | 0.001 | — | 1.902 |
-| TileLang Ascend | `tl_mm_199fd140_kernel` | 6.069 | 1.15x | 2.183 | 0.632 | 1.889 | 4.177 | 0.001 | — | 0.563 |
-| TileLang PTO | `tl_mm_b4b3caac_kernel` | 5.968 | 1.17x | 2.194 | 0.629 | 1.837 | 4.204 | 0.001 | — | 0.506 |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 6.687 | 1.00x | 1.977 | 4.539 | 1.225 | 3.932 | 0.001 | — | 1.884 |
+| TileLang Ascend | `tl_mm_199fd140_kernel` | 6.618 | 1.01x | 2.346 | 0.823 | 1.992 | 4.481 | 0.001 | — | 0.611 |
+| TileLang PTO | `tl_mm_b4b3caac_kernel` | 6.072 | 1.10x | 2.198 | 0.589 | 1.840 | 4.381 | 0.001 | — | 0.585 |
 
 ### 第 04 组 · Q 分支 RMSNorm + RoPE
 
 | 后端 | 算子 | kernel(μs) | 加速比 | MAC(μs) | FIXPIPE(μs) | MTE1(μs) | MTE2(μs) | MTE3(μs) | VEC(μs) | SCALAR(μs) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | `aclnnInplaceCopy_CastAiCore_Cast` | 2.938 |  | — | — | — | 0.491 | 0.370 | 0.182 | 0.813 |
-| Eager | `aclnnPowTensorScalar_SquareAiCore_Square` | 2.852 |  | — | — | — | 0.323 | 0.319 | 0.107 | 0.985 |
-| Eager | `aclnnMean_ReduceMeanAiCore_ReduceMean` | 3.483 |  | — | — | — | 0.909 | 0.237 | 0.276 | 1.581 |
-| Eager | `aclnnAdds_AddAiCore_Add` | 2.094 |  | — | — | — | 0.281 | 0.441 | 0.337 | 0.911 |
-| Eager | `aclnnRsqrt_RsqrtAiCore_Rsqrt` | 1.743 |  | — | — | — | 0.147 | 0.134 | 0.330 | 0.621 |
-| Eager | `aclnnMul_MulAiCore_Mul` | 4.644 |  | — | — | — | 2.017 | 0.351 | 0.271 | 1.510 |
-| Eager | `aclnnInplaceCopy_CastAiCore_Cast` | 3.127 |  | — | — | — | 0.360 | 0.388 | 0.209 | 1.614 |
-| Eager | `aclnnMul_MulAiCore_Mul` | 4.028 |  | — | — | — | 0.932 | 0.248 | 0.552 | 1.776 |
-| Eager | `aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 3.946 |  | — | — | — | 0.918 | 0.182 | 0.562 | 1.547 |
-| Eager | 单算子汇总 | 28.855 | 1.00x | — | — | — | 6.378 | 2.670 | 2.827 | 11.360 |
-| TileLang Ascend | `tl_rmsnorm_rope_c3bb3299_kernel` | 4.780 | 6.04x | — | — | — | 0.475 | 0.426 | 2.571 | 0.560 |
-| TileLang PTO | `tl_rmsnorm_rope_e26325f7_kernel` | 4.783 | 6.03x | — | — | — | 0.475 | 0.425 | 2.585 | 0.548 |
+| Eager | `aclnnInplaceCopy_CastAiCore_Cast` | 2.990 |  | — | — | — | 0.461 | 0.387 | 0.168 | 0.891 |
+| Eager | `aclnnPowTensorScalar_SquareAiCore_Square` | 2.755 |  | — | — | — | 0.327 | 0.322 | 0.107 | 0.836 |
+| Eager | `aclnnMean_ReduceMeanAiCore_ReduceMean` | 3.328 |  | — | — | — | 0.963 | 0.169 | 0.283 | 1.534 |
+| Eager | `aclnnAdds_AddAiCore_Add` | 1.958 |  | — | — | — | 0.254 | 0.341 | 0.342 | 0.815 |
+| Eager | `aclnnRsqrt_RsqrtAiCore_Rsqrt` | 1.752 |  | — | — | — | 0.157 | 0.119 | 0.328 | 0.617 |
+| Eager | `aclnnMul_MulAiCore_Mul` | 4.472 |  | — | — | — | 1.953 | 0.348 | 0.269 | 1.431 |
+| Eager | `aclnnInplaceCopy_CastAiCore_Cast` | 2.928 |  | — | — | — | 0.379 | 0.396 | 0.266 | 1.246 |
+| Eager | `aclnnMul_MulAiCore_Mul` | 3.934 |  | — | — | — | 0.888 | 0.250 | 0.554 | 1.740 |
+| Eager | `aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 4.098 |  | — | — | — | 0.939 | 0.262 | 0.563 | 1.553 |
+| Eager | 单算子汇总 | 28.215 | 1.00x | — | — | — | 6.321 | 2.595 | 2.881 | 10.665 |
+| TileLang Ascend | `tl_rmsnorm_rope_c3bb3299_kernel` | 4.809 | 5.87x | — | — | — | 0.541 | 0.414 | 2.566 | 0.530 |
+| TileLang PTO | `tl_rmsnorm_rope_e26325f7_kernel` | 4.802 | 5.88x | — | — | — | 0.461 | 0.420 | 2.597 | 0.520 |
 
 ### 第 05 组 · Linear
 
 | 后端 | 算子 | kernel(μs) | 加速比 | MAC(μs) | FIXPIPE(μs) | MTE1(μs) | MTE2(μs) | MTE3(μs) | VEC(μs) | SCALAR(μs) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 5.748 | 1.00x | 1.146 | 3.669 | 0.913 | 3.054 | 0.001 | — | 1.820 |
-| TileLang Ascend | `tl_mm_85f87b75_kernel` | 4.970 | 1.16x | 1.281 | 0.402 | 1.370 | 3.520 | 0.001 | — | 0.607 |
-| TileLang PTO | `tl_mm_f5b87d94_kernel` | 4.367 | 1.32x | 1.332 | 0.403 | 1.422 | 2.864 | 0.001 | — | 0.541 |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 5.518 | 1.00x | 1.151 | 3.436 | 0.917 | 2.815 | 0.001 | — | 1.840 |
+| TileLang Ascend | `tl_mm_d2ff12cf_kernel` | 4.191 | 1.32x | 1.376 | 0.400 | 1.545 | 2.720 | 0.001 | — | 0.531 |
+| TileLang PTO | `tl_mm_5f801acc_kernel` | 4.289 | 1.29x | 1.418 | 0.415 | 1.583 | 2.741 | 0.001 | — | 0.553 |
 
 ### 第 07 组 · K 分支 RMSNorm + RoPE
 
 | 后端 | 算子 | kernel(μs) | 加速比 | MAC(μs) | FIXPIPE(μs) | MTE1(μs) | MTE2(μs) | MTE3(μs) | VEC(μs) | SCALAR(μs) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | `aclnnInplaceCopy_CastAiCore_Cast` | 2.841 |  | — | — | — | 0.520 | 0.211 | 0.172 | 1.198 |
-| Eager | `aclnnPowTensorScalar_SquareAiCore_Square` | 2.589 |  | — | — | — | 0.235 | 0.280 | 0.082 | 1.010 |
-| Eager | `aclnnMean_ReduceMeanAiCore_ReduceMean` | 3.018 |  | — | — | — | 0.975 | 0.172 | 0.249 | 1.405 |
-| Eager | `aclnnAdds_AddAiCore_Add` | 1.835 |  | — | — | — | 0.248 | 0.311 | 0.297 | 0.853 |
-| Eager | `aclnnRsqrt_RsqrtAiCore_Rsqrt` | 1.931 |  | — | — | — | 0.303 | 0.271 | 0.304 | 0.561 |
-| Eager | `aclnnMul_MulAiCore_Mul` | 4.299 |  | — | — | — | 2.036 | 0.352 | 0.259 | 1.294 |
-| Eager | `aclnnInplaceCopy_CastAiCore_Cast` | 3.389 |  | — | — | — | 0.257 | 0.364 | 0.269 | 1.811 |
-| Eager | `aclnnMul_MulAiCore_Mul` | 3.270 |  | — | — | — | 0.759 | 0.236 | 0.517 | 1.471 |
-| Eager | `aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 3.401 |  | — | — | — | 0.977 | 0.342 | 0.285 | 1.847 |
-| Eager | 单算子汇总 | 26.573 | 1.00x | — | — | — | 6.309 | 2.539 | 2.433 | 11.451 |
-| TileLang Ascend | `tl_rmsnorm_rope_abcb6d81_kernel` | 3.827 | 6.94x | — | — | — | 0.244 | 0.430 | 1.601 | 0.557 |
-| TileLang PTO | `tl_rmsnorm_rope_6d69f75a_kernel` | 3.895 | 6.82x | — | — | — | 0.234 | 0.436 | 1.620 | 0.531 |
+| Eager | `aclnnInplaceCopy_CastAiCore_Cast` | 2.936 |  | — | — | — | 0.501 | 0.202 | 0.195 | 1.234 |
+| Eager | `aclnnPowTensorScalar_SquareAiCore_Square` | 2.471 |  | — | — | — | 0.238 | 0.280 | 0.085 | 0.841 |
+| Eager | `aclnnMean_ReduceMeanAiCore_ReduceMean` | 3.059 |  | — | — | — | 0.970 | 0.227 | 0.246 | 1.381 |
+| Eager | `aclnnAdds_AddAiCore_Add` | 1.825 |  | — | — | — | 0.240 | 0.449 | 0.301 | 0.752 |
+| Eager | `aclnnRsqrt_RsqrtAiCore_Rsqrt` | 1.944 |  | — | — | — | 0.315 | 0.261 | 0.303 | 0.547 |
+| Eager | `aclnnMul_MulAiCore_Mul` | 4.245 |  | — | — | — | 1.984 | 0.346 | 0.257 | 1.293 |
+| Eager | `aclnnInplaceCopy_CastAiCore_Cast` | 3.138 |  | — | — | — | 0.262 | 0.369 | 0.318 | 1.418 |
+| Eager | `aclnnMul_MulAiCore_Mul` | 3.235 |  | — | — | — | 0.755 | 0.235 | 0.514 | 1.455 |
+| Eager | `aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 3.357 |  | — | — | — | 0.969 | 0.344 | 0.287 | 1.813 |
+| Eager | 单算子汇总 | 26.209 | 1.00x | — | — | — | 6.233 | 2.712 | 2.505 | 10.734 |
+| TileLang Ascend | `tl_rmsnorm_rope_abcb6d81_kernel` | 3.860 | 6.79x | — | — | — | 0.283 | 0.440 | 1.607 | 0.526 |
+| TileLang PTO | `tl_rmsnorm_rope_6d69f75a_kernel` | 3.837 | 6.83x | — | — | — | 0.232 | 0.434 | 1.612 | 0.559 |
 
 ### 第 08 组 · Linear
 
 | 后端 | 算子 | kernel(μs) | 加速比 | MAC(μs) | FIXPIPE(μs) | MTE1(μs) | MTE2(μs) | MTE3(μs) | VEC(μs) | SCALAR(μs) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 5.737 | 1.00x | 1.141 | 3.676 | 0.909 | 3.057 | 0.001 | — | 1.804 |
-| TileLang Ascend | `tl_mm_85f87b75_kernel` | 5.059 | 1.13x | 1.300 | 0.271 | 1.337 | 3.716 | 0.001 | — | 0.600 |
-| TileLang PTO | `tl_mm_f5b87d94_kernel` | 4.400 | 1.30x | 1.306 | 0.284 | 1.388 | 3.041 | 0.001 | — | 0.609 |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 5.483 | 1.00x | 1.146 | 3.449 | 0.913 | 2.830 | 0.001 | — | 1.794 |
+| TileLang Ascend | `tl_mm_d2ff12cf_kernel` | 4.187 | 1.31x | 1.414 | 0.290 | 1.588 | 2.838 | 0.001 | — | 0.624 |
+| TileLang PTO | `tl_mm_5f801acc_kernel` | 4.129 | 1.33x | 1.394 | 0.290 | 1.557 | 2.798 | 0.001 | — | 0.640 |
 
 ### 第 13 组 · scaled_dot_product_attention + transpose + flatten
 
 | 后端 | 算子 | kernel(μs) | 加速比 | MAC(μs) | FIXPIPE(μs) | MTE1(μs) | MTE2(μs) | MTE3(μs) | VEC(μs) | SCALAR(μs) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | `aclnnLogicalNot_LogicalNotAiCore_LogicalNot` | 1.840 |  | — | — | — | 0.157 | 0.257 | 0.201 | 0.584 |
-| Eager | `aclnnFlashAttentionScoreV4_TransposeAiCore_Transpose` × 3 | 14.162 |  | — | — | — | 2.830 | 0.009 | 4.635 | 5.230 |
-| Eager | `aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 9.446 |  | 1.053 | 0.570 | 0.499 | 1.492 | 0.435 | 1.480 | 10.253 |
-| Eager | `aclnnInplaceCopy_TransposeAiCore_Transpose` | 5.392 |  | — | — | — | 1.058 | 0.003 | 2.070 | 1.739 |
-| Eager | 单算子汇总 | 30.839 | 1.00x | 1.053 | 0.570 | 0.499 | 5.536 | 0.704 | 8.386 | 17.806 |
-| TileLang Ascend | `tl_logical_not_07b7d0af_kernel` | 2.228 |  | — | — | — | 0.170 | 0.429 | 0.067 | 0.526 |
-| TileLang Ascend | `aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 9.310 |  | 0.992 | 0.531 | 0.470 | 2.016 | 0.779 | 1.300 | 9.896 |
-| TileLang Ascend | TileLang Ascend 汇总 | 11.538 | 2.67x | 0.992 | 0.531 | 0.470 | 2.186 | 1.208 | 1.367 | 10.422 |
-| TileLang PTO | `tl_logical_not_160190b7_kernel` | 2.170 |  | — | — | — | 0.173 | 0.422 | 0.065 | 0.476 |
-| TileLang PTO | `aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 9.456 |  | 1.013 | 0.542 | 0.481 | 2.083 | 0.793 | 1.426 | 9.688 |
-| TileLang PTO | TileLang PTO 汇总 | 11.625 | 2.65x | 1.013 | 0.542 | 0.481 | 2.256 | 1.215 | 1.491 | 10.164 |
+| Eager | `aclnnLogicalNot_LogicalNotAiCore_LogicalNot` | 1.875 |  | — | — | — | 0.151 | 0.305 | 0.196 | 0.584 |
+| Eager | `aclnnFlashAttentionScoreV4_TransposeAiCore_Transpose` × 3 | 13.922 |  | — | — | — | 2.829 | 0.009 | 4.488 | 5.190 |
+| Eager | `aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 9.013 |  | 1.009 | 0.546 | 0.479 | 1.496 | 0.435 | 1.480 | 9.916 |
+| Eager | `aclnnInplaceCopy_TransposeAiCore_Transpose` | 5.334 |  | — | — | — | 0.908 | 0.003 | 2.050 | 1.866 |
+| Eager | 单算子汇总 | 30.144 | 1.00x | 1.009 | 0.546 | 0.479 | 5.384 | 0.752 | 8.214 | 17.557 |
+| TileLang Ascend | `tl_logical_not_07b7d0af_kernel` | 2.483 |  | — | — | — | 0.384 | 0.458 | 0.068 | 0.513 |
+| TileLang Ascend | `aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 9.265 |  | 0.998 | 0.533 | 0.473 | 2.087 | 0.703 | 1.378 | 9.672 |
+| TileLang Ascend | TileLang Ascend 汇总 | 11.748 | 2.57x | 0.998 | 0.533 | 0.473 | 2.471 | 1.161 | 1.446 | 10.184 |
+| TileLang PTO | `tl_logical_not_160190b7_kernel` | 2.197 |  | — | — | — | 0.165 | 0.410 | 0.123 | 0.511 |
+| TileLang PTO | `aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 9.730 |  | 1.030 | 0.551 | 0.489 | 2.070 | 0.769 | 1.424 | 10.033 |
+| TileLang PTO | TileLang PTO 汇总 | 11.927 | 2.53x | 1.030 | 0.551 | 0.489 | 2.235 | 1.179 | 1.547 | 10.544 |
 
 ### 第 14 组 · Linear
 
 | 后端 | 算子 | kernel(μs) | 加速比 | MAC(μs) | FIXPIPE(μs) | MTE1(μs) | MTE2(μs) | MTE3(μs) | VEC(μs) | SCALAR(μs) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 7.946 | 1.00x | 2.280 | 2.757 | 1.815 | 5.282 | 0.001 | — | 2.371 |
-| TileLang Ascend | `tl_mm_b0e1869d_kernel` | 7.083 | 1.12x | 2.529 | 0.379 | 2.724 | 5.635 | 0.001 | — | 0.809 |
-| TileLang PTO | `tl_mm_ff0b3395_kernel` | 7.135 | 1.11x | 2.559 | 0.383 | 2.753 | 5.684 | 0.001 | — | 0.785 |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 7.511 | 1.00x | 2.236 | 2.635 | 1.779 | 4.944 | 0.001 | — | 2.288 |
+| TileLang Ascend | `tl_mm_55f482e6_kernel` | 6.081 | 1.24x | 2.672 | 0.389 | 2.950 | 4.531 | 0.001 | — | 0.858 |
+| TileLang PTO | `tl_mm_4067444b_kernel` | 6.186 | 1.21x | 2.676 | 0.384 | 2.982 | 4.677 | 0.001 | — | 0.898 |
 
-### 第 15 组 · add + float + square + mean + add + rsqrt + mul + to + mul + add
-
-| 后端 | 算子 | kernel(μs) | 加速比 | MAC(μs) | FIXPIPE(μs) | MTE1(μs) | MTE2(μs) | MTE3(μs) | VEC(μs) | SCALAR(μs) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | `aclnnAdd_AddAiCore_Add` | 2.725 |  | — | — | — | 0.852 | 0.634 | 0.385 | 0.940 |
-| Eager | `aclnnInplaceCopy_CastAiCore_Cast` | 2.843 |  | — | — | — | 0.234 | 0.315 | 0.217 | 1.133 |
-| Eager | `aclnnPowTensorScalar_SquareAiCore_Square` | 2.481 |  | — | — | — | 0.244 | 0.334 | 0.091 | 0.895 |
-| Eager | `aclnnMean_ReduceMeanAiCore_ReduceMean` | 4.679 |  | — | — | — | 0.869 | 0.200 | 0.236 | 1.845 |
-| Eager | `aclnnAdds_AddAiCore_Add` | 1.513 |  | — | — | — | 0.138 | 0.247 | 0.147 | 0.609 |
-| Eager | `aclnnRsqrt_RsqrtAiCore_Rsqrt` | 1.449 |  | — | — | — | 0.136 | 0.117 | 0.088 | 0.602 |
-| Eager | `aclnnMul_MulAiCore_Mul` | 4.027 |  | — | — | — | 1.816 | 0.345 | 0.252 | 1.241 |
-| Eager | `aclnnInplaceCopy_CastAiCore_Cast` | 3.128 |  | — | — | — | 0.240 | 0.348 | 0.297 | 0.845 |
-| Eager | `aclnnMul_MulAiCore_Mul` | 3.423 |  | — | — | — | 0.822 | 0.232 | 0.576 | 1.475 |
-| Eager | `aclnnAdd_AddAiCore_Add` | 2.726 |  | — | — | — | 0.844 | 0.627 | 0.384 | 0.955 |
-| Eager | 单算子汇总 | 28.994 | 1.00x | — | — | — | 6.196 | 3.400 | 2.674 | 10.539 |
-| TileLang Ascend | `tl_cast_cast_cast_cast_add_cast_cast_cast_c_b11b56cf_kernel` | 4.014 |  | — | — | — | 0.951 | 0.979 | 1.141 | 0.946 |
-| TileLang Ascend | `tl_cast_cast_cast_cast_add_cast_cast_cast_c_2ff50c8d_kernel` | 2.979 |  | — | — | — | 0.672 | 0.505 | 0.469 | 0.629 |
-| TileLang Ascend | TileLang Ascend 汇总 | 6.992 | 4.15x | — | — | — | 1.623 | 1.484 | 1.609 | 1.574 |
-| TileLang PTO | `tl_cast_cast_cast_cast_add_cast_cast_cast_c_bd116b2d_kernel` | 5.060 |  | — | — | — | 0.992 | 0.985 | 2.070 | 1.049 |
-| TileLang PTO | `tl_cast_cast_cast_cast_add_cast_cast_cast_c_9e71afdf_kernel` | 3.035 |  | — | — | — | 0.605 | 0.510 | 0.468 | 0.583 |
-| TileLang PTO | TileLang PTO 汇总 | 8.096 | 3.58x | — | — | — | 1.598 | 1.495 | 2.538 | 1.632 |
-
-### 第 16 组 · Linear + silu + mul
+### 第 15 组 · add + float + square + mean + add + rsqrt + mul + to + mul + Linear + add
 
 | 后端 | 算子 | kernel(μs) | 加速比 | MAC(μs) | FIXPIPE(μs) | MTE1(μs) | MTE2(μs) | MTE3(μs) | VEC(μs) | SCALAR(μs) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 7.914 |  | 2.428 | 3.038 | 1.634 | 4.294 | 0.001 | — | 2.009 |
-| Eager | `aclnnSilu_SiluAiCore_Swish` | 3.282 |  | — | — | — | 0.453 | 0.332 | 0.541 | 0.732 |
-| Eager | `aclnnMul_MulAiCore_Mul` | 2.995 |  | — | — | — | 1.029 | 0.674 | 0.711 | 0.902 |
-| Eager | 单算子汇总 | 14.192 | 1.00x | 2.428 | 3.038 | 1.634 | 5.776 | 1.007 | 1.252 | 3.643 |
-| TileLang Ascend | `tl_mm_1ce5ad41_kernel` | 6.627 |  | 2.844 | 0.693 | 2.252 | 4.563 | 0.001 | — | 0.589 |
-| TileLang Ascend | `tl_cast_cast_neg_exp_add_div_cast_cast_cast_6560235c_kernel` | 4.982 |  | — | — | — | 1.960 | 2.193 | 2.834 | 0.664 |
-| TileLang Ascend | TileLang Ascend 汇总 | 11.609 | 1.22x | 2.844 | 0.693 | 2.252 | 6.523 | 2.194 | 2.834 | 1.252 |
-| TileLang PTO | `tl_mm_781bfb8b_kernel` | 6.593 |  | 2.855 | 0.697 | 2.226 | 4.646 | 0.001 | — | 0.529 |
-| TileLang PTO | `tl_cast_cast_neg_exp_add_div_cast_cast_cast_bb9560d5_kernel` | 4.965 |  | — | — | — | 1.935 | 2.355 | 2.783 | 0.635 |
-| TileLang PTO | TileLang PTO 汇总 | 11.559 | 1.23x | 2.855 | 0.697 | 2.226 | 6.581 | 2.356 | 2.783 | 1.164 |
+| Eager | `aclnnAdd_AddAiCore_Add` | 2.721 |  | — | — | — | 0.829 | 0.626 | 0.379 | 0.979 |
+| Eager | `aclnnInplaceCopy_CastAiCore_Cast` | 3.057 |  | — | — | — | 0.232 | 0.401 | 0.197 | 1.318 |
+| Eager | `aclnnPowTensorScalar_SquareAiCore_Square` | 2.474 |  | — | — | — | 0.246 | 0.329 | 0.085 | 0.909 |
+| Eager | `aclnnMean_ReduceMeanAiCore_ReduceMean` | 4.785 |  | — | — | — | 0.945 | 0.180 | 0.229 | 1.845 |
+| Eager | `aclnnAdds_AddAiCore_Add` | 1.499 |  | — | — | — | 0.124 | 0.101 | 0.140 | 0.734 |
+| Eager | `aclnnRsqrt_RsqrtAiCore_Rsqrt` | 1.443 |  | — | — | — | 0.121 | 0.101 | 0.096 | 0.587 |
+| Eager | `aclnnMul_MulAiCore_Mul` | 3.988 |  | — | — | — | 1.791 | 0.341 | 0.250 | 1.237 |
+| Eager | `aclnnInplaceCopy_CastAiCore_Cast` | 3.288 |  | — | — | — | 0.237 | 0.346 | 0.309 | 0.923 |
+| Eager | `aclnnMul_MulAiCore_Mul` | 3.518 |  | — | — | — | 0.829 | 0.237 | 0.581 | 1.571 |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 9.255 |  | 3.294 | 2.480 | 2.621 | 6.639 | 0.001 | — | 2.818 |
+| Eager | `aclnnAdd_AddAiCore_Add` | 2.723 |  | — | — | — | 0.834 | 0.631 | 0.390 | 0.971 |
+| Eager | 单算子汇总 | 38.751 | 1.00x | 3.294 | 2.480 | 2.621 | 12.828 | 3.295 | 2.657 | 13.889 |
+| TileLang Ascend | `tl_cast_cast_cast_cast_add_cast_cast_cast_c_b11b56cf_kernel` | 4.155 |  | — | — | — | 1.026 | 0.985 | 1.211 | 0.934 |
+| TileLang Ascend | `tl_mm_cast_cast_cast_cast_add_cast_cast_cas_6e192ca6_kernel` | 8.933 |  | 4.082 | 0.105 | 4.479 | 7.534 | 0.295 | 0.236 | 5.544 |
+| TileLang Ascend | TileLang Ascend 汇总 | 13.088 | 2.96x | 4.082 | 0.105 | 4.479 | 8.560 | 1.280 | 1.447 | 6.478 |
+| TileLang PTO | `tl_cast_cast_cast_cast_add_cast_cast_cast_c_bd116b2d_kernel` | 5.318 |  | — | — | — | 0.957 | 0.994 | 2.163 | 1.068 |
+| TileLang PTO | `tl_mm_cast_cast_cast_cast_add_cast_cast_cas_427a7ebc_kernel` | 10.400 |  | 3.985 | 0.107 | 4.449 | 6.681 | 0.240 | 0.502 | 6.929 |
+| TileLang PTO | TileLang PTO 汇总 | 15.718 | 2.47x | 3.985 | 0.107 | 4.449 | 7.638 | 1.234 | 2.665 | 7.996 |
 
-### 第 17 组 · Linear
+### 第 16 组 · Linear + silu + Linear + mul
 
 | 后端 | 算子 | kernel(μs) | 加速比 | MAC(μs) | FIXPIPE(μs) | MTE1(μs) | MTE2(μs) | MTE3(μs) | VEC(μs) | SCALAR(μs) |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 7.451 | 1.00x | 2.430 | 2.957 | 1.638 | 3.869 | 0.001 | — | 1.996 |
-| TileLang Ascend | `tl_mm_1ce5ad41_kernel` | 6.409 | 1.16x | 2.983 | 0.799 | 2.499 | 4.254 | 0.001 | — | 0.683 |
-| TileLang PTO | `tl_mm_781bfb8b_kernel` | 5.924 | 1.26x | 2.847 | 0.664 | 2.346 | 3.993 | 0.001 | — | 0.613 |
-
-### 第 18 组 · Linear
-
-| 后端 | 算子 | kernel(μs) | 加速比 | MAC(μs) | FIXPIPE(μs) | MTE1(μs) | MTE2(μs) | MTE3(μs) | VEC(μs) | SCALAR(μs) |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 9.707 | 1.00x | 3.276 | 2.640 | 2.606 | 7.109 | 0.001 | — | 2.773 |
-| TileLang Ascend | `tl_mm_d0f45704_kernel` | 11.733 | 0.83x | 3.899 | 0.515 | 4.015 | 10.142 | 0.001 | — | 0.954 |
-| TileLang PTO | `tl_mm_58806232_kernel` | 11.125 | 0.87x | 3.758 | 0.388 | 3.894 | 9.637 | 0.001 | — | 0.781 |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 7.927 |  | 2.466 | 3.023 | 1.659 | 4.247 | 0.001 | — | 2.102 |
+| Eager | `aclnnSilu_SiluAiCore_Swish` | 3.396 |  | — | — | — | 0.468 | 0.338 | 0.552 | 0.897 |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 7.469 |  | 2.440 | 2.975 | 1.645 | 3.911 | 0.001 | — | 2.002 |
+| Eager | `aclnnMul_MulAiCore_Mul` | 2.832 |  | — | — | — | 1.055 | 0.631 | 0.726 | 0.739 |
+| Eager | 单算子汇总 | 21.623 | 1.00x | 4.906 | 5.998 | 3.303 | 9.682 | 0.971 | 1.278 | 5.740 |
+| TileLang Ascend | `tl_mm_1ce5ad41_kernel` | 6.635 |  | 2.859 | 0.700 | 2.227 | 4.577 | 0.001 | — | 0.576 |
+| TileLang Ascend | `tl_mm_cast_cast_neg_exp_add_div_cast_cast_c_2e6c809e_kernel` | 9.168 |  | 3.481 | 0.230 | 3.499 | 6.800 | 0.401 | 1.864 | 1.407 |
+| TileLang Ascend | TileLang Ascend 汇总 | 15.803 | 1.37x | 6.340 | 0.930 | 5.726 | 11.377 | 0.402 | 1.864 | 1.984 |
+| TileLang PTO | `tl_mm_781bfb8b_kernel` | 6.578 |  | 2.845 | 0.703 | 2.226 | 4.606 | 0.001 | — | 0.518 |
+| TileLang PTO | `tl_mm_cast_cast_neg_exp_add_div_cast_cast_c_9065795a_kernel` | 9.287 |  | 3.529 | 0.235 | 3.589 | 6.768 | 0.410 | 1.843 | 1.543 |
+| TileLang PTO | TileLang PTO 汇总 | 15.865 | 1.36x | 6.373 | 0.938 | 5.815 | 11.374 | 0.411 | 1.843 | 2.062 |

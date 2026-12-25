@@ -2,7 +2,7 @@
 
 [常规性能报告](report.md) · [算子分析表格](op_table.md)
 
-本次在 7 号卡运行 `aa9117f`，未开启 ACLGraph。分组仅列通过校验的后端，Triton-Ascend 的精度问题见主报告。
+FP32 测例于 2026-12-25 在 7 号卡采集，使用 `644e8cb` 加短 M 块搬运和 UB 预算修复。Qwen3 BF16 同日在 7 号卡采集，另含 BF16 投影分块和 K 流水修复。分组仅列通过校验的后端，Triton-Ascend 的精度问题见主报告。
 
 主报告和诊断各采集 20 次 forward，kernel 名称、核类型和 Block 数逐条一致。分组耗时和流水线数据来自诊断采集。诊断时跟踪 FX 节点替换和原生注意力调用，按同一组原始算子比较各后端。
 
@@ -16,10 +16,10 @@ Qwen3 的 Q、K 分别成组，每组包含按 head 的 RMSNorm 和 RoPE。两�
 
 | 后端 | 常规任务数 | 常规耗时 (µs) | 常规加速比 | 诊断任务数 | 诊断耗时 (µs) | 诊断加速比 | 任务序列 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| Eager | 18 | 105.025 | 1.00× | 18 | 110.770 | 1.00× | 一致 |
-| Triton | 15 | 89.955 | 1.17× | 15 | 94.909 | 1.17× | 一致 |
-| Ascend | 11 | 73.754 | 1.42× | 11 | 76.881 | 1.44× | 一致 |
-| PTO | 11 | 73.141 | 1.44× | 11 | 77.159 | 1.44× | 一致 |
+| Eager | 18 | 104.434 | 1.00× | 18 | 110.394 | 1.00× | 一致 |
+| Triton | 15 | 90.997 | 1.15× | 15 | 95.401 | 1.16× | 一致 |
+| Ascend | 9 | 69.232 | 1.51× | 9 | 72.403 | 1.52× | 一致 |
+| PTO | 9 | 71.052 | 1.47× | 9 | 74.406 | 1.48× | 一致 |
 
 **诊断任务归属（全部采集轮次）**
 
@@ -27,8 +27,8 @@ Qwen3 的 Q、K 分别成组，每组包含按 head 的 RMSNorm 和 RoPE。两�
 | --- | ---: | ---: | --- |
 | Eager | 360/360 | 100.0% | ok |
 | Triton | 300/300 | 100.0% | ok |
-| Ascend | 220/220 | 100.0% | ok |
-| PTO | 220/220 | 100.0% | ok |
+| Ascend | 180/180 | 100.0% | ok |
+| PTO | 180/180 | 100.0% | ok |
 
 ### Group 01 · layer_norm
 
@@ -38,19 +38,19 @@ Qwen3 的 Q、K 分别成组，每组包含按 head 的 RMSNorm 和 RoPE。两�
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnLayerNormWithImplMode_LayerNormV4_LayerNormV4` | 1 | 5.268 | — | — |
-| Triton | `triton_per_fused_native_layer_norm_0` | 1 | 2.617 | -2.651 | 2.01× |
-| Ascend | `tl_sum_div_sub_square_sum_sub_div_add_rsqrt_51b31d04_kernel` | 1 | 2.761 | -2.506 | 1.91× |
-| PTO | `tl_sum_div_sub_square_sum_sub_div_add_rsqrt_f793dcf6_kernel` | 1 | 2.718 | -2.550 | 1.94× |
+| Eager | `aclnnLayerNormWithImplMode_LayerNormV4_LayerNormV4` | 1 | 5.391 | — | — |
+| Triton | `triton_per_fused_native_layer_norm_0` | 1 | 2.612 | -2.780 | 2.06× |
+| Ascend | `tl_sum_div_sub_square_sum_sub_div_add_rsqrt_51b31d04_kernel` | 1 | 2.861 | -2.530 | 1.88× |
+| PTO | `tl_sum_div_sub_square_sum_sub_div_add_rsqrt_f793dcf6_kernel` | 1 | 2.797 | -2.594 | 1.93× |
 
 **Vector 流水线耗时 (µs)**
 
 | 后端 | VEC | Δ VEC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 0.423 | — | 1.013 | — | 1.717 | — | 2.635 | — |
-| Triton | 0.471 | +0.048 | 0.284 | -0.728 | 0.317 | -1.400 | 0.800 | -1.835 |
-| Ascend | 0.765 | +0.342 | 0.599 | -0.414 | 0.415 | -1.302 | 0.535 | -2.100 |
-| PTO | 0.742 | +0.319 | 0.584 | -0.429 | 0.412 | -1.304 | 0.533 | -2.102 |
+| Eager | 0.432 | — | 0.968 | — | 1.900 | — | 2.651 | — |
+| Triton | 0.472 | +0.040 | 0.274 | -0.694 | 0.313 | -1.587 | 0.805 | -1.846 |
+| Ascend | 0.793 | +0.361 | 0.505 | -0.463 | 0.414 | -1.486 | 0.761 | -1.889 |
+| PTO | 0.708 | +0.276 | 0.502 | -0.466 | 0.421 | -1.478 | 0.788 | -1.863 |
 
 ### Group 02 · Linear
 
@@ -60,19 +60,19 @@ Qwen3 的 Q、K 分别成组，每组包含按 head 的 RMSNorm 和 RoPE。两�
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnAddmm_MatMulV3Common_MatMulV3` | 1 | 7.098 | — | — |
-| Triton | `aclnnAddmm_MatMulV3Common_MatMulV3` | 1 | 7.088 | -0.010 | 1.00× |
-| Ascend | `tl_addmm_2b353518_kernel` | 1 | 6.595 | -0.503 | 1.08× |
-| PTO | `tl_addmm_ea7eb78a_kernel` | 1 | 6.551 | -0.547 | 1.08× |
+| Eager | `aclnnAddmm_MatMulV3Common_MatMulV3` | 1 | 7.084 | — | — |
+| Triton | `aclnnAddmm_MatMulV3Common_MatMulV3` | 1 | 7.112 | +0.028 | 1.00× |
+| Ascend | `tl_addmm_2b353518_kernel` | 1 | 6.423 | -0.661 | 1.10× |
+| PTO | `tl_addmm_ea7eb78a_kernel` | 1 | 6.464 | -0.620 | 1.10× |
 
 **Cube 流水线耗时 (µs)**
 
 | 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE1 | Δ MTE1 | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 4.067 | — | 5.202 | — | 0.849 | — | 2.534 | — | 0.001 | — | 1.626 | — |
-| Triton | 4.075 | +0.008 | 5.190 | -0.012 | 0.850 | +0.002 | 2.500 | -0.034 | 0.001 | 0.000 | 1.648 | +0.022 |
-| Ascend | 4.343 | +0.276 | 0.053 | -5.149 | 1.324 | +0.476 | 4.142 | +1.608 | 0.001 | 0.000 | 1.021 | -0.605 |
-| PTO | 4.328 | +0.261 | 0.054 | -5.149 | 1.332 | +0.483 | 4.165 | +1.631 | 0.001 | 0.000 | 1.015 | -0.611 |
+| Eager | 4.077 | — | 5.206 | — | 0.851 | — | 2.543 | — | 0.001 | — | 1.640 | — |
+| Triton | 4.093 | +0.016 | 5.202 | -0.004 | 0.854 | +0.004 | 2.502 | -0.041 | 0.001 | 0.000 | 1.681 | +0.040 |
+| Ascend | 4.270 | +0.193 | 0.053 | -5.154 | 1.331 | +0.480 | 4.144 | +1.601 | 0.001 | 0.000 | 0.959 | -0.682 |
+| PTO | 4.304 | +0.227 | 0.054 | -5.153 | 1.320 | +0.469 | 4.124 | +1.580 | 0.001 | 0.000 | 1.004 | -0.636 |
 
 **Vector 流水线耗时 (µs)**
 
@@ -80,8 +80,8 @@ Qwen3 的 Q、K 分别成组，每组包含按 head 的 RMSNorm 和 RoPE。两�
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Eager | — | — | — | — | — | — | — | — |
 | Triton | — | — | — | — | — | — | — | — |
-| Ascend | 0.055 | N/A | 0.097 | N/A | 0.167 | N/A | 0.913 | N/A |
-| PTO | 0.041 | N/A | 0.099 | N/A | 0.165 | N/A | 0.966 | N/A |
+| Ascend | 0.055 | N/A | 0.103 | N/A | 0.167 | N/A | 0.778 | N/A |
+| PTO | 0.041 | N/A | 0.102 | N/A | 0.166 | N/A | 0.854 | N/A |
 
 ### Group 03 · view
 
@@ -103,19 +103,19 @@ Qwen3 的 Q、K 分别成组，每组包含按 head 的 RMSNorm 和 RoPE。两�
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnAddmm_MatMulV3Common_MatMulV3` | 1 | 6.948 | — | — |
-| Triton | `aclnnAddmm_MatMulV3Common_MatMulV3` | 1 | 6.941 | -0.007 | 1.00× |
-| Ascend | `tl_addmm_2b353518_kernel` | 1 | 6.420 | -0.528 | 1.08× |
-| PTO | `tl_addmm_ea7eb78a_kernel` | 1 | 6.464 | -0.484 | 1.07× |
+| Eager | `aclnnAddmm_MatMulV3Common_MatMulV3` | 1 | 6.945 | — | — |
+| Triton | `aclnnAddmm_MatMulV3Common_MatMulV3` | 1 | 6.965 | +0.020 | 1.00× |
+| Ascend | `tl_addmm_2b353518_kernel` | 1 | 6.732 | -0.213 | 1.03× |
+| PTO | `tl_addmm_ea7eb78a_kernel` | 1 | 6.638 | -0.307 | 1.05× |
 
 **Cube 流水线耗时 (µs)**
 
 | 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE1 | Δ MTE1 | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 4.099 | — | 5.040 | — | 0.855 | — | 2.145 | — | 0.001 | — | 1.647 | — |
-| Triton | 4.092 | -0.006 | 5.038 | -0.002 | 0.854 | -0.001 | 2.147 | +0.002 | 0.001 | 0.000 | 1.655 | +0.008 |
-| Ascend | 4.418 | +0.319 | 0.055 | -4.985 | 1.218 | +0.363 | 3.256 | +1.111 | 0.001 | 0.000 | 0.981 | -0.666 |
-| PTO | 4.443 | +0.345 | 0.056 | -4.984 | 1.226 | +0.371 | 3.331 | +1.187 | 0.001 | 0.000 | 1.005 | -0.642 |
+| Eager | 4.103 | — | 5.031 | — | 0.856 | — | 2.143 | — | 0.001 | — | 1.667 | — |
+| Triton | 4.115 | +0.012 | 5.040 | +0.009 | 0.858 | +0.002 | 2.122 | -0.021 | 0.001 | 0.000 | 1.694 | +0.026 |
+| Ascend | 4.513 | +0.410 | 0.056 | -4.975 | 1.224 | +0.368 | 3.131 | +0.987 | 0.001 | 0.000 | 1.252 | -0.415 |
+| PTO | 4.525 | +0.422 | 0.057 | -4.974 | 1.220 | +0.365 | 3.093 | +0.950 | 0.001 | 0.000 | 1.171 | -0.497 |
 
 **Vector 流水线耗时 (µs)**
 
@@ -123,8 +123,8 @@ Qwen3 的 Q、K 分别成组，每组包含按 head 的 RMSNorm 和 RoPE。两�
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Eager | — | — | — | — | — | — | — | — |
 | Triton | — | — | — | — | — | — | — | — |
-| Ascend | 0.055 | N/A | 0.101 | N/A | 0.215 | N/A | 0.655 | N/A |
-| PTO | 0.041 | N/A | 0.100 | N/A | 0.215 | N/A | 0.708 | N/A |
+| Ascend | 0.055 | N/A | 0.102 | N/A | 0.223 | N/A | 0.908 | N/A |
+| PTO | 0.041 | N/A | 0.102 | N/A | 0.223 | N/A | 0.948 | N/A |
 
 ### Group 06 · view
 
@@ -147,18 +147,18 @@ Qwen3 的 Q、K 分别成组，每组包含按 head 的 RMSNorm 和 RoPE。两�
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
 | Eager | `aclnnAddmm_MatMulV3Common_MatMulV3` | 1 | 6.913 | — | — |
-| Triton | `aclnnAddmm_MatMulV3Common_MatMulV3` | 1 | 6.979 | +0.067 | 0.99× |
-| Ascend | `tl_addmm_2b353518_kernel` | 1 | 6.901 | -0.012 | 1.00× |
-| PTO | `tl_addmm_ea7eb78a_kernel` | 1 | 6.879 | -0.034 | 1.00× |
+| Triton | `aclnnAddmm_MatMulV3Common_MatMulV3` | 1 | 6.999 | +0.086 | 0.99× |
+| Ascend | `tl_addmm_2b353518_kernel` | 1 | 6.664 | -0.249 | 1.04× |
+| PTO | `tl_addmm_ea7eb78a_kernel` | 1 | 6.628 | -0.285 | 1.04× |
 
 **Cube 流水线耗时 (µs)**
 
 | 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE1 | Δ MTE1 | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 4.085 | — | 5.041 | — | 0.852 | — | 2.174 | — | 0.001 | — | 1.606 | — |
-| Triton | 4.098 | +0.013 | 5.055 | +0.014 | 0.855 | +0.003 | 2.169 | -0.005 | 0.001 | 0.000 | 1.675 | +0.069 |
-| Ascend | 4.569 | +0.483 | 0.057 | -4.985 | 1.223 | +0.370 | 3.120 | +0.946 | 0.001 | 0.000 | 1.336 | -0.271 |
-| PTO | 4.584 | +0.499 | 0.057 | -4.984 | 1.247 | +0.394 | 3.220 | +1.046 | 0.001 | 0.000 | 1.298 | -0.308 |
+| Eager | 4.099 | — | 5.043 | — | 0.855 | — | 2.160 | — | 0.001 | — | 1.633 | — |
+| Triton | 4.119 | +0.020 | 5.063 | +0.020 | 0.859 | +0.004 | 2.151 | -0.009 | 0.001 | 0.000 | 1.706 | +0.073 |
+| Ascend | 4.496 | +0.397 | 0.056 | -4.987 | 1.212 | +0.357 | 3.111 | +0.951 | 0.001 | 0.000 | 1.215 | -0.417 |
+| PTO | 4.499 | +0.400 | 0.056 | -4.987 | 1.216 | +0.361 | 3.087 | +0.927 | 0.001 | 0.000 | 1.184 | -0.449 |
 
 **Vector 流水线耗时 (µs)**
 
@@ -166,8 +166,8 @@ Qwen3 的 Q、K 分别成组，每组包含按 head 的 RMSNorm 和 RoPE。两�
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
 | Eager | — | — | — | — | — | — | — | — |
 | Triton | — | — | — | — | — | — | — | — |
-| Ascend | 0.055 | N/A | 0.103 | N/A | 0.220 | N/A | 1.075 | N/A |
-| PTO | 0.041 | N/A | 0.103 | N/A | 0.220 | N/A | 1.176 | N/A |
+| Ascend | 0.055 | N/A | 0.097 | N/A | 0.224 | N/A | 0.901 | N/A |
+| PTO | 0.041 | N/A | 0.095 | N/A | 0.223 | N/A | 0.985 | N/A |
 
 ### Group 09 · view
 
@@ -191,28 +191,28 @@ Qwen3 的 Q、K 分别成组，每组包含按 head 的 RMSNorm 和 RoPE。两�
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnFlashAttentionScoreV4_TransposeAiCore_Transpose` × 3<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore`<br>`aclnnInplaceCopy_TransposeAiCore_Transpose` | 5 | 22.350 | — | — |
-| Triton | `aclnnFlashAttentionScoreV4_TransposeAiCore_Transpose` × 3<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore`<br>`triton_poi_fused_clone_transpose_1` | 5 | 19.530 | -2.820 | 1.14× |
-| Ascend | `aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 1 | 6.217 | -16.133 | 3.59× |
-| PTO | `aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 1 | 6.376 | -15.974 | 3.51× |
+| Eager | `aclnnFlashAttentionScoreV4_TransposeAiCore_Transpose` × 3<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore`<br>`aclnnInplaceCopy_TransposeAiCore_Transpose` | 5 | 22.071 | — | — |
+| Triton | `aclnnFlashAttentionScoreV4_TransposeAiCore_Transpose` × 3<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore`<br>`triton_poi_fused_clone_transpose_1` | 5 | 19.821 | -2.250 | 1.11× |
+| Ascend | `aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 1 | 6.201 | -15.870 | 3.56× |
+| PTO | `aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 1 | 6.258 | -15.813 | 3.53× |
 
 **Cube 流水线耗时 (µs)**
 
 | 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE1 | Δ MTE1 | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 1.391 | — | 0.147 | — | 0.214 | — | 0.580 | — | 0.001 | — | 3.349 | — |
-| Triton | 1.384 | -0.007 | 0.147 | -0.001 | 0.213 | -0.001 | 0.574 | -0.006 | 0.001 | 0.000 | 3.325 | -0.024 |
-| Ascend | 1.353 | -0.038 | 0.143 | -0.004 | 0.208 | -0.006 | 0.473 | -0.107 | 0.001 | 0.000 | 3.391 | +0.043 |
-| PTO | 1.377 | -0.014 | 0.146 | -0.002 | 0.212 | -0.002 | 0.482 | -0.098 | 0.001 | 0.000 | 3.572 | +0.223 |
+| Eager | 1.375 | — | 0.146 | — | 0.211 | — | 0.567 | — | 0.001 | — | 3.344 | — |
+| Triton | 1.404 | +0.030 | 0.149 | +0.003 | 0.216 | +0.005 | 0.580 | +0.013 | 0.001 | 0.000 | 3.318 | -0.025 |
+| Ascend | 1.355 | -0.020 | 0.143 | -0.002 | 0.208 | -0.003 | 0.477 | -0.090 | 0.001 | 0.000 | 3.322 | -0.022 |
+| PTO | 1.358 | -0.016 | 0.144 | -0.002 | 0.209 | -0.003 | 0.477 | -0.090 | 0.001 | 0.000 | 3.383 | +0.040 |
 
 **Vector 流水线耗时 (µs)**
 
 | 后端 | VEC | Δ VEC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 3.362 | — | 4.377 | — | 0.533 | — | 10.657 | — |
-| Triton | 2.492 | -0.870 | 3.480 | -0.897 | 0.727 | +0.194 | 9.462 | -1.195 |
-| Ascend | 0.272 | -3.090 | 0.264 | -4.113 | 0.510 | -0.023 | 3.512 | -7.145 |
-| PTO | 0.272 | -3.090 | 0.266 | -4.112 | 0.508 | -0.025 | 3.541 | -7.116 |
+| Eager | 3.330 | — | 4.109 | — | 0.527 | — | 10.788 | — |
+| Triton | 2.440 | -0.889 | 3.713 | -0.396 | 0.730 | +0.203 | 9.515 | -1.273 |
+| Ascend | 0.272 | -3.058 | 0.247 | -3.862 | 0.504 | -0.023 | 3.471 | -7.317 |
+| PTO | 0.272 | -3.058 | 0.269 | -3.840 | 0.507 | -0.020 | 3.517 | -7.271 |
 
 ### Group 12 · Linear + add + layer_norm + Linear + add
 
@@ -226,28 +226,28 @@ Qwen3 的 Q、K 分别成组，每组包含按 head 的 RMSNorm 和 RoPE。两�
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnAddmm_MatMulV3Common_MatMulV3` × 2<br>`aclnnAdd_AddAiCore_Add` × 2<br>`aclnnLayerNormWithImplMode_LayerNormV4_LayerNormV4` | 5 | 35.863 | — | — |
-| Triton | `aclnnMm_MatMulV3Common_MatMulV3` × 2<br>`triton_per_fused_addmm_native_layer_norm_2`<br>`triton_poi_fused_addmm_4` | 4 | 31.071 | -4.792 | 1.15× |
-| Ascend | `tl_mm_479823d7_kernel`<br>`tl_add_add_sum_div_add_add_sub_square_sum_a_98a2b272_kernel`<br>`tl_mm_8a6a0d44_kernel`<br>`tl_add_add_add_add_f44e63c6_kernel` | 4 | 28.858 | -7.005 | 1.24× |
-| PTO | `tl_mm_db013bbf_kernel`<br>`tl_add_add_sum_div_add_add_sub_square_sum_a_8917ced8_kernel`<br>`tl_mm_4096b027_kernel`<br>`tl_add_add_add_add_0db21bab_kernel` | 4 | 29.040 | -6.823 | 1.23× |
+| Eager | `aclnnAddmm_MatMulV3Common_MatMulV3` × 2<br>`aclnnAdd_AddAiCore_Add` × 2<br>`aclnnLayerNormWithImplMode_LayerNormV4_LayerNormV4` | 5 | 35.997 | — | — |
+| Triton | `aclnnMm_MatMulV3Common_MatMulV3` × 2<br>`triton_per_fused_addmm_native_layer_norm_2`<br>`triton_poi_fused_addmm_4` | 4 | 31.097 | -4.900 | 1.16× |
+| Ascend | `tl_mm_479823d7_kernel`<br>`tl_add_add_sum_div_add_add_sub_square_sum_a_98a2b272_kernel`<br>`tl_mm_add_add_add_add_db5af180_kernel` | 3 | 26.612 | -9.385 | 1.35× |
+| PTO | `tl_mm_db013bbf_kernel`<br>`tl_add_add_sum_div_add_add_sub_square_sum_a_8917ced8_kernel`<br>`tl_mm_add_add_add_add_a4b28b92_kernel` | 3 | 26.516 | -9.481 | 1.36× |
 
 **Cube 流水线耗时 (µs)**
 
 | 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE1 | Δ MTE1 | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 19.430 | — | 21.600 | — | 4.114 | — | 14.319 | — | 0.002 | — | 4.525 | — |
-| Triton | 19.467 | +0.036 | 21.506 | -0.094 | 4.116 | +0.001 | 13.548 | -0.771 | 0.002 | 0.000 | 4.446 | -0.079 |
-| Ascend | 19.494 | +0.064 | 0.421 | -21.179 | 5.717 | +1.602 | 19.435 | +5.116 | 0.002 | 0.000 | 1.750 | -2.775 |
-| PTO | 19.499 | +0.068 | 0.425 | -21.175 | 5.736 | +1.621 | 19.430 | +5.111 | 0.002 | 0.000 | 1.773 | -2.751 |
+| Eager | 19.464 | — | 21.601 | — | 4.121 | — | 14.599 | — | 0.002 | — | 4.587 | — |
+| Triton | 19.498 | +0.034 | 21.553 | -0.048 | 4.122 | +0.001 | 13.817 | -0.782 | 0.002 | 0.000 | 4.501 | -0.085 |
+| Ascend | 19.852 | +0.389 | 0.206 | -21.395 | 5.491 | +1.370 | 17.951 | +3.352 | 0.002 | 0.000 | 2.062 | -2.524 |
+| PTO | 19.900 | +0.436 | 0.207 | -21.394 | 5.458 | +1.337 | 17.339 | +2.740 | 0.002 | 0.000 | 2.123 | -2.463 |
 
 **Vector 流水线耗时 (µs)**
 
 | 后端 | VEC | Δ VEC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 0.757 | — | 2.513 | — | 2.951 | — | 4.471 | — |
-| Triton | 0.757 | 0.000 | 1.224 | -1.288 | 0.580 | -2.370 | 2.061 | -2.410 |
-| Ascend | 0.890 | +0.133 | 1.246 | -1.267 | 0.924 | -2.026 | 2.081 | -2.390 |
-| PTO | 0.878 | +0.121 | 1.277 | -1.235 | 0.957 | -1.994 | 2.240 | -2.232 |
+| Eager | 0.758 | — | 2.529 | — | 3.032 | — | 4.449 | — |
+| Triton | 0.708 | -0.050 | 1.227 | -1.301 | 0.577 | -2.456 | 2.039 | -2.410 |
+| Ascend | 0.851 | +0.094 | 0.823 | -1.705 | 0.655 | -2.377 | 1.553 | -2.896 |
+| PTO | 0.806 | +0.049 | 0.820 | -1.709 | 0.676 | -2.356 | 1.807 | -2.642 |
 
 ### Group 13 · Linear + mul + Sigmoid + mul
 
@@ -260,28 +260,28 @@ Qwen3 的 Q、K 分别成组，每组包含按 head 的 RMSNorm 和 RoPE。两�
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnAddmm_MatMulV3Common_MatMulV3`<br>`aclnnMuls_MulAiCore_Mul`<br>`aclnnSigmoid_SigmoidAiCore_Sigmoid`<br>`aclnnMul_MulAiCore_Mul` | 4 | 26.330 | — | — |
-| Triton | `aclnnMm_MatMulV3Common_MatMulV3`<br>`triton_poi_fused_addmm_mul_sigmoid_view_3` | 2 | 20.682 | -5.648 | 1.27× |
-| Ascend | `tl_mm_cc2d587e_kernel`<br>`tl_add_add_mul_sigmoid_mul_d9061867_kernel` | 2 | 19.127 | -7.203 | 1.38× |
-| PTO | `tl_mm_e4d3766c_kernel`<br>`tl_add_add_mul_sigmoid_mul_1aa62e39_kernel` | 2 | 19.131 | -7.200 | 1.38× |
+| Eager | `aclnnAddmm_MatMulV3Common_MatMulV3`<br>`aclnnMuls_MulAiCore_Mul`<br>`aclnnSigmoid_SigmoidAiCore_Sigmoid`<br>`aclnnMul_MulAiCore_Mul` | 4 | 25.993 | — | — |
+| Triton | `aclnnMm_MatMulV3Common_MatMulV3`<br>`triton_poi_fused_addmm_mul_sigmoid_view_3` | 2 | 20.795 | -5.198 | 1.25× |
+| Ascend | `tl_mm_add_add_mul_sigmoid_mul_22c04ba6_kernel` | 1 | 16.910 | -9.083 | 1.54× |
+| PTO | `tl_mm_add_add_mul_sigmoid_mul_6298dbe3_kernel` | 1 | 19.106 | -6.888 | 1.36× |
 
 **Cube 流水线耗时 (µs)**
 
 | 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE1 | Δ MTE1 | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 13.520 | — | 11.513 | — | 1.604 | — | 3.732 | — | 0.001 | — | 2.258 | — |
-| Triton | 13.512 | -0.008 | 11.572 | +0.059 | 1.593 | -0.011 | 3.713 | -0.019 | 0.001 | 0.000 | 2.221 | -0.037 |
-| Ascend | 13.575 | +0.055 | 0.518 | -10.995 | 1.695 | +0.091 | 7.230 | +3.498 | 0.001 | 0.000 | 0.632 | -1.626 |
-| PTO | 13.595 | +0.075 | 0.522 | -10.991 | 1.695 | +0.091 | 7.396 | +3.664 | 0.001 | 0.000 | 0.617 | -1.641 |
+| Eager | 13.504 | — | 11.497 | — | 1.602 | — | 3.687 | — | 0.001 | — | 2.292 | — |
+| Triton | 13.542 | +0.038 | 11.599 | +0.102 | 1.596 | -0.006 | 3.691 | +0.004 | 0.001 | 0.000 | 2.260 | -0.032 |
+| Ascend | 14.009 | +0.505 | 0.103 | -11.394 | 1.743 | +0.141 | 6.954 | +3.267 | 0.001 | 0.000 | 0.923 | -1.369 |
+| PTO | 14.109 | +0.605 | 0.104 | -11.392 | 1.757 | +0.154 | 6.291 | +2.604 | 0.001 | 0.000 | 1.025 | -1.267 |
 
 **Vector 流水线耗时 (µs)**
 
 | 后端 | VEC | Δ VEC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 0.946 | — | 2.461 | — | 1.218 | — | 3.605 | — |
-| Triton | 0.680 | -0.266 | 0.509 | -1.952 | 0.283 | -0.935 | 0.930 | -2.675 |
-| Ascend | 1.130 | +0.184 | 0.889 | -1.572 | 1.216 | -0.001 | 0.713 | -2.892 |
-| PTO | 1.161 | +0.214 | 0.888 | -1.573 | 1.183 | -0.034 | 0.662 | -2.943 |
+| Eager | 0.932 | — | 2.457 | — | 1.204 | — | 3.397 | — |
+| Triton | 0.354 | -0.577 | 0.667 | -1.790 | 0.275 | -0.928 | 1.062 | -2.336 |
+| Ascend | 0.811 | -0.120 | 0.129 | -2.328 | 0.331 | -0.872 | 0.978 | -2.419 |
+| PTO | 2.745 | +1.814 | 0.123 | -2.334 | 0.321 | -0.883 | 1.167 | -2.230 |
 
 ## transformer/qwen3-0_6b-prefill
 
@@ -289,10 +289,10 @@ Qwen3 的 Q、K 分别成组，每组包含按 head 的 RMSNorm 和 RoPE。两�
 
 | 后端 | 常规任务数 | 常规耗时 (µs) | 常规加速比 | 诊断任务数 | 诊断耗时 (µs) | 诊断加速比 | 任务序列 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| Eager | 43 | 332.674 | 1.00× | 43 | 345.581 | 1.00× | 一致 |
-| Triton | 21 | 271.703 | 1.22× | 21 | 276.601 | 1.25× | 一致 |
-| Ascend | 15 | 246.894 | 1.35× | 15 | 247.360 | 1.40× | 一致 |
-| PTO | 15 | 248.891 | 1.34× | 15 | 250.998 | 1.38× | 一致 |
+| Eager | 43 | 329.380 | 1.00× | 43 | 343.688 | 1.00× | 一致 |
+| Triton | 21 | 268.035 | 1.23× | 21 | 276.391 | 1.24× | 一致 |
+| Ascend | 13 | 234.710 | 1.40× | 13 | 240.549 | 1.43× | 一致 |
+| PTO | 13 | 236.810 | 1.39× | 13 | 246.065 | 1.40× | 一致 |
 
 **诊断任务归属（全部采集轮次）**
 
@@ -300,8 +300,8 @@ Qwen3 的 Q、K 分别成组，每组包含按 head 的 RMSNorm 和 RoPE。两�
 | --- | ---: | ---: | --- |
 | Eager | 860/860 | 100.0% | ok |
 | Triton | 420/420 | 100.0% | ok |
-| Ascend | 300/300 | 100.0% | ok |
-| PTO | 300/300 | 100.0% | ok |
+| Ascend | 260/260 | 100.0% | ok |
+| PTO | 260/260 | 100.0% | ok |
 
 ### Group 01 · float
 
@@ -322,19 +322,19 @@ Qwen3 的 Q、K 分别成组，每组包含按 head 的 RMSNorm 和 RoPE。两�
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul` × 2 | 6 | 18.035 | — | — |
-| Triton | `triton_per_fused_add_mean_mul_pow_rsqrt_0` | 1 | 2.645 | -15.389 | 6.82× |
-| Ascend | `tl_mul_sum_mul_add_rsqrt_mul_mul_a9e829fa_kernel` | 1 | 3.582 | -14.453 | 5.03× |
-| PTO | `tl_mul_sum_mul_add_rsqrt_mul_mul_aee30219_kernel` | 1 | 4.521 | -13.514 | 3.99× |
+| Eager | `aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul` × 2 | 6 | 17.298 | — | — |
+| Triton | `triton_per_fused_add_mean_mul_pow_rsqrt_0` | 1 | 2.632 | -14.666 | 6.57× |
+| Ascend | `tl_mul_sum_mul_add_rsqrt_mul_mul_a9e829fa_kernel` | 1 | 3.937 | -13.361 | 4.39× |
+| PTO | `tl_mul_sum_mul_add_rsqrt_mul_mul_aee30219_kernel` | 1 | 5.036 | -12.261 | 3.43× |
 
 **Vector 流水线耗时 (µs)**
 
 | 后端 | VEC | Δ VEC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 1.298 | — | 4.336 | — | 1.371 | — | 7.119 | — |
-| Triton | 0.344 | -0.955 | 0.463 | -3.872 | 0.290 | -1.082 | 0.772 | -6.346 |
-| Ascend | 0.822 | -0.476 | 0.639 | -3.696 | 1.020 | -0.352 | 0.581 | -6.538 |
-| PTO | 1.412 | +0.114 | 0.582 | -3.754 | 1.030 | -0.341 | 0.636 | -6.482 |
+| Eager | 1.236 | — | 4.194 | — | 1.356 | — | 6.896 | — |
+| Triton | 0.350 | -0.886 | 0.365 | -3.829 | 0.297 | -1.058 | 0.795 | -6.101 |
+| Ascend | 0.907 | -0.329 | 0.668 | -3.525 | 1.050 | -0.306 | 0.571 | -6.325 |
+| PTO | 1.465 | +0.229 | 0.638 | -3.555 | 0.914 | -0.442 | 0.573 | -6.323 |
 
 ### Group 03 · to
 
@@ -350,19 +350,19 @@ Qwen3 的 Q、K 分别成组，每组包含按 head 的 RMSNorm 和 RoPE。两�
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 29.180 | — | — |
-| Triton | `aclnnMm_MatMulV3Common_MatMulV3` | 1 | 29.209 | +0.029 | 1.00× |
-| Ascend | `tl_mm_977d9a89_kernel` | 1 | 28.774 | -0.406 | 1.01× |
-| PTO | `tl_mm_03450305_kernel` | 1 | 28.410 | -0.770 | 1.03× |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 29.129 | — | — |
+| Triton | `aclnnMm_MatMulV3Common_MatMulV3` | 1 | 29.238 | +0.108 | 1.00× |
+| Ascend | `tl_mm_977d9a89_kernel` | 1 | 28.395 | -0.734 | 1.03× |
+| PTO | `tl_mm_03450305_kernel` | 1 | 28.346 | -0.783 | 1.03× |
 
 **Cube 流水线耗时 (µs)**
 
 | 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE1 | Δ MTE1 | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 25.499 | — | 16.514 | — | 2.348 | — | 8.242 | — | 0.001 | — | 2.339 | — |
-| Triton | 25.496 | -0.003 | 16.602 | +0.088 | 2.348 | 0.000 | 8.037 | -0.205 | 0.001 | 0.000 | 2.315 | -0.024 |
-| Ascend | 25.749 | +0.250 | 1.171 | -15.343 | 3.684 | +1.336 | 16.889 | +8.646 | 0.001 | 0.000 | 1.008 | -1.331 |
-| PTO | 25.479 | -0.020 | 1.122 | -15.392 | 3.633 | +1.285 | 16.588 | +8.346 | 0.001 | 0.000 | 1.219 | -1.120 |
+| Eager | 25.476 | — | 16.496 | — | 2.346 | — | 8.133 | — | 0.001 | — | 2.345 | — |
+| Triton | 25.554 | +0.078 | 16.607 | +0.111 | 2.353 | +0.007 | 7.975 | -0.159 | 0.001 | 0.000 | 2.326 | -0.019 |
+| Ascend | 25.487 | +0.012 | 1.048 | -15.448 | 3.640 | +1.294 | 16.360 | +8.227 | 0.001 | 0.000 | 0.944 | -1.401 |
+| PTO | 25.454 | -0.022 | 1.042 | -15.454 | 3.636 | +1.290 | 16.615 | +8.482 | 0.001 | 0.000 | 1.249 | -1.096 |
 
 ### Group 05 · Q 分支 RMSNorm + RoPE
 
@@ -379,19 +379,19 @@ Qwen3 的 Q、K 分别成组，每组包含按 head 的 RMSNorm 和 RoPE。两�
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul` × 2<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 7 | 23.513 | — | — |
-| Triton | `triton_per_fused_add_mean_mul_npu_rotary_mul_p_1`<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 2 | 7.919 | -15.594 | 2.97× |
-| Ascend | `tl_rmsnorm_rope_5057d266_kernel` | 1 | 4.353 | -19.161 | 5.40× |
-| PTO | `tl_rmsnorm_rope_385972e0_kernel` | 1 | 4.359 | -19.154 | 5.39× |
+| Eager | `aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul` × 2<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 7 | 24.250 | — | — |
+| Triton | `triton_per_fused_add_mean_mul_npu_rotary_mul_p_1`<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 2 | 7.660 | -16.590 | 3.17× |
+| Ascend | `tl_rmsnorm_rope_5057d266_kernel` | 1 | 4.374 | -19.877 | 5.54× |
+| PTO | `tl_rmsnorm_rope_385972e0_kernel` | 1 | 4.946 | -19.304 | 4.90× |
 
 **Vector 流水线耗时 (µs)**
 
 | 后端 | VEC | Δ VEC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 2.109 | — | 6.881 | — | 2.504 | — | 9.256 | — |
-| Triton | 1.188 | -0.921 | 2.034 | -4.847 | 0.829 | -1.675 | 2.807 | -6.449 |
-| Ascend | 1.999 | -0.110 | 0.661 | -6.220 | 0.398 | -2.107 | 0.501 | -8.755 |
-| PTO | 1.994 | -0.116 | 0.648 | -6.233 | 0.464 | -2.040 | 0.517 | -8.739 |
+| Eager | 2.133 | — | 6.739 | — | 2.583 | — | 9.284 | — |
+| Triton | 1.023 | -1.110 | 1.805 | -4.934 | 0.838 | -1.745 | 2.661 | -6.623 |
+| Ascend | 1.961 | -0.172 | 0.654 | -6.085 | 0.469 | -2.113 | 0.508 | -8.776 |
+| PTO | 2.077 | -0.056 | 0.658 | -6.080 | 0.455 | -2.127 | 0.601 | -8.684 |
 
 ### Group 06 · float
 
@@ -413,19 +413,19 @@ Qwen3 的 Q、K 分别成组，每组包含按 head 的 RMSNorm 和 RoPE。两�
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 16.706 | — | — |
-| Triton | `aclnnMm_MatMulV3Common_MatMulV3` | 1 | 16.576 | -0.130 | 1.01× |
-| Ascend | `tl_mm_77b52018_kernel` | 1 | 14.950 | -1.756 | 1.12× |
-| PTO | `tl_mm_f9a2fe57_kernel` | 1 | 15.067 | -1.639 | 1.11× |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 16.725 | — | — |
+| Triton | `aclnnMm_MatMulV3Common_MatMulV3` | 1 | 16.611 | -0.114 | 1.01× |
+| Ascend | `tl_mm_77b52018_kernel` | 1 | 14.972 | -1.753 | 1.12× |
+| PTO | `tl_mm_f9a2fe57_kernel` | 1 | 15.088 | -1.637 | 1.11× |
 
 **Cube 流水线耗时 (µs)**
 
 | 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE1 | Δ MTE1 | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 13.069 | — | 8.416 | — | 1.741 | — | 5.346 | — | 0.001 | — | 2.140 | — |
-| Triton | 13.019 | -0.050 | 8.413 | -0.003 | 1.734 | -0.007 | 5.187 | -0.159 | 0.001 | 0.000 | 2.132 | -0.008 |
-| Ascend | 12.985 | -0.084 | 0.552 | -7.864 | 1.868 | +0.128 | 7.087 | +1.741 | 0.001 | 0.000 | 0.679 | -1.461 |
-| PTO | 12.999 | -0.070 | 0.562 | -7.854 | 1.866 | +0.125 | 8.642 | +3.296 | 0.001 | 0.000 | 0.703 | -1.437 |
+| Eager | 13.134 | — | 8.467 | — | 1.750 | — | 5.154 | — | 0.001 | — | 2.147 | — |
+| Triton | 13.121 | -0.014 | 8.462 | -0.005 | 1.748 | -0.002 | 4.814 | -0.340 | 0.001 | 0.000 | 2.185 | +0.037 |
+| Ascend | 13.067 | -0.067 | 0.555 | -7.912 | 1.877 | +0.128 | 6.281 | +1.127 | 0.001 | 0.000 | 0.580 | -1.567 |
+| PTO | 13.102 | -0.033 | 0.557 | -7.910 | 1.888 | +0.139 | 5.480 | +0.327 | 0.001 | 0.000 | 0.726 | -1.422 |
 
 ### Group 09 · K 分支 RMSNorm + RoPE
 
@@ -442,19 +442,19 @@ Qwen3 的 Q、K 分别成组，每组包含按 head 的 RMSNorm 和 RoPE。两�
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul` × 2<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 7 | 20.481 | — | — |
-| Triton | `triton_per_fused_add_mean_mul_npu_rotary_mul_p_2`<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 2 | 6.742 | -13.740 | 3.04× |
-| Ascend | `tl_rmsnorm_rope_09054631_kernel` | 1 | 3.563 | -16.919 | 5.75× |
-| PTO | `tl_rmsnorm_rope_98c6a5f0_kernel` | 1 | 3.579 | -16.902 | 5.72× |
+| Eager | `aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul` × 2<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 7 | 20.466 | — | — |
+| Triton | `triton_per_fused_add_mean_mul_npu_rotary_mul_p_2`<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 2 | 6.679 | -13.787 | 3.06× |
+| Ascend | `tl_rmsnorm_rope_09054631_kernel` | 1 | 3.526 | -16.940 | 5.80× |
+| PTO | `tl_rmsnorm_rope_98c6a5f0_kernel` | 1 | 4.095 | -16.371 | 5.00× |
 
 **Vector 流水线耗时 (µs)**
 
 | 后端 | VEC | Δ VEC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 1.602 | — | 6.892 | — | 2.236 | — | 8.740 | — |
-| Triton | 0.663 | -0.940 | 1.680 | -5.213 | 0.608 | -1.628 | 2.867 | -5.873 |
-| Ascend | 1.302 | -0.301 | 0.324 | -6.568 | 0.341 | -1.895 | 0.618 | -8.123 |
-| PTO | 1.291 | -0.312 | 0.311 | -6.581 | 0.427 | -1.808 | 0.603 | -8.137 |
+| Eager | 1.619 | — | 6.864 | — | 2.279 | — | 8.741 | — |
+| Triton | 0.615 | -1.004 | 1.511 | -5.353 | 0.718 | -1.561 | 2.928 | -5.813 |
+| Ascend | 1.276 | -0.342 | 0.323 | -6.541 | 0.450 | -1.829 | 0.550 | -8.191 |
+| PTO | 1.375 | -0.244 | 0.334 | -6.530 | 0.442 | -1.837 | 0.681 | -8.060 |
 
 ### Group 10 · float
 
@@ -476,19 +476,19 @@ Qwen3 的 Q、K 分别成组，每组包含按 head 的 RMSNorm 和 RoPE。两�
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 16.793 | — | — |
-| Triton | `aclnnMm_MatMulV3Common_MatMulV3` | 1 | 16.608 | -0.185 | 1.01× |
-| Ascend | `tl_mm_77b52018_kernel` | 1 | 15.454 | -1.339 | 1.09× |
-| PTO | `tl_mm_f9a2fe57_kernel` | 1 | 15.411 | -1.382 | 1.09× |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 16.865 | — | — |
+| Triton | `aclnnMm_MatMulV3Common_MatMulV3` | 1 | 16.740 | -0.125 | 1.01× |
+| Ascend | `tl_mm_77b52018_kernel` | 1 | 15.314 | -1.551 | 1.10× |
+| PTO | `tl_mm_f9a2fe57_kernel` | 1 | 14.980 | -1.885 | 1.13× |
 
 **Cube 流水线耗时 (µs)**
 
 | 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE1 | Δ MTE1 | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 13.065 | — | 8.415 | — | 1.740 | — | 5.437 | — | 0.001 | — | 2.194 | — |
-| Triton | 13.099 | +0.034 | 8.501 | +0.086 | 1.745 | +0.005 | 4.813 | -0.623 | 0.001 | 0.000 | 2.160 | -0.034 |
-| Ascend | 13.279 | +0.214 | 0.740 | -7.675 | 1.912 | +0.172 | 6.426 | +0.989 | 0.001 | 0.000 | 0.685 | -1.510 |
-| PTO | 13.169 | +0.105 | 0.767 | -7.648 | 1.893 | +0.152 | 7.847 | +2.410 | 0.001 | 0.000 | 0.702 | -1.492 |
+| Eager | 13.192 | — | 8.497 | — | 1.757 | — | 5.155 | — | 0.001 | — | 2.212 | — |
+| Triton | 13.172 | -0.019 | 8.574 | +0.077 | 1.755 | -0.003 | 4.872 | -0.282 | 0.001 | 0.000 | 2.195 | -0.017 |
+| Ascend | 13.299 | +0.108 | 0.601 | -7.896 | 1.917 | +0.160 | 6.574 | +1.419 | 0.001 | 0.000 | 0.749 | -1.464 |
+| PTO | 13.119 | -0.073 | 0.474 | -8.022 | 1.882 | +0.125 | 7.255 | +2.100 | 0.001 | 0.000 | 0.682 | -1.531 |
 
 ### Group 13 · view + transpose + transpose + transpose + scaled_dot_product_attention + transpose + flatten
 
@@ -504,28 +504,28 @@ Qwen3 的 Q、K 分别成组，每组包含按 head 的 RMSNorm 和 RoPE。两�
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnLogicalNot_LogicalNotAiCore_LogicalNot`<br>`aclnnFlashAttentionScoreV4_TransposeAiCore_Transpose` × 3<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore`<br>`aclnnInplaceCopy_TransposeAiCore_Transpose` | 6 | 39.298 | — | — |
-| Triton | `triton_poi_fused_logical_not_npu_fusion_attent_3`<br>`aclnnFlashAttentionScoreV4_TransposeAiCore_Transpose` × 3<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore`<br>`triton_poi_fused_clone_transpose_4` | 6 | 37.208 | -2.090 | 1.06× |
-| Ascend | `tl_logical_not_07b7d0af_kernel`<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 2 | 20.492 | -18.806 | 1.92× |
-| PTO | `tl_logical_not_160190b7_kernel`<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 2 | 20.860 | -18.438 | 1.88× |
+| Eager | `aclnnLogicalNot_LogicalNotAiCore_LogicalNot`<br>`aclnnFlashAttentionScoreV4_TransposeAiCore_Transpose` × 3<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore`<br>`aclnnInplaceCopy_TransposeAiCore_Transpose` | 6 | 39.147 | — | — |
+| Triton | `triton_poi_fused_logical_not_npu_fusion_attent_3`<br>`aclnnFlashAttentionScoreV4_TransposeAiCore_Transpose` × 3<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore`<br>`triton_poi_fused_clone_transpose_4` | 6 | 36.941 | -2.207 | 1.06× |
+| Ascend | `tl_logical_not_07b7d0af_kernel`<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 2 | 20.794 | -18.353 | 1.88× |
+| PTO | `tl_logical_not_160190b7_kernel`<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 2 | 21.108 | -18.040 | 1.85× |
 
 **Cube 流水线耗时 (µs)**
 
 | 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE1 | Δ MTE1 | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 10.868 | — | 0.406 | — | 0.811 | — | 1.562 | — | 0.001 | — | 3.552 | — |
-| Triton | 10.924 | +0.056 | 0.408 | +0.002 | 0.817 | +0.006 | 1.575 | +0.013 | 0.001 | 0.000 | 3.498 | -0.054 |
-| Ascend | 10.758 | -0.110 | 0.402 | -0.004 | 0.788 | -0.024 | 2.024 | +0.461 | 0.001 | 0.000 | 3.205 | -0.347 |
-| PTO | 10.913 | +0.045 | 0.407 | +0.002 | 0.798 | -0.013 | 2.038 | +0.476 | 0.001 | 0.000 | 3.661 | +0.109 |
+| Eager | 10.789 | — | 0.403 | — | 0.805 | — | 1.544 | — | 0.001 | — | 3.470 | — |
+| Triton | 10.975 | +0.186 | 0.409 | +0.007 | 0.819 | +0.013 | 1.589 | +0.044 | 0.001 | 0.000 | 3.629 | +0.159 |
+| Ascend | 10.898 | +0.109 | 0.407 | +0.004 | 0.798 | -0.007 | 1.994 | +0.450 | 0.001 | 0.000 | 3.646 | +0.177 |
+| PTO | 10.779 | -0.010 | 0.402 | -0.001 | 0.789 | -0.016 | 2.019 | +0.475 | 0.001 | 0.000 | 3.316 | -0.153 |
 
 **Vector 流水线耗时 (µs)**
 
 | 后端 | VEC | Δ VEC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 7.381 | — | 4.875 | — | 1.085 | — | 12.603 | — |
-| Triton | 5.625 | -1.756 | 4.281 | -0.593 | 2.110 | +1.024 | 11.950 | -0.653 |
-| Ascend | 1.031 | -6.349 | 1.076 | -3.799 | 1.273 | +0.187 | 5.261 | -7.342 |
-| PTO | 0.983 | -6.398 | 0.768 | -4.106 | 1.273 | +0.188 | 5.674 | -6.929 |
+| Eager | 7.317 | — | 4.188 | — | 1.039 | — | 12.430 | — |
+| Triton | 5.567 | -1.751 | 4.170 | -0.018 | 2.084 | +1.045 | 11.939 | -0.491 |
+| Ascend | 0.989 | -6.328 | 0.914 | -3.274 | 1.288 | +0.249 | 5.631 | -6.799 |
+| PTO | 1.043 | -6.274 | 0.942 | -3.247 | 1.306 | +0.267 | 5.497 | -6.933 |
 
 ### Group 14 · Linear
 
@@ -535,21 +535,21 @@ Qwen3 的 Q、K 分别成组，每组包含按 head 的 RMSNorm 和 RoPE。两�
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 29.245 | — | — |
-| Triton | `aclnnMm_MatMulV3Common_MatMulV3` | 1 | 29.205 | -0.039 | 1.00× |
-| Ascend | `tl_mm_20367e4f_kernel` | 1 | 27.563 | -1.682 | 1.06× |
-| PTO | `tl_mm_515a7b0c_kernel` | 1 | 28.105 | -1.140 | 1.04× |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 29.146 | — | — |
+| Triton | `aclnnMm_MatMulV3Common_MatMulV3` | 1 | 29.237 | +0.091 | 1.00× |
+| Ascend | `tl_mm_20367e4f_kernel` | 1 | 27.558 | -1.588 | 1.06× |
+| PTO | `tl_mm_515a7b0c_kernel` | 1 | 27.530 | -1.616 | 1.06× |
 
 **Cube 流水线耗时 (µs)**
 
 | 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE1 | Δ MTE1 | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 25.467 | — | 16.667 | — | 3.412 | — | 10.105 | — | 0.001 | — | 3.045 | — |
-| Triton | 25.456 | -0.011 | 16.621 | -0.046 | 3.411 | -0.002 | 9.807 | -0.298 | 0.001 | 0.000 | 3.039 | -0.006 |
-| Ascend | 25.566 | +0.099 | 0.541 | -16.126 | 3.561 | +0.149 | 14.669 | +4.564 | 0.001 | 0.000 | 0.829 | -2.216 |
-| PTO | 25.804 | +0.337 | 0.803 | -15.865 | 3.598 | +0.186 | 16.310 | +6.204 | 0.001 | 0.000 | 0.951 | -2.095 |
+| Eager | 25.433 | — | 16.651 | — | 3.408 | — | 10.049 | — | 0.001 | — | 3.022 | — |
+| Triton | 25.486 | +0.052 | 16.687 | +0.036 | 3.415 | +0.007 | 9.942 | -0.107 | 0.001 | 0.000 | 3.066 | +0.045 |
+| Ascend | 25.524 | +0.090 | 0.543 | -16.108 | 3.558 | +0.150 | 13.830 | +3.781 | 0.001 | 0.000 | 0.947 | -2.075 |
+| PTO | 25.556 | +0.123 | 0.540 | -16.112 | 3.556 | +0.148 | 13.875 | +3.826 | 0.001 | 0.000 | 0.827 | -2.195 |
 
-### Group 15 · add + square + mean + add + rsqrt + mul + mul + add
+### Group 15 · add + square + mean + add + rsqrt + mul + mul + Linear + add
 
 - add · FX 节点 `x` · `qwen3.py:94` · `x = x + self.self_attn(self.input_layernorm(x), cos, sin, allowed)`
 - square · 模块 `post_attention_layernorm` · FX 节点 `square_3` · `qwen3.py:43`
@@ -558,25 +558,35 @@ Qwen3 的 Q、K 分别成组，每组包含按 head 的 RMSNorm 和 RoPE。两�
 - rsqrt · 模块 `post_attention_layernorm` · FX 节点 `inv_3` · `qwen3.py:43`
 - mul · 模块 `post_attention_layernorm` · FX 节点 `mul_6` · `qwen3.py:44`
 - mul · 模块 `post_attention_layernorm` · FX 节点 `mul_7` · `qwen3.py:44`
+- Linear · 模块 `mlp.down_proj` · FX 节点 `linear_6` · `qwen3.py:80`
 - add · FX 节点 `add_5` · `qwen3.py:95` · `return x + self.mlp(self.post_attention_layernorm(x))`
 
 **设备执行情况**
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnAdd_AddAiCore_Add` × 2<br>`aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul` × 2 | 8 | 24.894 | — | — |
-| Triton | `triton_per_fused_add_mean_mul_pow_rsqrt_5`<br>`triton_poi_fused_7` | 2 | 6.424 | -18.470 | 3.88× |
-| Ascend | `tl_add_mul_sum_add_mul_add_rsqrt_mul_mul_66060d4c_kernel`<br>`tl_add_add_7b425360_kernel` | 2 | 6.621 | -18.273 | 3.76× |
-| PTO | `tl_add_mul_sum_add_mul_add_rsqrt_mul_mul_0a66146d_kernel`<br>`tl_add_add_76f73f02_kernel` | 2 | 7.445 | -17.449 | 3.34× |
+| Eager | `aclnnAdd_AddAiCore_Add` × 2<br>`aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul` × 2<br>`aclnnMatmul_MatMulV3Common_MatMulV3` | 9 | 64.434 | — | — |
+| Triton | `triton_per_fused_add_mean_mul_pow_rsqrt_5`<br>`aclnnMm_MatMulV3Common_MatMulV3`<br>`triton_poi_fused_7` | 3 | 47.773 | -16.661 | 1.35× |
+| Ascend | `tl_add_mul_sum_add_mul_add_rsqrt_mul_mul_66060d4c_kernel`<br>`tl_mm_add_add_b0ab0422_kernel` | 2 | 44.018 | -20.416 | 1.46× |
+| PTO | `tl_add_mul_sum_add_mul_add_rsqrt_mul_mul_0a66146d_kernel`<br>`tl_mm_add_add_0cdfcd33_kernel` | 2 | 45.675 | -18.758 | 1.41× |
+
+**Cube 流水线耗时 (µs)**
+
+| 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE1 | Δ MTE1 | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Eager | 37.846 | — | 24.632 | — | 5.080 | — | 14.296 | — | 0.001 | — | 3.959 | — |
+| Triton | 37.849 | +0.003 | 24.728 | +0.096 | 5.080 | 0.000 | 14.103 | -0.193 | 0.001 | 0.000 | 3.890 | -0.069 |
+| Ascend | 38.302 | +0.456 | 0.092 | -24.540 | 5.277 | +0.197 | 21.324 | +7.027 | 0.001 | 0.000 | 1.132 | -2.827 |
+| PTO | 38.441 | +0.594 | 0.093 | -24.539 | 5.291 | +0.211 | 20.547 | +6.251 | 0.001 | 0.000 | 1.024 | -2.935 |
 
 **Vector 流水线耗时 (µs)**
 
 | 后端 | VEC | Δ VEC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 1.700 | — | 6.224 | — | 2.923 | — | 8.887 | — |
-| Triton | 0.717 | -0.983 | 1.416 | -4.808 | 0.699 | -2.224 | 2.065 | -6.822 |
-| Ascend | 1.160 | -0.540 | 1.854 | -4.370 | 1.640 | -1.283 | 1.043 | -7.844 |
-| PTO | 1.739 | +0.038 | 1.544 | -4.680 | 1.469 | -1.454 | 1.155 | -7.732 |
+| Eager | 1.555 | — | 6.045 | — | 2.911 | — | 8.664 | — |
+| Triton | 0.609 | -0.946 | 1.734 | -4.311 | 0.931 | -1.980 | 2.111 | -6.553 |
+| Ascend | 0.951 | -0.604 | 1.252 | -4.792 | 1.474 | -1.437 | 9.987 | +1.323 |
+| PTO | 1.886 | +0.332 | 1.247 | -4.797 | 1.357 | -1.554 | 10.501 | +1.837 |
 
 ### Group 16 · float
 
@@ -590,82 +600,39 @@ Qwen3 的 Q、K 分别成组，每组包含按 head 的 RMSNorm 和 RoPE。两�
 
 无设备任务。
 
-### Group 18 · Linear + silu + mul
+### Group 18 · Linear + silu + Linear + mul
 
 - Linear · 模块 `mlp.gate_proj` · FX 节点 `linear_4` · `qwen3.py:80`
 - silu · 模块 `mlp` · FX 节点 `silu` · `qwen3.py:80`
+- Linear · 模块 `mlp.up_proj` · FX 节点 `linear_5` · `qwen3.py:80`
 - mul · 模块 `mlp` · FX 节点 `mul_8` · `qwen3.py:80`
 
 **设备执行情况**
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3`<br>`aclnnSilu_SiluAiCore_Swish`<br>`aclnnMul_MulAiCore_Mul` | 3 | 46.957 | — | — |
-| Triton | `aclnnMm_MatMulV3Common_MatMulV3`<br>`triton_poi_fused_matmul_silu_6` | 2 | 43.522 | -3.435 | 1.08× |
-| Ascend | `tl_mm_18f4130e_kernel`<br>`tl_neg_exp_add_div_mul_6634622e_kernel` | 2 | 43.321 | -3.636 | 1.08× |
-| PTO | `tl_mm_4dd1757b_kernel`<br>`tl_neg_exp_add_div_mul_ad976726_kernel` | 2 | 44.243 | -2.713 | 1.06× |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` × 2<br>`aclnnSilu_SiluAiCore_Swish`<br>`aclnnMul_MulAiCore_Mul` | 4 | 86.228 | — | — |
+| Triton | `aclnnMm_MatMulV3Common_MatMulV3` × 2<br>`triton_poi_fused_matmul_silu_6` | 3 | 82.881 | -3.347 | 1.04× |
+| Ascend | `tl_mm_18f4130e_kernel`<br>`tl_mm_neg_exp_add_div_mul_c4f1ecd5_kernel` | 2 | 77.662 | -8.566 | 1.11× |
+| PTO | `tl_mm_4dd1757b_kernel`<br>`tl_mm_neg_exp_add_div_mul_e9c6aa67_kernel` | 2 | 79.260 | -6.968 | 1.09× |
 
 **Cube 流水线耗时 (µs)**
 
 | 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE1 | Δ MTE1 | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 35.418 | — | 22.729 | — | 2.655 | — | 8.917 | — | 0.001 | — | 2.326 | — |
-| Triton | 35.560 | +0.142 | 23.097 | +0.368 | 2.665 | +0.011 | 8.823 | -0.094 | 0.001 | 0.000 | 2.350 | +0.024 |
-| Ascend | 35.564 | +0.146 | 1.133 | -21.596 | 4.199 | +1.544 | 19.693 | +10.777 | 0.001 | 0.000 | 0.857 | -1.469 |
-| PTO | 35.929 | +0.511 | 1.568 | -21.162 | 4.242 | +1.588 | 18.692 | +9.775 | 0.001 | 0.000 | 0.989 | -1.337 |
+| Eager | 70.964 | — | 45.528 | — | 5.319 | — | 16.947 | — | 0.002 | — | 4.659 | — |
+| Triton | 70.958 | -0.006 | 45.847 | +0.319 | 5.319 | -0.001 | 17.165 | +0.218 | 0.002 | 0.000 | 4.694 | +0.035 |
+| Ascend | 71.903 | +0.939 | 1.220 | -44.308 | 8.481 | +3.162 | 35.181 | +18.235 | 0.002 | 0.000 | 1.990 | -2.669 |
+| PTO | 71.351 | +0.387 | 1.056 | -44.473 | 8.420 | +3.100 | 31.662 | +14.715 | 0.002 | 0.000 | 1.853 | -2.806 |
 
 **Vector 流水线耗时 (µs)**
 
 | 后端 | VEC | Δ VEC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 0.817 | — | 2.443 | — | 1.181 | — | 1.630 | — |
-| Triton | 0.542 | -0.275 | 1.102 | -1.340 | 0.423 | -0.758 | 0.993 | -0.637 |
-| Ascend | 2.414 | +1.597 | 2.160 | -0.283 | 2.147 | +0.966 | 0.628 | -1.002 |
-| PTO | 2.388 | +1.570 | 2.156 | -0.286 | 1.959 | +0.778 | 0.738 | -0.892 |
-
-### Group 19 · Linear
-
-- Linear · 模块 `mlp.up_proj` · FX 节点 `linear_5` · `qwen3.py:80`
-
-**设备执行情况**
-
-| 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
-| --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 39.246 | — | — |
-| Triton | `aclnnMm_MatMulV3Common_MatMulV3` | 1 | 39.414 | +0.167 | 1.00× |
-| Ascend | `tl_mm_18f4130e_kernel` | 1 | 38.706 | -0.540 | 1.01× |
-| PTO | `tl_mm_4dd1757b_kernel` | 1 | 39.041 | -0.206 | 1.01× |
-
-**Cube 流水线耗时 (µs)**
-
-| 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE1 | Δ MTE1 | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 35.529 | — | 22.786 | — | 2.663 | — | 8.147 | — | 0.001 | — | 2.339 | — |
-| Triton | 35.623 | +0.095 | 22.927 | +0.141 | 2.670 | +0.007 | 8.307 | +0.160 | 0.001 | 0.000 | 2.319 | -0.019 |
-| Ascend | 35.812 | +0.283 | 1.219 | -21.566 | 4.221 | +1.558 | 15.930 | +7.782 | 0.001 | 0.000 | 0.966 | -1.373 |
-| PTO | 36.028 | +0.499 | 1.441 | -21.345 | 4.246 | +1.583 | 15.106 | +6.959 | 0.001 | 0.000 | 0.977 | -1.361 |
-
-### Group 20 · Linear
-
-- Linear · 模块 `mlp.down_proj` · FX 节点 `linear_6` · `qwen3.py:80`
-
-**设备执行情况**
-
-| 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
-| --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 41.232 | — | — |
-| Triton | `aclnnMm_MatMulV3Common_MatMulV3` | 1 | 41.130 | -0.103 | 1.00× |
-| Ascend | `tl_mm_d0dcf733_kernel` | 1 | 39.981 | -1.251 | 1.03× |
-| PTO | `tl_mm_99057651_kernel` | 1 | 39.957 | -1.275 | 1.03× |
-
-**Cube 流水线耗时 (µs)**
-
-| 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE1 | Δ MTE1 | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 37.817 | — | 24.621 | — | 5.076 | — | 14.417 | — | 0.001 | — | 3.975 | — |
-| Triton | 37.805 | -0.012 | 24.740 | +0.119 | 5.074 | -0.002 | 14.518 | +0.102 | 0.001 | 0.000 | 3.884 | -0.091 |
-| Ascend | 37.858 | +0.040 | 0.578 | -24.043 | 5.269 | +0.194 | 27.635 | +13.218 | 0.001 | 0.000 | 0.941 | -3.033 |
-| PTO | 37.835 | +0.018 | 0.583 | -24.038 | 5.237 | +0.161 | 28.243 | +13.826 | 0.001 | 0.000 | 1.093 | -2.882 |
+| Eager | 0.835 | — | 2.445 | — | 1.246 | — | 1.516 | — |
+| Triton | 0.570 | -0.265 | 1.274 | -1.171 | 0.496 | -0.750 | 0.852 | -0.664 |
+| Ascend | 1.701 | +0.865 | 0.477 | -1.968 | 0.673 | -0.573 | 10.029 | +8.513 |
+| PTO | 1.727 | +0.891 | 0.409 | -2.036 | 0.486 | -0.760 | 24.242 | +22.726 |
 
 ## transformer/qwen3-0_6b-prefill-bf16
 
@@ -673,17 +640,17 @@ Qwen3 的 Q、K 分别成组，每组包含按 head 的 RMSNorm 和 RoPE。两�
 
 | 后端 | 常规任务数 | 常规耗时 (µs) | 常规加速比 | 诊断任务数 | 诊断耗时 (µs) | 诊断加速比 | 任务序列 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
-| Eager | 51 | 179.212 | 1.00× | 51 | 197.269 | 1.00× | 一致 |
-| Ascend | 15 | 77.863 | 2.30× | 15 | 83.894 | 2.35× | 一致 |
-| PTO | 15 | 79.753 | 2.25× | 15 | 83.483 | 2.36× | 一致 |
+| Eager | 51 | 180.997 | 1.00× | 51 | 193.897 | 1.00× | 一致 |
+| Ascend | 13 | 69.731 | 2.60× | 13 | 74.397 | 2.61× | 一致 |
+| PTO | 13 | 73.737 | 2.45× | 13 | 77.498 | 2.50× | 一致 |
 
 **诊断任务归属（全部采集轮次）**
 
 | 后端 | 匹配任务数 | 匹配耗时占比 | 状态 |
 | --- | ---: | ---: | --- |
 | Eager | 1020/1020 | 100.0% | ok |
-| Ascend | 300/300 | 100.0% | ok |
-| PTO | 300/300 | 100.0% | ok |
+| Ascend | 260/260 | 100.0% | ok |
+| PTO | 260/260 | 100.0% | ok |
 
 ### Group 01 · float + square + mean + add + rsqrt + mul + to + mul
 
@@ -700,17 +667,17 @@ Qwen3 的 Q、K 分别成组，每组包含按 head 的 RMSNorm 和 RoPE。两�
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnInplaceCopy_CastAiCore_Cast` × 2<br>`aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul` × 2 | 8 | 24.263 | — | — |
-| Ascend | `tl_cast_cast_cast_mul_sum_cast_cast_cast_mu_d77ae12d_kernel` | 1 | 3.825 | -20.439 | 6.34× |
-| PTO | `tl_cast_cast_cast_mul_sum_cast_cast_cast_mu_0a3fed5c_kernel` | 1 | 4.605 | -19.659 | 5.27× |
+| Eager | `aclnnInplaceCopy_CastAiCore_Cast` × 2<br>`aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul` × 2 | 8 | 23.755 | — | — |
+| Ascend | `tl_cast_cast_cast_mul_sum_cast_cast_cast_mu_d77ae12d_kernel` | 1 | 4.013 | -19.742 | 5.92× |
+| PTO | `tl_cast_cast_cast_mul_sum_cast_cast_cast_mu_0a3fed5c_kernel` | 1 | 4.675 | -19.081 | 5.08× |
 
 **Vector 流水线耗时 (µs)**
 
 | 后端 | VEC | Δ VEC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 1.946 | — | 4.496 | — | 2.006 | — | 9.262 | — |
-| Ascend | 1.147 | -0.799 | 0.675 | -3.820 | 0.965 | -1.041 | 0.913 | -8.349 |
-| PTO | 1.632 | -0.313 | 0.692 | -3.804 | 0.983 | -1.023 | 0.988 | -8.274 |
+| Eager | 2.037 | — | 4.368 | — | 1.934 | — | 8.621 | — |
+| Ascend | 1.230 | -0.807 | 0.806 | -3.562 | 0.979 | -0.955 | 0.917 | -7.704 |
+| PTO | 1.519 | -0.518 | 0.690 | -3.679 | 0.980 | -0.954 | 1.017 | -7.604 |
 
 ### Group 02 · Linear
 
@@ -720,17 +687,17 @@ Qwen3 的 Q、K 分别成组，每组包含按 head 的 RMSNorm 和 RoPE。两�
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 6.964 | — | — |
-| Ascend | `tl_mm_199fd140_kernel` | 1 | 6.069 | -0.895 | 1.15× |
-| PTO | `tl_mm_b4b3caac_kernel` | 1 | 5.968 | -0.996 | 1.17× |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 6.687 | — | — |
+| Ascend | `tl_mm_199fd140_kernel` | 1 | 6.618 | -0.069 | 1.01× |
+| PTO | `tl_mm_b4b3caac_kernel` | 1 | 6.072 | -0.615 | 1.10× |
 
 **Cube 流水线耗时 (µs)**
 
 | 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE1 | Δ MTE1 | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 2.006 | — | 4.785 | — | 1.242 | — | 4.161 | — | 0.001 | — | 1.902 | — |
-| Ascend | 2.183 | +0.177 | 0.632 | -4.153 | 1.889 | +0.647 | 4.177 | +0.016 | 0.001 | 0.000 | 0.563 | -1.339 |
-| PTO | 2.194 | +0.188 | 0.629 | -4.157 | 1.837 | +0.595 | 4.204 | +0.043 | 0.001 | 0.000 | 0.506 | -1.395 |
+| Eager | 1.977 | — | 4.539 | — | 1.225 | — | 3.932 | — | 0.001 | — | 1.884 | — |
+| Ascend | 2.346 | +0.368 | 0.823 | -3.716 | 1.992 | +0.768 | 4.481 | +0.549 | 0.001 | 0.000 | 0.611 | -1.273 |
+| PTO | 2.198 | +0.221 | 0.589 | -3.950 | 1.840 | +0.615 | 4.381 | +0.449 | 0.001 | 0.000 | 0.585 | -1.298 |
 
 ### Group 03 · view
 
@@ -754,17 +721,17 @@ Qwen3 的 Q、K 分别成组，每组包含按 head 的 RMSNorm 和 RoPE。两�
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnInplaceCopy_CastAiCore_Cast` × 2<br>`aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul` × 2<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 9 | 28.855 | — | — |
-| Ascend | `tl_rmsnorm_rope_c3bb3299_kernel` | 1 | 4.780 | -24.075 | 6.04× |
-| PTO | `tl_rmsnorm_rope_e26325f7_kernel` | 1 | 4.783 | -24.072 | 6.03× |
+| Eager | `aclnnInplaceCopy_CastAiCore_Cast` × 2<br>`aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul` × 2<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 9 | 28.215 | — | — |
+| Ascend | `tl_rmsnorm_rope_c3bb3299_kernel` | 1 | 4.809 | -23.406 | 5.87× |
+| PTO | `tl_rmsnorm_rope_e26325f7_kernel` | 1 | 4.802 | -23.413 | 5.88× |
 
 **Vector 流水线耗时 (µs)**
 
 | 后端 | VEC | Δ VEC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 2.827 | — | 6.378 | — | 2.670 | — | 11.360 | — |
-| Ascend | 2.571 | -0.256 | 0.475 | -5.903 | 0.426 | -2.244 | 0.560 | -10.799 |
-| PTO | 2.585 | -0.242 | 0.475 | -5.903 | 0.425 | -2.245 | 0.548 | -10.812 |
+| Eager | 2.881 | — | 6.321 | — | 2.595 | — | 10.665 | — |
+| Ascend | 2.566 | -0.316 | 0.541 | -5.779 | 0.414 | -2.180 | 0.530 | -10.134 |
+| PTO | 2.597 | -0.284 | 0.461 | -5.860 | 0.420 | -2.175 | 0.520 | -10.144 |
 
 ### Group 05 · Linear
 
@@ -774,17 +741,17 @@ Qwen3 的 Q、K 分别成组，每组包含按 head 的 RMSNorm 和 RoPE。两�
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 5.748 | — | — |
-| Ascend | `tl_mm_85f87b75_kernel` | 1 | 4.970 | -0.779 | 1.16× |
-| PTO | `tl_mm_f5b87d94_kernel` | 1 | 4.367 | -1.381 | 1.32× |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 5.518 | — | — |
+| Ascend | `tl_mm_d2ff12cf_kernel` | 1 | 4.191 | -1.327 | 1.32× |
+| PTO | `tl_mm_5f801acc_kernel` | 1 | 4.289 | -1.229 | 1.29× |
 
 **Cube 流水线耗时 (µs)**
 
 | 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE1 | Δ MTE1 | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 1.146 | — | 3.669 | — | 0.913 | — | 3.054 | — | 0.001 | — | 1.820 | — |
-| Ascend | 1.281 | +0.136 | 0.402 | -3.267 | 1.370 | +0.457 | 3.520 | +0.466 | 0.001 | 0.000 | 0.607 | -1.213 |
-| PTO | 1.332 | +0.186 | 0.403 | -3.266 | 1.422 | +0.509 | 2.864 | -0.190 | 0.001 | 0.000 | 0.541 | -1.278 |
+| Eager | 1.151 | — | 3.436 | — | 0.917 | — | 2.815 | — | 0.001 | — | 1.840 | — |
+| Ascend | 1.376 | +0.225 | 0.400 | -3.036 | 1.545 | +0.628 | 2.720 | -0.094 | 0.001 | 0.000 | 0.531 | -1.309 |
+| PTO | 1.418 | +0.267 | 0.415 | -3.021 | 1.583 | +0.666 | 2.741 | -0.074 | 0.001 | 0.000 | 0.553 | -1.287 |
 
 ### Group 06 · view
 
@@ -808,17 +775,17 @@ Qwen3 的 Q、K 分别成组，每组包含按 head 的 RMSNorm 和 RoPE。两�
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnInplaceCopy_CastAiCore_Cast` × 2<br>`aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul` × 2<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 9 | 26.573 | — | — |
-| Ascend | `tl_rmsnorm_rope_abcb6d81_kernel` | 1 | 3.827 | -22.746 | 6.94× |
-| PTO | `tl_rmsnorm_rope_6d69f75a_kernel` | 1 | 3.895 | -22.677 | 6.82× |
+| Eager | `aclnnInplaceCopy_CastAiCore_Cast` × 2<br>`aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul` × 2<br>`aclnnRotaryPositionEmbeddingV2_RotaryPositionEmbedding_RotaryPositionEmbedding` | 9 | 26.209 | — | — |
+| Ascend | `tl_rmsnorm_rope_abcb6d81_kernel` | 1 | 3.860 | -22.349 | 6.79× |
+| PTO | `tl_rmsnorm_rope_6d69f75a_kernel` | 1 | 3.837 | -22.372 | 6.83× |
 
 **Vector 流水线耗时 (µs)**
 
 | 后端 | VEC | Δ VEC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 2.433 | — | 6.309 | — | 2.539 | — | 11.451 | — |
-| Ascend | 1.601 | -0.832 | 0.244 | -6.066 | 0.430 | -2.109 | 0.557 | -10.894 |
-| PTO | 1.620 | -0.812 | 0.234 | -6.075 | 0.436 | -2.103 | 0.531 | -10.920 |
+| Eager | 2.505 | — | 6.233 | — | 2.712 | — | 10.734 | — |
+| Ascend | 1.607 | -0.898 | 0.283 | -5.951 | 0.440 | -2.273 | 0.526 | -10.208 |
+| PTO | 1.612 | -0.893 | 0.232 | -6.002 | 0.434 | -2.278 | 0.559 | -10.175 |
 
 ### Group 08 · Linear
 
@@ -828,17 +795,17 @@ Qwen3 的 Q、K 分别成组，每组包含按 head 的 RMSNorm 和 RoPE。两�
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 5.737 | — | — |
-| Ascend | `tl_mm_85f87b75_kernel` | 1 | 5.059 | -0.678 | 1.13× |
-| PTO | `tl_mm_f5b87d94_kernel` | 1 | 4.400 | -1.336 | 1.30× |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 5.483 | — | — |
+| Ascend | `tl_mm_d2ff12cf_kernel` | 1 | 4.187 | -1.297 | 1.31× |
+| PTO | `tl_mm_5f801acc_kernel` | 1 | 4.129 | -1.355 | 1.33× |
 
 **Cube 流水线耗时 (µs)**
 
 | 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE1 | Δ MTE1 | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 1.141 | — | 3.676 | — | 0.909 | — | 3.057 | — | 0.001 | — | 1.804 | — |
-| Ascend | 1.300 | +0.158 | 0.271 | -3.406 | 1.337 | +0.428 | 3.716 | +0.660 | 0.001 | 0.000 | 0.600 | -1.203 |
-| PTO | 1.306 | +0.165 | 0.284 | -3.392 | 1.388 | +0.478 | 3.041 | -0.016 | 0.001 | 0.000 | 0.609 | -1.195 |
+| Eager | 1.146 | — | 3.449 | — | 0.913 | — | 2.830 | — | 0.001 | — | 1.794 | — |
+| Ascend | 1.414 | +0.268 | 0.290 | -3.159 | 1.588 | +0.675 | 2.838 | +0.008 | 0.001 | 0.000 | 0.624 | -1.170 |
+| PTO | 1.394 | +0.248 | 0.290 | -3.159 | 1.557 | +0.644 | 2.798 | -0.032 | 0.001 | 0.000 | 0.640 | -1.154 |
 
 ### Group 09 · view
 
@@ -874,25 +841,25 @@ Qwen3 的 Q、K 分别成组，每组包含按 head 的 RMSNorm 和 RoPE。两�
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnLogicalNot_LogicalNotAiCore_LogicalNot`<br>`aclnnFlashAttentionScoreV4_TransposeAiCore_Transpose` × 3<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore`<br>`aclnnInplaceCopy_TransposeAiCore_Transpose` | 6 | 30.839 | — | — |
-| Ascend | `tl_logical_not_07b7d0af_kernel`<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 2 | 11.538 | -19.301 | 2.67× |
-| PTO | `tl_logical_not_160190b7_kernel`<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 2 | 11.625 | -19.214 | 2.65× |
+| Eager | `aclnnLogicalNot_LogicalNotAiCore_LogicalNot`<br>`aclnnFlashAttentionScoreV4_TransposeAiCore_Transpose` × 3<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore`<br>`aclnnInplaceCopy_TransposeAiCore_Transpose` | 6 | 30.144 | — | — |
+| Ascend | `tl_logical_not_07b7d0af_kernel`<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 2 | 11.748 | -18.397 | 2.57× |
+| PTO | `tl_logical_not_160190b7_kernel`<br>`aclnnFlashAttentionScoreV4_FlashAttentionScore_FlashAttentionScore` | 2 | 11.927 | -18.217 | 2.53× |
 
 **Cube 流水线耗时 (µs)**
 
 | 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE1 | Δ MTE1 | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 1.053 | — | 0.570 | — | 0.499 | — | 1.070 | — | 0.002 | — | 4.984 | — |
-| Ascend | 0.992 | -0.061 | 0.531 | -0.039 | 0.470 | -0.029 | 1.434 | +0.364 | 0.002 | 0.000 | 4.669 | -0.314 |
-| PTO | 1.013 | -0.040 | 0.542 | -0.028 | 0.481 | -0.019 | 1.473 | +0.403 | 0.002 | 0.000 | 4.582 | -0.402 |
+| Eager | 1.009 | — | 0.546 | — | 0.479 | — | 1.036 | — | 0.002 | — | 4.751 | — |
+| Ascend | 0.998 | -0.012 | 0.533 | -0.013 | 0.473 | -0.006 | 1.451 | +0.415 | 0.002 | 0.000 | 4.532 | -0.218 |
+| PTO | 1.030 | +0.021 | 0.551 | +0.004 | 0.489 | +0.010 | 1.482 | +0.447 | 0.002 | 0.000 | 4.849 | +0.099 |
 
 **Vector 流水线耗时 (µs)**
 
 | 后端 | VEC | Δ VEC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 8.386 | — | 4.467 | — | 0.702 | — | 12.822 | — |
-| Ascend | 1.367 | -7.019 | 0.751 | -3.715 | 1.206 | +0.504 | 5.753 | -7.069 |
-| PTO | 1.491 | -6.895 | 0.783 | -3.684 | 1.213 | +0.511 | 5.582 | -7.240 |
+| Eager | 8.214 | — | 4.348 | — | 0.750 | — | 12.806 | — |
+| Ascend | 1.446 | -6.768 | 1.020 | -3.328 | 1.159 | +0.408 | 5.652 | -7.154 |
+| PTO | 1.547 | -6.667 | 0.753 | -3.595 | 1.177 | +0.427 | 5.694 | -7.112 |
 
 ### Group 14 · Linear
 
@@ -902,19 +869,19 @@ Qwen3 的 Q、K 分别成组，每组包含按 head 的 RMSNorm 和 RoPE。两�
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 7.946 | — | — |
-| Ascend | `tl_mm_b0e1869d_kernel` | 1 | 7.083 | -0.862 | 1.12× |
-| PTO | `tl_mm_ff0b3395_kernel` | 1 | 7.135 | -0.810 | 1.11× |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 7.511 | — | — |
+| Ascend | `tl_mm_55f482e6_kernel` | 1 | 6.081 | -1.429 | 1.24× |
+| PTO | `tl_mm_4067444b_kernel` | 1 | 6.186 | -1.325 | 1.21× |
 
 **Cube 流水线耗时 (µs)**
 
 | 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE1 | Δ MTE1 | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 2.280 | — | 2.757 | — | 1.815 | — | 5.282 | — | 0.001 | — | 2.371 | — |
-| Ascend | 2.529 | +0.249 | 0.379 | -2.378 | 2.724 | +0.909 | 5.635 | +0.352 | 0.001 | 0.000 | 0.809 | -1.562 |
-| PTO | 2.559 | +0.278 | 0.383 | -2.375 | 2.753 | +0.938 | 5.684 | +0.401 | 0.001 | 0.000 | 0.785 | -1.586 |
+| Eager | 2.236 | — | 2.635 | — | 1.779 | — | 4.944 | — | 0.001 | — | 2.288 | — |
+| Ascend | 2.672 | +0.437 | 0.389 | -2.246 | 2.950 | +1.171 | 4.531 | -0.414 | 0.001 | 0.000 | 0.858 | -1.431 |
+| PTO | 2.676 | +0.441 | 0.384 | -2.251 | 2.982 | +1.203 | 4.677 | -0.267 | 0.001 | 0.000 | 0.898 | -1.391 |
 
-### Group 15 · add + float + square + mean + add + rsqrt + mul + to + mul + add
+### Group 15 · add + float + square + mean + add + rsqrt + mul + to + mul + Linear + add
 
 - add · FX 节点 `x` · `qwen3.py:94` · `x = x + self.self_attn(self.input_layernorm(x), cos, sin, allowed)`
 - float · 模块 `post_attention_layernorm` · FX 节点 `wide_3` · `qwen3.py:42`
@@ -925,90 +892,60 @@ Qwen3 的 Q、K 分别成组，每组包含按 head 的 RMSNorm 和 RoPE。两�
 - mul · 模块 `post_attention_layernorm` · FX 节点 `mul_6` · `qwen3.py:44`
 - to · 模块 `post_attention_layernorm` · FX 节点 `to_3` · `qwen3.py:44`
 - mul · 模块 `post_attention_layernorm` · FX 节点 `mul_7` · `qwen3.py:44`
+- Linear · 模块 `mlp.down_proj` · FX 节点 `linear_6` · `qwen3.py:80`
 - add · FX 节点 `add_5` · `qwen3.py:95` · `return x + self.mlp(self.post_attention_layernorm(x))`
 
 **设备执行情况**
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnAdd_AddAiCore_Add` × 2<br>`aclnnInplaceCopy_CastAiCore_Cast` × 2<br>`aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul` × 2 | 10 | 28.994 | — | — |
-| Ascend | `tl_cast_cast_cast_cast_add_cast_cast_cast_c_b11b56cf_kernel`<br>`tl_cast_cast_cast_cast_add_cast_cast_cast_c_2ff50c8d_kernel` | 2 | 6.992 | -22.001 | 4.15× |
-| PTO | `tl_cast_cast_cast_cast_add_cast_cast_cast_c_bd116b2d_kernel`<br>`tl_cast_cast_cast_cast_add_cast_cast_cast_c_9e71afdf_kernel` | 2 | 8.096 | -20.898 | 3.58× |
+| Eager | `aclnnAdd_AddAiCore_Add` × 2<br>`aclnnInplaceCopy_CastAiCore_Cast` × 2<br>`aclnnPowTensorScalar_SquareAiCore_Square`<br>`aclnnMean_ReduceMeanAiCore_ReduceMean`<br>`aclnnAdds_AddAiCore_Add`<br>`aclnnRsqrt_RsqrtAiCore_Rsqrt`<br>`aclnnMul_MulAiCore_Mul` × 2<br>`aclnnMatmul_MatMulV3Common_MatMulV3` | 11 | 38.751 | — | — |
+| Ascend | `tl_cast_cast_cast_cast_add_cast_cast_cast_c_b11b56cf_kernel`<br>`tl_mm_cast_cast_cast_cast_add_cast_cast_cas_6e192ca6_kernel` | 2 | 13.088 | -25.663 | 2.96× |
+| PTO | `tl_cast_cast_cast_cast_add_cast_cast_cast_c_bd116b2d_kernel`<br>`tl_mm_cast_cast_cast_cast_add_cast_cast_cas_427a7ebc_kernel` | 2 | 15.718 | -23.033 | 2.47× |
+
+**Cube 流水线耗时 (µs)**
+
+| 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE1 | Δ MTE1 | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Eager | 3.294 | — | 2.480 | — | 2.621 | — | 6.639 | — | 0.001 | — | 2.818 | — |
+| Ascend | 4.082 | +0.788 | 0.105 | -2.375 | 4.479 | +1.858 | 7.068 | +0.429 | 0.001 | 0.000 | 1.340 | -1.478 |
+| PTO | 3.985 | +0.691 | 0.107 | -2.374 | 4.449 | +1.828 | 6.458 | -0.181 | 0.001 | 0.000 | 1.304 | -1.514 |
 
 **Vector 流水线耗时 (µs)**
 
 | 后端 | VEC | Δ VEC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 2.674 | — | 6.196 | — | 3.400 | — | 10.539 | — |
-| Ascend | 1.609 | -1.065 | 1.623 | -4.572 | 1.484 | -1.916 | 1.574 | -8.964 |
-| PTO | 2.538 | -0.136 | 1.598 | -4.598 | 1.495 | -1.905 | 1.632 | -8.906 |
+| Eager | 2.657 | — | 6.189 | — | 3.294 | — | 11.072 | — |
+| Ascend | 1.447 | -1.210 | 1.493 | -4.697 | 1.279 | -2.015 | 5.138 | -5.934 |
+| PTO | 2.665 | +0.008 | 1.180 | -5.009 | 1.233 | -2.061 | 6.693 | -4.379 |
 
-### Group 16 · Linear + silu + mul
+### Group 16 · Linear + silu + Linear + mul
 
 - Linear · 模块 `mlp.gate_proj` · FX 节点 `linear_4` · `qwen3.py:80`
 - silu · 模块 `mlp` · FX 节点 `silu` · `qwen3.py:80`
+- Linear · 模块 `mlp.up_proj` · FX 节点 `linear_5` · `qwen3.py:80`
 - mul · 模块 `mlp` · FX 节点 `mul_8` · `qwen3.py:80`
 
 **设备执行情况**
 
 | 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
 | --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3`<br>`aclnnSilu_SiluAiCore_Swish`<br>`aclnnMul_MulAiCore_Mul` | 3 | 14.192 | — | — |
-| Ascend | `tl_mm_1ce5ad41_kernel`<br>`tl_cast_cast_neg_exp_add_div_cast_cast_cast_6560235c_kernel` | 2 | 11.609 | -2.582 | 1.22× |
-| PTO | `tl_mm_781bfb8b_kernel`<br>`tl_cast_cast_neg_exp_add_div_cast_cast_cast_bb9560d5_kernel` | 2 | 11.559 | -2.633 | 1.23× |
+| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` × 2<br>`aclnnSilu_SiluAiCore_Swish`<br>`aclnnMul_MulAiCore_Mul` | 4 | 21.623 | — | — |
+| Ascend | `tl_mm_1ce5ad41_kernel`<br>`tl_mm_cast_cast_neg_exp_add_div_cast_cast_c_2e6c809e_kernel` | 2 | 15.803 | -5.820 | 1.37× |
+| PTO | `tl_mm_781bfb8b_kernel`<br>`tl_mm_cast_cast_neg_exp_add_div_cast_cast_c_9065795a_kernel` | 2 | 15.865 | -5.758 | 1.36× |
 
 **Cube 流水线耗时 (µs)**
 
 | 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE1 | Δ MTE1 | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 2.428 | — | 3.038 | — | 1.634 | — | 4.294 | — | 0.001 | — | 2.009 | — |
-| Ascend | 2.844 | +0.417 | 0.693 | -2.345 | 2.252 | +0.619 | 4.563 | +0.270 | 0.001 | 0.000 | 0.589 | -1.420 |
-| PTO | 2.855 | +0.428 | 0.697 | -2.341 | 2.226 | +0.592 | 4.646 | +0.352 | 0.001 | 0.000 | 0.529 | -1.479 |
+| Eager | 4.906 | — | 5.998 | — | 3.303 | — | 8.159 | — | 0.002 | — | 4.104 | — |
+| Ascend | 6.340 | +1.434 | 0.930 | -5.069 | 5.726 | +2.423 | 10.812 | +2.654 | 0.003 | +0.001 | 1.369 | -2.735 |
+| PTO | 6.373 | +1.468 | 0.938 | -5.060 | 5.815 | +2.512 | 10.829 | +2.670 | 0.003 | +0.001 | 1.357 | -2.746 |
 
 **Vector 流水线耗时 (µs)**
 
 | 后端 | VEC | Δ VEC | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 1.252 | — | 1.483 | — | 1.006 | — | 1.634 | — |
-| Ascend | 2.834 | +1.583 | 1.960 | +0.477 | 2.193 | +1.187 | 0.664 | -0.970 |
-| PTO | 2.783 | +1.531 | 1.935 | +0.452 | 2.355 | +1.349 | 0.635 | -0.999 |
-
-### Group 17 · Linear
-
-- Linear · 模块 `mlp.up_proj` · FX 节点 `linear_5` · `qwen3.py:80`
-
-**设备执行情况**
-
-| 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
-| --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 7.451 | — | — |
-| Ascend | `tl_mm_1ce5ad41_kernel` | 1 | 6.409 | -1.042 | 1.16× |
-| PTO | `tl_mm_781bfb8b_kernel` | 1 | 5.924 | -1.527 | 1.26× |
-
-**Cube 流水线耗时 (µs)**
-
-| 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE1 | Δ MTE1 | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 2.430 | — | 2.957 | — | 1.638 | — | 3.869 | — | 0.001 | — | 1.996 | — |
-| Ascend | 2.983 | +0.553 | 0.799 | -2.158 | 2.499 | +0.861 | 4.254 | +0.385 | 0.001 | 0.000 | 0.683 | -1.313 |
-| PTO | 2.847 | +0.417 | 0.664 | -2.293 | 2.346 | +0.708 | 3.993 | +0.125 | 0.001 | 0.000 | 0.613 | -1.383 |
-
-### Group 18 · Linear
-
-- Linear · 模块 `mlp.down_proj` · FX 节点 `linear_6` · `qwen3.py:80`
-
-**设备执行情况**
-
-| 后端 | Kernel | 数量 | 耗时 (µs) | Δ (µs) | 加速比 |
-| --- | --- | ---: | ---: | ---: | ---: |
-| Eager | `aclnnMatmul_MatMulV3Common_MatMulV3` | 1 | 9.707 | — | — |
-| Ascend | `tl_mm_d0f45704_kernel` | 1 | 11.733 | +2.025 | 0.83× |
-| PTO | `tl_mm_58806232_kernel` | 1 | 11.125 | +1.418 | 0.87× |
-
-**Cube 流水线耗时 (µs)**
-
-| 后端 | MAC | Δ MAC | FIXPIPE | Δ FIXPIPE | MTE1 | Δ MTE1 | MTE2 | Δ MTE2 | MTE3 | Δ MTE3 | SCALAR | Δ SCALAR |
-| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| Eager | 3.276 | — | 2.640 | — | 2.606 | — | 7.109 | — | 0.001 | — | 2.773 | — |
-| Ascend | 3.899 | +0.623 | 0.515 | -2.125 | 4.015 | +1.409 | 10.142 | +3.033 | 0.001 | 0.000 | 0.954 | -1.819 |
-| PTO | 3.758 | +0.482 | 0.388 | -2.252 | 3.894 | +1.288 | 9.637 | +2.527 | 0.001 | 0.000 | 0.781 | -1.992 |
+| Eager | 1.278 | — | 1.523 | — | 0.969 | — | 1.636 | — |
+| Ascend | 1.864 | +0.586 | 0.564 | -0.959 | 0.399 | -0.569 | 0.615 | -1.021 |
+| PTO | 1.843 | +0.565 | 0.545 | -0.978 | 0.408 | -0.561 | 0.704 | -0.931 |
