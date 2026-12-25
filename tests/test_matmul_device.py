@@ -410,6 +410,15 @@ def test_epilogue_output_guards(m, n, dtype, target):
 
 @pytest.mark.parametrize("target", ["ascend", "pto"])
 @pytest.mark.parametrize(
+    "m,n,dtype,ordinary_rhs",
+    [(128, 3072, torch.float16, False), (496, 512, torch.bfloat16, True)],
+)
+def test_aligned_epilogue_output_guards(m, n, dtype, ordinary_rhs, target):
+    check_epilogue_output_guards(m, n, dtype, target, ordinary_rhs=ordinary_rhs)
+
+
+@pytest.mark.parametrize("target", ["ascend", "pto"])
+@pytest.mark.parametrize(
     "m,n,tm,tn,dtype,ordinary_rhs",
     [
         (65, 96, 64, 64, torch.float32, True),  # 64 + 32 columns, one final row.

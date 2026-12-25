@@ -87,6 +87,11 @@ class MatmulPlan:
         return self.m % self.tile_m == 0 and self.n % self.tile_n == 0
 
     @property
+    def bias_k(self) -> int:
+        """K storage for the single-column MAD that seeds L0C with row bias."""
+        return CUBE_BLOCK if self.initialize_bias else 0
+
+    @property
     def supports_epilogue(self) -> bool:
         if self.dtype == torch.float32 and self.m < CUBE_BLOCK:
             return False
@@ -257,17 +262,21 @@ def _plan_output_tiles(plan: MatmulPlan, *, epilogue: bool) -> MatmulPlan:
         or plan.m < CUBE_BLOCK
         or (epilogue and plan.n % CUBE_BLOCK)
         or plan.k < 4 * tk
-        or (epilogue and not fp32 and not partial_m)
         or (not partial_m and plan.k % tk)
         or work < plan.max_blocks * min_area
     ):
         return plan
 
-    # Two K buffers must fit independently in 64 KiB L0A and L0B.
+    # Both rotating K buffers and the optional bias seed must fit in
+    # each of L0A and L0B, just as in _cube_stage_limit.
     # Limit Vector handoffs to at most 32 rows per subcore.
-    width = L0_OPERAND_BYTES // (2 * tk * plan.dtype.itemsize)
+    width = L0_OPERAND_BYTES // ((2 * tk + plan.bias_k) * plan.dtype.itemsize)
     max_m = min(width, 64 if fp32 or epilogue else 128)
     max_m = min(max_m, ceildiv(plan.m, CUBE_BLOCK) * CUBE_BLOCK)
+    steps = ceildiv(plan.k, tk)
+    # Only charge for introducing clipping when a uniform grid is possible.
+    # With padded rows every candidate already needs a partial handoff.
+    uniform_grid = plan.has_full_output_tiles
     best = None
     for tm in range(CUBE_BLOCK, max_m + 1, CUBE_BLOCK):
         rows = (plan.batch or 1) * ceildiv(plan.m, tm)
@@ -276,8 +285,18 @@ def _plan_output_tiles(plan: MatmulPlan, *, epilogue: bool) -> MatmulPlan:
             waves = ceildiv(tiles, plan.max_blocks)
             # On the busiest core each wave costs one padded MAD plus two
             # operand transfers. Charge a Cube edge per element transferred.
-            cost = waves * (tm * tn + CUBE_BLOCK * (tm + tn))
+            cube = waves * (tm * tn + CUBE_BLOCK * (tm + tn))
             tails = int(plan.m % tm != 0) + int(plan.n % tn != 0)
+            cost = steps * cube
+            if epilogue:
+                # Each extra wave repeats the K loop before the next Vector
+                # handoff. Charge one SIMD panel per AIV per repeated K step.
+                cost += (waves - 1) * 2 * CUBE_BLOCK * LANES * steps
+                if tails and uniform_grid:
+                    # Clipped Vector reads and writes run once per output,
+                    # independent of K. Count whole SIMD segments per row.
+                    vector = tm * ceildiv(tn, LANES) * LANES
+                    cost += waves * tails * 2 * vector
             score = cost, waves, tails, -tm
             if best is None or score < best[0]:
                 best = score, tm, tn
@@ -379,25 +398,30 @@ def _cube_stage_limit(plan: MatmulPlan, tk: int, l1_k: int) -> int:
     bias_event = int(plan.initialize_bias and plan.k > l1_k)
     # The K=1 initialization has its own aligned ones and bias tiles even
     # when the two main operands share an L1 allocation.
-    reserve_k = CUBE_BLOCK if plan.initialize_bias else 0
-    bias_bytes = (plan.tile_m + plan.tile_n) * reserve_k * plan.dtype.itemsize
+    bias_bytes = (plan.tile_m + plan.tile_n) * plan.bias_k * plan.dtype.itemsize
     return min(
         (8 - bias_event) // inputs,
         (L1_BYTES - bias_bytes) // _l1_input_bytes(plan, l1_k),
-        (L0_OPERAND_BYTES - width * reserve_k) // (width * tk),
+        (L0_OPERAND_BYTES - width * plan.bias_k) // (width * tk),
     )
 
 
-def _projection_pipeline(plan: MatmulPlan, tk: int) -> MatmulPlan | None:
+def _projection_pipeline(
+    plan: MatmulPlan, tk: int, *, epilogue: bool
+) -> MatmulPlan | None:
     """Choose a deeper pipeline without changing the GM-to-L1 transfer size."""
     if (
         plan.batch is not None
         or plan.shared_l1
-        or plan.dtype != torch.bfloat16
-        or not plan.rhs_transposed
+        or plan.dtype.itemsize != 2
         or plan.m % plan.tile_m
         or plan.k % tk
     ):
+        return None
+
+    # Keep the existing pure Cube tuning. A Vector consumer runs after
+    # the K loop, so both RHS layouts can rotate the same K operands.
+    if not epilogue and (plan.dtype != torch.bfloat16 or not plan.rhs_transposed):
         return None
 
     steps = plan.k // tk
@@ -409,7 +433,8 @@ def _projection_pipeline(plan: MatmulPlan, tk: int) -> MatmulPlan | None:
             return replace(plan, tile_k=tk, stages=3)
 
     if (
-        tk == 256
+        not epilogue
+        and tk == 256
         and plan.m == plan.tile_m
         and plan.tile_n == 64
         and plan.n % plan.tile_n == 0
@@ -448,8 +473,8 @@ def _plan_cube_pipeline(plan: MatmulPlan, *, epilogue: bool) -> MatmulPlan:
         stages = max(2, ceildiv(iterations, 2))
     elif steps >= 8 and plan.dtype.itemsize == 2 and l1_bytes <= 16 * 1024:
         stages = 4
-    elif not epilogue:
-        projection = _projection_pipeline(plan, tk)
+    else:
+        projection = _projection_pipeline(plan, tk, epilogue=epilogue)
         if projection is not None:
             return projection
 

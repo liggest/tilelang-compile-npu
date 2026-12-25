@@ -149,19 +149,22 @@ def test_strict_bias_prologue_only(offline_codegen):
 @pytest.mark.npu
 @pytest.mark.parametrize("target", ["ascend", "pto"])
 @pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
-@pytest.mark.parametrize("fused", [False, True])
-def test_addmm_bias_cancellation(target, dtype, fused):
+@pytest.mark.parametrize(
+    "fused,m,n,k",
+    [(False, 50, 192, 768), (True, 50, 192, 768), (True, 128, 1024, 3072)],
+)
+def test_addmm_bias_cancellation(target, dtype, fused, m, n, k):
     # Putting 0.5 first loses it to +2**24 before -2**24 cancels the sum.
     # A post-reduction bias add would leave 0.5, even in FP32.
-    x = torch.zeros(50, 768, dtype=dtype)
-    weight = torch.zeros(192, 768, dtype=dtype)
+    x = torch.zeros(m, k, dtype=dtype)
+    weight = torch.zeros(n, k, dtype=dtype)
     x[:, 0] = x[:, 256] = 4096
     weight[:, 0], weight[:, 256] = 4096, -4096
     weight[0].zero_()  # Bias must still be present exactly once.
-    bias = torch.full((192,), 0.5, dtype=dtype)
+    bias = torch.full((n,), 0.5, dtype=dtype)
     if fused:
         fn = residual
-        args = (x.unsqueeze(0), weight, bias, torch.ones(1, 50, 192, dtype=dtype))
+        args = (x.unsqueeze(0), weight, bias, torch.ones(1, m, n, dtype=dtype))
     else:
         fn = torch.addmm
         args = (bias.unsqueeze(0), x, weight.t().contiguous())

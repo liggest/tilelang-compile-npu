@@ -481,8 +481,30 @@ def test_matmul_name_includes_bias_and_activation(activation, offline_codegen):
     assert f"# TileLang compute: mm, add, {activation.__name__}\n" in wrapper
 
 
-@pytest.mark.parametrize(("m", "n", "k"), [(512, 512, 512), (32, 928, 32)])
-def test_matmul_epilogue_partial_round_source(m, n, k, offline_codegen):
+@pytest.mark.parametrize("n,k,tn,stages", [(3072, 1024, 128, 2), (1024, 3072, 80, 3)])
+def test_bf16_projection_with_leading_singleton(offline_codegen, n, k, tn, stages):
+    def graph(x, weight, residual):
+        return torch.nn.functional.linear(x, weight) + residual
+
+    args = tuple(
+        torch.empty(shape, dtype=torch.bfloat16)
+        for shape in ((1, 128, k), (n, k), (1, 128, n))
+    )
+    sources = []
+    with config.patch(emulate_precision_casts=True):
+        for target in ("ascend", "pto"):
+            wrapper = offline_codegen(graph, args, target)
+            (source,) = wrapper_kernels(wrapper).values()
+            assert f"acc = T.alloc_l0c((64, {tn})," in source
+            assert f"T.Pipelined({k // 128}, num_stages={stages})" in source
+            assert "T.dual_copy(acc" in source and "T.simd.vadd(" in source
+            assert ("valid_n" in source) == (n % tn != 0)
+            sources.append(source)
+    assert sources[0] == sources[1]
+
+
+@pytest.mark.parametrize("m,n,k,tile", [(512, 512, 512, 64), (32, 928, 32, 32)])
+def test_matmul_epilogue_partial_round_source(m, n, k, tile, offline_codegen):
     dtype = torch.bfloat16
     args = tuple(torch.empty(shape, dtype=dtype) for shape in ((m, k), (n, k), (n,)))
     sources = []
@@ -490,8 +512,9 @@ def test_matmul_epilogue_partial_round_source(m, n, k, offline_codegen):
         wrapper = offline_codegen(relu_bias, args, target)
         source = check_fused_wrapper(wrapper, relu_bias, (relu_bias, m, n, dtype))
         sources.append(source)
-        # Both shapes use 32x32 output tiles, with a partial round on 28 cores.
-        tiles = (m // 32) * (n // 32)
+        # The searched and default output grids both end in a partial round.
+        assert f"acc = T.alloc_l0c(({tile}, {tile})," in source
+        tiles = (m // tile) * (n // tile)
         assert "T.MixedKernel(28)" in source
         assert f"T.serial(({tiles + 27} - bx) // 28)" in source
         assert "if tile <" not in source

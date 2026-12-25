@@ -1,5 +1,7 @@
 """Static matmul planning before and after fusion, without an NPU."""
 
+from dataclasses import replace
+
 import pytest
 import torch
 
@@ -76,6 +78,68 @@ def test_wide_row_bias_uses_one_mad():
         row_bias_addmm=True,
     )
     assert (plan.tile_m, plan.tile_n, plan.tile_k, plan.stages) == (64, 64, 512, 1)
+
+
+@pytest.mark.parametrize(
+    "cores,n,k,tn,tiles,stages",
+    [
+        (28, 3072, 1024, 128, 48, 2),
+        (32, 3072, 1024, 96, 64, 2),
+        (28, 1024, 3072, 80, 26, 3),
+        (32, 1024, 3072, 64, 32, 3),
+    ],
+)
+def test_fused_bf16_projection_balances_output_waves(cores, n, k, tn, tiles, stages):
+    initial = initial_plan(
+        128, n, k, cores=cores, transpose_rhs=True, dtype=torch.bfloat16
+    )
+    plan = finalize_matmul(initial, epilogue=True)
+    assert (plan.tile_m, plan.tile_n, plan.tile_k) == (64, tn, 128)
+    assert (plan.tile_count, plan.stages, plan.l1_k) == (tiles, stages, None)
+    assert plan.has_n_tail == (n % tn != 0)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("transpose", [False, True])
+@pytest.mark.parametrize("n,tiles", [(3072, 48), (4096, 64)])
+def test_repeated_vector_handoffs_favor_full_tiles(dtype, transpose, n, tiles):
+    initial = initial_plan(128, n, 768, transpose_rhs=transpose, dtype=dtype)
+    plan = finalize_matmul(initial, epilogue=True)
+    assert (plan.tile_m, plan.tile_n, plan.tile_count) == (64, 128, tiles)
+    assert plan.has_full_output_tiles
+    assert plan.tile_k == (64 if dtype == torch.float32 else 128)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32])
+@pytest.mark.parametrize("steps,tn", [(4, 128), (8, 128), (16, 112)])
+def test_clipping_cost_is_amortized_over_k_steps(dtype, steps, tn):
+    tk = 64 if dtype == torch.float32 else 128
+    initial = initial_plan(128, 3072, steps * tk, transpose_rhs=True, dtype=dtype)
+    plan = finalize_matmul(initial, epilogue=True)
+    assert (plan.tile_m, plan.tile_n, plan.tile_k) == (64, tn, tk)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("transpose", [False, True])
+def test_single_wave_epilogue_rotates_only_k_operands(dtype, transpose):
+    initial = initial_plan(128, 1024, 3072, transpose_rhs=transpose, dtype=dtype)
+    plan = finalize_matmul(initial, epilogue=True)
+    assert (plan.tile_m, plan.tile_n, plan.tile_k) == (64, 80, 128)
+    assert plan.stages == 3 and plan.l1_k is None
+
+
+def test_epilogue_with_partial_k_keeps_default_tile():
+    initial = initial_plan(128, 3072, 1040, transpose_rhs=True, dtype=torch.bfloat16)
+    plan = finalize_matmul(initial, epilogue=True)
+    assert (plan.tile_m, plan.tile_n, plan.tile_k) == (32, 32, initial.tile_k)
+
+
+@pytest.mark.parametrize("n,tn,stages", [(1024, 80, 3), (3072, 112, 2)])
+def test_bias_seed_shares_l0_with_rotating_operands(n, tn, stages):
+    initial = initial_plan(128, n, 3072, transpose_rhs=True, dtype=torch.bfloat16)
+    plan = finalize_matmul(replace(initial, initialize_bias=True), epilogue=True)
+    assert (plan.tile_m, plan.tile_n, plan.tile_k, plan.stages) == (64, tn, 128, stages)
+    assert max(plan.tile_m, plan.tile_n) * (stages * plan.tile_k + 16) * 2 <= 65536
 
 
 def test_partial_m_can_feed_both_vector_stages():
