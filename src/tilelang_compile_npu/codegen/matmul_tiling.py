@@ -104,20 +104,14 @@ class MatmulPlan:
         return width
 
     def supports_prologue(self, slot: int) -> bool:
-        """The Vector producer stages full tiles or one short first tile."""
-        if self.batch is not None or self.k % PROLOGUE_TILE:
-            return False
-        # The RHS producer and the Vector handoff require complete columns.
-        if self.n % CUBE_BLOCK or (self.m >= CUBE_BLOCK and self.m % CUBE_BLOCK):
+        """Check the physical UB-to-L1 split before accepting an input."""
+        if self.batch is not None or slot not in (0, 1):
             return False
         if self.dtype != torch.float32:
             return True
-        # FP32 multi-column NZ scatter requires at least 16 rows per AIV.
-        return (
-            self.has_full_output_tiles
-            and self.rhs_transposed
-            and self.tile_m >= 2 * CUBE_BLOCK
-            and (slot == 0 or self.tile_n >= 2 * CUBE_BLOCK)
+        # FP32 needs at least 16 rows per AIV. Ordinary RHS splits K.
+        return self.tile_m >= 2 * CUBE_BLOCK and (
+            slot == 0 or not self.rhs_transposed or self.tile_n >= 2 * CUBE_BLOCK
         )
 
 
@@ -291,9 +285,61 @@ def _plan_output_tiles(plan: MatmulPlan, *, epilogue: bool) -> MatmulPlan:
     return replace(plan, tile_m=tm, tile_n=tn, tile_k=tk)
 
 
-def _plan_epilogue(
-    plan: MatmulPlan, *, row_bias_addmm: bool, prologue: bool
+def _plan_prologue(
+    plan: MatmulPlan, slots: Collection[int], *, epilogue: bool
 ) -> MatmulPlan:
+    # The two AIVs must start on NZ row boundaries (or split a single C0).
+    # In particular a padded 48-row Cube tile cannot be split at row 24.
+    tm = plan.tile_m
+    if 0 in slots and tm > CUBE_BLOCK and tm % (2 * CUBE_BLOCK):
+        tm = 2 * CUBE_BLOCK
+    tn = plan.tile_n
+    if 1 in slots and plan.n % CUBE_BLOCK == 0:
+        tn = min(tn, PROLOGUE_TILE)
+    plan = replace(plan, tile_m=tm, tile_n=tn, tile_k=PROLOGUE_TILE, stages=1)
+    if epilogue:
+        plan = replace(plan, tile_n=plan.default_epilogue_n)
+    if (
+        plan.k < 4 * PROLOGUE_TILE
+        or plan.m * plan.n < plan.max_blocks * PROLOGUE_TILE**2
+        or plan.n % CUBE_BLOCK
+    ):
+        return plan
+
+    # Charge repeated Vector work on each output tile in addition to the MAD
+    # and the two operand transfers. Keep one SIMD register per producer row.
+    def cost(tile):
+        m, n = tile.tile_m, tile.tile_n
+        produced = (m if 0 in slots else 0) + (n if 1 in slots else 0)
+        waves = ceildiv(tile.tile_count, tile.max_blocks)
+        work = m * n + PROLOGUE_TILE * (m + n + produced)
+        return waves * work, waves, tile.tile_count
+
+    best = plan
+    for tm in (16, 32, 64):
+        for tn in (16, 32, 64):
+            candidate = replace(plan, tile_m=tm, tile_n=tn)
+            if not all(candidate.supports_prologue(slot) for slot in slots):
+                continue
+            if cost(candidate) < cost(best):
+                best = candidate
+
+    # Rotate only the L1 and L0 operands. The AIVs reuse a single UB piece
+    # and synchronize each handoff. Keep any partial transfers single-stage.
+    if (
+        best.dtype == torch.bfloat16
+        and best.has_full_output_tiles
+        and min(best.tile_m, best.tile_n) >= 2 * CUBE_BLOCK
+        and best.k >= 4 * LANES
+        and best.k % LANES == 0
+    ):
+        # Keep a full SIMD row per MAD. A wider K step repeats the UB-to-L1
+        # handoff for each piece and can increase the time per output tile.
+        return replace(best, tile_k=LANES, stages=2)
+    return best
+
+
+def _plan_epilogue(plan: MatmulPlan, *, row_bias_addmm: bool) -> MatmulPlan:
     # BF16 row bias can consume the entire K in one MAD, with no need
     # for double buffering when every Cube core gets its own output tile.
     full_k = L0_OPERAND_BYTES // (LANES * torch.bfloat16.itemsize)
@@ -310,8 +356,6 @@ def _plan_epilogue(
         return replace(plan, tile_m=LANES, tile_n=LANES, tile_k=full_k)
 
     plan = replace(plan, tile_n=plan.default_epilogue_n)
-    if prologue:
-        return plan
     return _plan_output_tiles(plan, epilogue=True)
 
 
@@ -430,17 +474,11 @@ def finalize_matmul(
     if prologue_slots:
         if not all(plan.supports_prologue(slot) for slot in prologue_slots):
             raise NotImplementedError("TileLang unsupported matmul prologue tile")
-        # The Vector producers own the K tile and its synchronization.
-        tn = min(plan.tile_n, PROLOGUE_TILE) if 1 in prologue_slots else plan.tile_n
-        plan = replace(plan, tile_n=tn, tile_k=PROLOGUE_TILE)
+        return _plan_prologue(plan, prologue_slots, epilogue=epilogue)
 
     if epilogue:
-        plan = _plan_epilogue(
-            plan, row_bias_addmm=row_bias_addmm, prologue=bool(prologue_slots)
-        )
-    elif not prologue_slots:
+        plan = _plan_epilogue(plan, row_bias_addmm=row_bias_addmm)
+    else:
         plan = _plan_output_tiles(plan, epilogue=False)
 
-    if prologue_slots:
-        return replace(plan, stages=1)
     return _plan_cube_pipeline(plan, epilogue=epilogue)

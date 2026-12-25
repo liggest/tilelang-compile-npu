@@ -78,14 +78,15 @@ def test_wide_row_bias_uses_one_mad():
     assert (plan.tile_m, plan.tile_n, plan.tile_k, plan.stages) == (64, 64, 512, 1)
 
 
-def test_partial_m_allows_epilogue_but_not_prologue():
+def test_partial_m_can_feed_both_vector_stages():
     initial = initial_plan(50, 768, 768, transpose_rhs=True)
     assert initial.supports_epilogue
-    assert not any(initial.supports_prologue(slot) for slot in (0, 1))
+    assert all(initial.supports_prologue(slot) for slot in (0, 1))
     plan = finalize_matmul(initial, epilogue=True)
     assert (plan.tile_m, plan.tile_n, plan.blocks) == (64, 32, 24)
-    with pytest.raises(NotImplementedError, match="prologue tile"):
-        finalize_matmul(initial, prologue_slots={0})
+    mixed = finalize_matmul(initial, prologue_slots={0, 1}, epilogue=True)
+    assert mixed.tile_m in (32, 64) and mixed.tile_n in (32, 64)
+    assert mixed.l1_k is None and mixed.stages == 1
 
 
 def test_fp32_prologue_requires_enough_rows_per_operand():
@@ -127,7 +128,40 @@ def test_padded_n_only_fuses_with_a_single_fixed_width(dtype):
     assert not multi.supports_epilogue
     with pytest.raises(NotImplementedError, match="epilogue tile"):
         finalize_matmul(multi, epilogue=True)
-    assert not any(
-        initial_plan(64, 77, 512, dtype=dtype).supports_prologue(slot)
-        for slot in (0, 1)
+    pre = finalize_matmul(multi, prologue_slots={0, 1})
+    assert pre.has_n_tail and pre.stages == 1
+
+
+@pytest.mark.parametrize("cores", [28, 32, 36])
+@pytest.mark.parametrize("slots", [{0}, {1}, {0, 1}])
+def test_input_tiles_balance_producer_reuse(cores, slots):
+    initial = initial_plan(
+        128, 256, 512, cores=cores, transpose_rhs=True, dtype=torch.bfloat16
     )
+    cube = finalize_matmul(initial)
+    mixed = finalize_matmul(initial, prologue_slots=slots, epilogue=True)
+    assert mixed.tile_count <= cores
+    assert mixed.tile_m in (16, 32, 64) and mixed.tile_n in (16, 32, 64)
+    if slots == {0}:
+        assert mixed.tile_n >= mixed.tile_m
+    elif slots == {1}:
+        assert mixed.tile_m >= mixed.tile_n
+    assert mixed.l1_k is None and finalize_matmul(initial) == cube
+
+
+def test_producer_never_splits_nz_at_row_24():
+    initial = initial_plan(33, 64, 63, transpose_rhs=True)
+    assert initial.tile_m == 48
+    pre = finalize_matmul(initial, prologue_slots={0})
+    assert pre.tile_m == 32 and pre.has_m_tail
+    assert pre.tile_k == 32 and pre.stages == 1
+
+
+@pytest.mark.parametrize(
+    "m,k,tk,stages",
+    [(128, 512, 64, 2), (128, 320, 64, 2), (128, 257, 32, 1), (129, 512, 32, 1)],
+)
+def test_prologue_k_pipeline_requires_full_transfers(m, k, tk, stages):
+    initial = initial_plan(m, 256, k, transpose_rhs=True, dtype=torch.bfloat16)
+    plan = finalize_matmul(initial, prologue_slots={0, 1}, epilogue=True)
+    assert (plan.tile_k, plan.stages, plan.l1_k) == (tk, stages, None)

@@ -382,11 +382,44 @@ EXTENDED_CASES = [
     pytest.param("cast", 32, 32, 64, id="rhs-fp32-to-fp16"),
     pytest.param("both", 48, 48, 96, id="dual-transposed"),
     pytest.param("both-contiguous", 48, 48, 32, id="dual-contiguous-k32"),
+    pytest.param("lhs", 65, 64, 63, id="lhs-last-row"),
+    pytest.param("rhs", 32, 48, 63, id="rhs-partial-k"),
+    pytest.param("ordinary", 65, 77, 37, id="ordinary-mnk-tail"),
+    pytest.param("both", 1, 16, 7, id="dual-empty-aiv-and-piece"),
+    pytest.param("add-half", 65, 80, 35, id="dual-fp16-add-tail"),
+    pytest.param("add", 50, 55, 47, id="dual-fp32-add-tail"),
+    pytest.param("add-contiguous", 50, 55, 47, id="dual-fp32-contiguous-tail"),
+    pytest.param("both-contiguous", 65, 80, 35, id="dual-contiguous-tail"),
+    pytest.param("both", 128, 256, 512, id="pipeline-dual-k512"),
+    pytest.param("both-contiguous", 256, 512, 320, id="pipeline-odd-k-steps"),
+    pytest.param("rhs", 128, 256, 512, id="pipeline-rhs-k512"),
 ]
 
 
 def extended_graph(case, m, n, k):
     x, weight, scale = inputs(k, m, n)
+    if case == "ordinary":
+
+        def ordinary(x, w, bias):
+            return x @ (w + bias)
+
+        return ordinary, (x, weight.T.contiguous(), torch.ones(n, dtype=x.dtype)), {1}
+    if case.startswith("add"):
+        transpose = case != "add-contiguous"
+
+        def add_both(x, w, a, b):
+            rhs = w + b
+            return ((x + a) @ (rhs.T if transpose else rhs)).relu()
+
+        # Nonzero offsets must never be added to inactive lanes.
+        dtype = torch.float16 if case == "add-half" else torch.float32
+        shape = (n, k) if transpose else (k, n)
+        rng = torch.Generator().manual_seed(911)
+        args = tuple(
+            torch.randint(-2, 3, s, generator=rng).to(dtype)
+            for s in ((m, k), shape, (k,), (shape[-1],))
+        )
+        return add_both, args, {0, 1}
     if case == "rhs-contiguous":
         return scaled_rhs_contiguous, (x, weight.T.contiguous(), scale[:n].clone()), {1}
     if case == "both":
@@ -394,7 +427,12 @@ def extended_graph(case, m, n, k):
     if case == "both-contiguous":
         return (
             scaled_both_contiguous,
-            (x, weight.T.contiguous(), scale, scale.flip(0).repeat(2)[:n].clone()),
+            (
+                x,
+                weight.T.contiguous(),
+                scale,
+                scale.flip(0).repeat((n + k - 1) // k)[:n].clone(),
+            ),
             {0, 1},
         )
     if case == "affine":
@@ -427,7 +465,15 @@ def check_extended_wrapper(wrapper, slots):
 
 
 @pytest.mark.parametrize(("case", "m", "n", "k"), EXTENDED_CASES)
-def test_extended_prologue_source(case, m, n, k, offline_codegen, tmp_path):
+def test_extended_prologue_source(
+    case, m, n, k, offline_codegen, tmp_path, monkeypatch
+):
+    import tilelang
+
+    def lower_only(program, *, target, **kwargs):
+        return lower_kernel_source(program, target)
+
+    monkeypatch.setattr(tilelang, "compile", lower_only)
     fn, args, slots = extended_graph(case, m, n, k)
     sources = []
     for target in ("ascend", "pto"):
@@ -445,15 +491,57 @@ def test_extended_prologue_source(case, m, n, k, offline_codegen, tmp_path):
             assert f"T.simd.vcvt({mul_result}," not in source[multiply:add]
             rounded = source.index(', "bfloat16", mask=mask, sat=False)', add)
             assert rounded < source.index("T.simd.vsts(", add)
-        if case.endswith("contiguous"):
+        if case.endswith("contiguous") or case == "ordinary":
             assert "transpose_B=False" in source
-        code = lower_kernel_source(PyCodeCache.load(source).main, target)
+            if k % 32:
+                assert "b_l0[:valid_k, :]" in source
+        if k % 32:
+            for slot in slots:
+                staged = f"pre{slot}_staged"
+                clear = source.index(f"T.fill({staged}, 0)")
+                store = source.index(f"T.simd.vsts({staged}", clear)
+                copy = source.index(f"T.dual_copy({staged},", store)
+                assert clear < store < copy < source.index("T.gemm(")
+        if k >= 256:
+            assert "num_stages=2" in source
+            assert "{a_l1: 2, b_l1: 2, a_l0: 2, b_l0: 2}" in source
+            assert f"T.Pipelined({k // 64}," in source
+        code = compiler.compile_kernel(source, target=target)
         if target == "ascend":
             assert "asc_copy_ub2l1(" in code and "asc_mmad(" in code
+            if k >= 256:
+                assert "asc_sync_intra_wait(PIPE_MTE1," in code
+                assert "asc_sync_intra_arrive(PIPE_MTE3," in code
         else:
             code = PyCodeCache.load(code).main_kernel.compile().mlir_text()
             assert "pto.mte_ub_l1 " in code and "pto.mad " in code
+            if k >= 256:
+                assert "pto.wait_intra_block <PIPE_MTE1>" in code
+                assert "pto.set_intra_block <PIPE_MTE3>" in code
         (tmp_path / f"{target}-device.txt").write_text(code)
+    assert sources[0] == sources[1]
+
+
+def test_prologue_pieces_can_fill_one_wider_mad(offline_codegen, monkeypatch):
+    from dataclasses import replace
+
+    from tilelang_compile_npu.codegen import matmul_tiling
+
+    choose = matmul_tiling._plan_prologue
+
+    def wide(plan, slots, **kwargs):
+        return replace(choose(plan, slots, **kwargs), tile_k=128)
+
+    monkeypatch.setattr(matmul_tiling, "_plan_prologue", wide)
+    fn, args, slots = extended_graph("rhs", 128, 256, 512)
+    sources = []
+    for target in ("ascend", "pto"):
+        source = check_extended_wrapper(offline_codegen(fn, args, target), slots)
+        assert "T.Pipelined(4, num_stages=2)" in source
+        assert "for pre1_piece in T.unroll(2)" in source
+        assert "b_l1[:, pre1_piece * 64:pre1_piece * 64 + 64]" in source
+        lower_kernel_source(PyCodeCache.load(source).main, target)
+        sources.append(source)
     assert sources[0] == sources[1]
 
 
@@ -469,12 +557,37 @@ def test_keep_exposed_operand_in_dual_candidate(offline_codegen):
     assert "pre0_staged = T.alloc_shared" not in cube
 
 
+@pytest.mark.parametrize(
+    "n,elements",
+    [
+        (32, 16 * 32 + 17 * 32 + 64 + 17 * 32),  # Includes NZ scratch.
+        (16, 8 * 16 + 11 * 16 + 64),  # One C0 per piece, direct to L1.
+    ],
+)
+def test_prologue_ub_budget(offline_codegen, n, elements):
+    from tilelang_compile_npu.lowering import matmul
+
+    args = inputs(32, n=n)
+    required = elements * torch.bfloat16.itemsize
+    for limit, fused in [(required, True), (required - 1, False)]:
+        with patch.object(matmul, "vector_ub_capacity", return_value=limit):
+            wrapper = offline_codegen(scaled_mm, args, "ascend")
+        assert ("pre1_staged" in wrapper) == fused
+        assert len(wrapper_kernels(wrapper)) == (1 if fused else 2)
+
+
 @pytest.mark.npu
 @pytest.mark.parametrize(("case", "m", "n", "k"), EXTENDED_CASES)
 def test_compiled_extended_prologue(case, m, n, k, tmp_path):
     tlcn.install()
     fn, cpu_args, slots = extended_graph(case, m, n, k)
-    args = tuple(arg.to("npu:0") for arg in cpu_args)
+
+    def guarded(x):
+        # Keep zero storage offset but poison the GM region after the input.
+        buf = torch.full((x.numel() + 64,), float("nan"), dtype=x.dtype, device="npu")
+        return buf[: x.numel()].view_as(x).copy_(x)
+
+    args = tuple(guarded(arg) for arg in cpu_args)
     sources = []
     with config.patch(force_disable_caches=True), torch.inference_mode():
         expected = fn(*args)
@@ -490,5 +603,11 @@ def test_compiled_extended_prologue(case, m, n, k, tmp_path):
             actual, (wrapper,) = run_and_get_code(compiled, *args)
             torch.testing.assert_close(actual, expected, rtol=0, atol=0)
             sources.append(check_extended_wrapper(wrapper, slots))
+            if k >= 256:
+                changed = (-args[0], *args[1:])
+                for operands in (changed, args, changed):
+                    torch.testing.assert_close(
+                        compiled(*operands), fn(*operands), rtol=0, atol=0
+                    )
             (tmp_path / f"{target}-wrapper.py").write_text(wrapper)
     assert sources[0] == sources[1]

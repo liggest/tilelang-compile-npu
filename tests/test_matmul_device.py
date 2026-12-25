@@ -202,10 +202,8 @@ def test_compiled_cube_mm(m, n, k, layout, dtype, target, tmp_path):
 
 
 @pytest.mark.parametrize("target", ["ascend", "pto"])
-@pytest.mark.parametrize("k,prologue_fusion", [(64, False), (63, True)])
-def test_scaled_rhs_transpose_reuses_vector_output_in_cube(
-    target, k, prologue_fusion, tmp_path
-):
+@pytest.mark.parametrize("k", [64, 63])
+def test_scaled_rhs_transpose_reuses_vector_output_in_cube(target, k, tmp_path):
     rng = torch.Generator().manual_seed(43)
     dtype = torch.bfloat16
     x = (torch.randint(-15, 16, (32, k), generator=rng) / 32).to(dtype)
@@ -224,10 +222,9 @@ def test_scaled_rhs_transpose_reuses_vector_output_in_cube(
 
         return launch
 
-    # A partial K tile must keep the scaled weight in a separate kernel
-    # even when prologue fusion is enabled.
+    # Force a split for both full and partial K tiles to check buffer reuse.
     with (
-        config.patch(prologue_fusion=prologue_fusion),
+        config.patch(prologue_fusion=False),
         patch.object(compiler, "compile_kernel", side_effect=observe),
     ):
         output, (wrapper,) = run_and_get_code(

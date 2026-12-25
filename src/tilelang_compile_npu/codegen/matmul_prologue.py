@@ -129,11 +129,11 @@ class MatmulPrologue:
             )
         # Multi-column NZ scatter needs 16 rows per AIV. An eight-row
         # partition uses the direct copy of a single 16-column C0 instead.
-        self.pieces = 1
-        if self.half_rows < CUBE_BLOCK and self.width > CUBE_BLOCK:
-            self.pieces = self.width // CUBE_BLOCK
-            self.width = CUBE_BLOCK
-        self.valid_rows = min(tile_rows, self.shape[0])
+        piece_width = CUBE_BLOCK if self.half_rows < CUBE_BLOCK else LANES
+        self.pieces = max(1, self.width // piece_width)
+        self.width = min(self.width, piece_width)
+        self.partial_rows = self.shape[0] % tile_rows != 0
+        self.partial_cols = self.shape[1] % (self.pieces * self.width) != 0
         self.allocations.append((self.staged, (self.half_rows, self.width), self.dtype))
 
         producer = self.producer
@@ -146,30 +146,6 @@ class MatmulPrologue:
             raise NotImplementedError(
                 "TileLang requires a dense prologue load and store"
             )
-
-    def _emit_load(self, source, param, tile, col):
-        row = self.row
-        cols = f"{col}:{col} + {self.width}"
-        half = self.half_rows
-        if self.valid_rows == 2 * half:
-            source.writeline(
-                f"T.dual_copy({param}[{row}:{row} + {2 * half}, {cols}], {tile}[:{half}, :])"
-            )
-            return
-
-        # The only partial row tile is the single short-M tile. Specialize each
-        # AIV's load and never touch GM outside the valid input rows.
-        for sid in (0, 1):
-            rows = min(half, max(0, self.valid_rows - sid * half))
-            source.writeline(f"if sid == {sid}:")
-            with source.indent():
-                if rows:
-                    start = f"{row} + {sid * half}"
-                    source.writeline(
-                        f"T.copy({param}[{start}:{start} + {rows}, {cols}], {tile}[:{rows}, :])"
-                    )
-                if rows < half:
-                    source.writeline(f"T.fill({tile}[{rows}:{half}, :], 0)")
 
     def nz_scratch(self):
         # TileLang's InsertND2NZ pass adds an NZ buffer with pitch rows+1.
@@ -195,26 +171,48 @@ class MatmulPrologue:
                 )
 
     def _emit_piece(self, source, col, destination):
-        for param, tile, kind in self.loads:
-            if kind == "dense":
-                self._emit_load(source, param, tile, col)
-            else:
-                width = self.width
+        rows, width = self.half_rows, self.width
+        partial = self.partial_rows or self.partial_cols
+        row = self.row
+        if partial:
+            row = f"pre{self.slot}_row"
+            source.writeline(f"{row} = {self.row} + sid * {self.half_rows}")
+            if self.partial_rows:
+                rows = f"pre{self.slot}_rows"
                 source.writeline(
-                    f"T.copy({param}[{col}:{col} + {width}], {tile}[:{width}])"
+                    f"{rows} = T.min({self.half_rows}, {self.shape[0]} - {row})"
+                )
+            if self.partial_cols:
+                width = f"pre{self.slot}_cols"
+                source.writeline(
+                    f"{width} = T.min({self.width}, {self.shape[1]} - ({col}))"
+                )
+            # Only valid lanes store into the cleared tile. Even an add or
+            # NaN-producing expression cannot overwrite the padding.
+            source.writeline(f"T.fill({self.staged}, 0)")
+            source.writeline(f"if T.min({rows}, {width}) > 0:")
+        with source.indent(int(partial)):
+            self._emit_compute(source, row, col, rows, width)
+        # Both AIVs participate, including an entirely padded partition.
+        source.writeline(f"T.dual_copy({self.staged}, {destination})")
+
+    def _emit_compute(self, source, row, col, rows, width):
+        cols = f"{col}:{col} + {width}"
+        for param, tile, kind in self.loads:
+            if kind == "bias":
+                source.writeline(f"T.copy({param}[{cols}], {tile}[:{width}])")
+            elif self.partial_rows or self.partial_cols:
+                source.writeline(
+                    f"T.copy({param}[{row}:{row} + {rows}, {cols}], {tile}[:{rows}, :{width}])"
+                )
+            else:
+                source.writeline(
+                    f"T.dual_copy({param}[{row}:{row} + {2 * rows}, {cols}], {tile}[:{rows}, :])"
                 )
         source.writeline("with T.SimdVF():")
         with source.indent():
-            source.writeline(f"mask = T.simd.update_mask({self.width}, 32)")
+            source.writeline(f"mask = T.simd.update_mask({width}, 32)")
             source.splice(self.invariants)
-            source.writeline(f"for input_row in T.serial({self.half_rows}):")
+            source.writeline(f"for input_row in T.serial({rows}):")
             with source.indent():
                 source.splice(self.compute)
-        # Padded rows must be zero after replay as well (e.g. an add or NaN scale).
-        for sid in (0, 1):
-            rows = min(self.half_rows, max(0, self.valid_rows - sid * self.half_rows))
-            if rows < self.half_rows:
-                source.writeline(f"if sid == {sid}:")
-                with source.indent():
-                    source.writeline(f"T.fill({self.staged}[{rows}:, :], 0)")
-        source.writeline(f"T.dual_copy({self.staged}, {destination})")

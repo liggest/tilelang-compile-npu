@@ -244,7 +244,7 @@ def matmul_source(
         lhs_l1 = f"[:{valid_m}, :{k_width}]"
         rhs_l1 = f"[:{valid_n}, :{k_width}]"
         lhs_mad = f"[:{mad_m}, :{k_width}]"
-        rhs_mad = f"[:, :{k_width}]"
+        rhs_mad = f"[:, :{k_width}]" if b_transposed else f"[:{k_width}, :]"
     k_end = k_width if plan.k % tk else ""
     if m_tail:
         valid_m = "valid_m"
