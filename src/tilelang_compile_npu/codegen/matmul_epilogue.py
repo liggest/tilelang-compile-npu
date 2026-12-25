@@ -2,6 +2,7 @@
 
 import sympy
 import torch
+from torch._inductor import ir
 from torch._inductor.utils import IndentedBuffer
 from torch._inductor.virtualized import V
 
@@ -47,9 +48,21 @@ class MatmulEpilogue:
         self.compute.writeline(f"{name} = {expression}")
         return name
 
+    def _same_rows(self, shape):
+        # Linear restores a leading singleton after flattening [1, M, K].
+        # Dense [M, N] and [1, M, N] have identical row and column offsets.
+        return shape in (self.shape, (1, *self.shape))
+
+    def _bind_matrix(self, name, shape, dtype):
+        layout = None
+        if shape != self.shape:
+            device = V.graph.get_buffer(name).get_device()
+            layout = ir.FixedLayout(device, dtype, list(self.shape))
+        return self.args.bind(name, self.shape, dtype, layout=layout)
+
     def load(self, name, index):
         access = plan_access(V.graph, name, index, self.index, self.shape)
-        same_row = access.kind == "dense" and access.shape == self.shape
+        same_row = access.kind == "dense" and self._same_rows(access.shape)
         bias = access.shape == (self.shape[1],) and access.kind in (
             "bias",
             "dense",
@@ -71,11 +84,12 @@ class MatmulEpilogue:
             # An unfused consumer reads the low-precision mm result. Preserve
             # that rounding before the scheduler's pointwise arithmetic.
             value = self.ops.to_storage(acc, access.dtype)
+        elif same_row:
+            param = self._bind_matrix(name, access.shape, access.dtype)
+            value = self._load_residual(param, access.dtype)
         else:
             param = self.args.bind(name, access.shape, access.dtype)
-            if same_row:
-                value = self._load_residual(param, access.dtype)
-            elif bias:
+            if bias:
                 value = self._load_row_bias(param, access.dtype)
             else:
                 value = self._load_row_scale(param, access.dtype)
@@ -165,22 +179,26 @@ class MatmulEpilogue:
                 )
         elif alpha != 1:
             value = self.ops.mul(value, alpha)
-        self._store(self.template.get_name(), dtype, value)
+        self._store(self.template.get_name(), dtype, value, self.shape)
 
     def store(self, name, index, value, mode=None):
         access = plan_access(V.graph, name, index, self.index, self.shape)
-        if mode is not None or access.kind != "dense" or access.shape != self.shape:
+        if (
+            mode is not None
+            or access.kind != "dense"
+            or not self._same_rows(access.shape)
+        ):
             raise NotImplementedError("TileLang requires same-row epilogue stores")
-        self._store(name, access.dtype, value)
+        self._store(name, access.dtype, value, access.shape)
 
-    def _store(self, name, dtype, value):
+    def _store(self, name, dtype, value, shape):
         value = self.ops.to_storage(value, dtype)
         self.values[name] = value
         if name in self.eliminated:
             self.removed_buffers.add(name)
             return
 
-        param = self.args.bind(name, self.shape, dtype)
+        param = self._bind_matrix(name, shape, dtype)
         tile = f"{param}_ub"
         tn = self.tile_n
         self.allocations.writeline(
@@ -202,7 +220,7 @@ class MatmulEpilogue:
 
     def replay(self, nodes):
         for node in nodes:
-            if _pointwise_domain(node) != self.shape:
+            if not self._same_rows(_pointwise_domain(node)):
                 raise NotImplementedError("TileLang requires a same-shape epilogue")
             sizes, _ = node.get_ranges()
             with V.set_ops_handler(self.ops):
