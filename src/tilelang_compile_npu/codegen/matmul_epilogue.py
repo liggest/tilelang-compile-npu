@@ -1,5 +1,7 @@
 """Replay a Cube matmul's same-row epilogue into its two Vector subcores."""
 
+from itertools import count
+
 import sympy
 import torch
 from torch._inductor import ir
@@ -9,8 +11,12 @@ from torch._inductor.virtualized import V
 from .fusion import _pointwise_domain
 from .indexing import loop_indices, plan_access
 from .ops import PackedVector, TileLangOpsHandler
-from .resources import LANES
+from .resources import LANES, VFPressure
 from .simd_program import SimdProgram
+
+# Single-segment tiles need enough work on every core to amortize the
+# extra setup. A few cores with one additional tile do not fill a round.
+MIN_SINGLE_SEGMENT_ROUNDS = 4
 
 
 class MatmulEpilogue:
@@ -39,14 +45,35 @@ class MatmulEpilogue:
         self.allocations = [("acc_ub", (self.ub_rows, self.tile_n), torch.float32)]
         self.loads = IndentedBuffer()
         self.residuals = []
-        self.compute = SimdProgram("post_reg")
+        self.has_row_scale = False
+        self.optimize_rows = (
+            self.tile_n > LANES
+            or plan.tile_count >= MIN_SINGLE_SEGMENT_ROUNDS * plan.max_blocks
+        )
+        self.row_ops = 0
+        registers = count()
+        self.invariants = SimdProgram("post_reg", registers)
+        self.compute = SimdProgram("post_reg", registers)
+        self.bias_ops = TileLangOpsHandler(
+            emit=self.invariants.emit,
+            record=self.invariants.record,
+            load=None,
+            store=None,
+        )
         self.stores = IndentedBuffer()
         self.ops = TileLangOpsHandler(
             emit=self.compute.emit,
-            record=self.compute.record,
+            record=self._record_row_op,
             load=self.load,
             store=self.store,
         )
+
+    def _record_row_op(self, name, args, *, predicate, op):
+        self.compute.record(name, args, predicate=predicate, op=op)
+        # Packing and converting a low-precision operand does not make a
+        # single add or ReLU a long arithmetic chain.
+        if op not in ("T.simd.vld", "T.simd.vcvt", "T.simd.vdup", "T.reinterpret"):
+            self.row_ops += 1
 
     def _same_rows(self, shape):
         # Linear restores a leading singleton after flattening [1, M, K].
@@ -101,7 +128,8 @@ class MatmulEpilogue:
         n = self.valid_n
         self.allocations.append((tile, (self.read_width,), dtype))
         self.loads.writeline(f"T.copy({param}[col:col + {n}], {tile}[:{n}])")
-        return self.ops.load_vector(f"{tile}[{self.segment_col}]", dtype)
+        ops = self.bias_ops if self.optimize_rows else self.ops
+        return ops.load_vector(f"{tile}[{self.segment_col}]", dtype)
 
     def _load_residual(self, param, dtype):
         tile = f"{param}_ub"
@@ -110,6 +138,7 @@ class MatmulEpilogue:
         return self.ops.load_vector(f"{tile}[vector, {self.segment_col}]", dtype)
 
     def _load_row_scale(self, param, dtype):
+        self.has_row_scale = True
         tile = f"{param}_ub"
         # Both Vector subcores can reuse these few scalars from the same M tile.
         self.allocations.append((tile, (self.cube_rows,), dtype))
@@ -293,9 +322,40 @@ class MatmulEpilogue:
                 f"T.min({LANES}, {width} - segment_col)",
             )
 
+    def _can_pair_rows(self, pressure: VFPressure) -> bool:
+        """Expand only full pairs where the extra instruction stream pays off."""
+        if self.n_tail or self.half_rows % 2:
+            return False
+        # Small grids and short bodies showed little overlap. Pairing also
+        # duplicates the per-row scalar broadcast, unlike a shared column bias.
+        if not self.optimize_rows or self.has_row_scale or self.row_ops <= 2:
+            return False
+        return pressure.allows_unroll(2, reduction=False)
+
     def _emit_rows(self, source, offset, width):
-        source.writeline(f"for vector in T.serial({self.half_rows}):")
-        with source.indent():
+        schedule = self.compute.schedule(shared_vectors=self.invariants.definitions)
+        pair_rows = self._can_pair_rows(schedule.pressure)
+        mask = f"mask = T.simd.update_mask({width}, 32)"
+        # Keep the original loop intact when there is nothing to share.
+        share_mask = pair_rows or bool(self.invariants.definitions)
+        if share_mask:
+            source.writeline(mask)
+        source.splice(self.invariants.schedule().body)
+
+        def emit_row():
             source.writeline(f"offset = {offset}")
-            source.writeline(f"mask = T.simd.update_mask({width}, 32)")
-            source.splice(self.compute.schedule().body)
+            if not share_mask:
+                source.writeline(mask)
+            source.splice(schedule.body)
+
+        if not pair_rows:
+            source.writeline(f"for vector in T.serial({self.half_rows}):")
+            with source.indent():
+                emit_row()
+            return
+        source.writeline(f"for group in T.serial({self.half_rows // 2}):")
+        with source.indent():
+            source.writeline("for lane in T.unroll(2):")
+            with source.indent():
+                source.writeline("vector = group * 2 + lane")
+                emit_row()

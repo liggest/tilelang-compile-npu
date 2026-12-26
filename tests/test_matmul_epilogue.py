@@ -267,6 +267,109 @@ def lower_kernel_source(program, target):
         ).kernel_source
 
 
+@pytest.mark.parametrize(
+    "case", ["gelu", "residual", "scaled", "short", "small", "few_rounds"]
+)
+def test_pair_rows_only_for_independent_nontrivial_work(offline_codegen, case):
+    x, w = torch.empty(1024, 64), torch.empty(2048, 64)
+    if case == "gelu":
+
+        def fn(x, w):
+            return torch.nn.functional.gelu(x @ w.T)
+
+        args = (x, w)
+    elif case == "residual":
+
+        def fn(x, w, residual):
+            return x @ w.T + residual
+
+        args = (x, w, torch.empty(1024, 2048))
+    elif case == "scaled":
+
+        def fn(x, w, scale):
+            return torch.sigmoid(x @ w.T) * scale
+
+        args = (x, w, torch.empty(1024, 1))
+    else:
+
+        def fn(x, w, bias):
+            value = x @ w.T + bias
+            return value.sigmoid() if case == "small" else value.relu()
+
+        if case == "small":
+            x, w = torch.empty(16, 64), torch.empty(64, 64)
+        elif case == "few_rounds":
+            x, w = torch.empty(256, 128), torch.empty(256, 128)
+        args = (x, w, torch.empty(w.shape[0]))
+    sources = []
+    for target in ("ascend", "pto"):
+        (source,) = wrapper_kernels(offline_codegen(fn, args, target)).values()
+        sources.append(source)
+        assert "T.dual_copy(acc" in source
+        assert ("for lane in T.unroll(2):" in source) == (case == "gelu")
+        if case in ("residual", "scaled", "small", "few_rounds"):
+            assert source.index("for vector in T.serial(") < source.index(
+                "mask = T.simd.update_mask("
+            )
+        if case == "short":
+            assert source.index("T.simd.vld(") < source.index("for vector in T.serial(")
+    assert sources[0] == sources[1]
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("transpose_rhs", [False, True])
+@pytest.mark.parametrize("m,full_rounds", [(320, 2), (352, 3), (448, 4)])
+def test_single_segment_row_optimization_threshold(
+    offline_codegen, dtype, transpose_rhs, m, full_rounds
+):
+    def fn(x, weight, bias):
+        rhs = weight.T if transpose_rhs else weight
+        return torch.sigmoid(x @ rhs + bias)
+
+    # At 88 tiles only 4 of 28 cores get a fourth tile. At 112 all do.
+    shape = (256, 128) if transpose_rhs else (128, 256)
+    args = [torch.empty(s, dtype=dtype) for s in ((m, 128), shape, (256,))]
+    sources = []
+    with config.patch(emulate_precision_casts=True):
+        for target in ("ascend", "pto"):
+            (source,) = wrapper_kernels(offline_codegen(fn, args, target)).values()
+            sources.append(source)
+            assert "T.MixedKernel(28)" in source
+            assert "acc = T.alloc_l0c((32, 32)," in source
+            assert ("for lane in T.unroll(2):" in source) == (full_rounds == 4)
+            post = source.split("acc_flat = T.reshape(acc_ub")[1]
+            assert (post.index("T.simd.vld(") < post.index("for ")) == (
+                full_rounds == 4
+            )
+            assert (post.index("mask = T.simd.update_mask(") < post.index("for ")) == (
+                full_rounds == 4
+            )
+    assert sources[0] == sources[1]
+
+
+@pytest.mark.parametrize(
+    "m,n,pair", [(50, 3136, False), (51, 3136, True), (51, 3072, False)]
+)
+def test_segment_row_pair_requires_even_count_and_static_width(
+    offline_codegen, m, n, pair
+):
+    def fn(x, weight, bias):
+        return torch.sigmoid(x @ weight.T + bias)
+
+    args = [torch.empty(shape) for shape in ((m, 768), (n, 768), (n,))]
+    sources = []
+    for target in ("ascend", "pto"):
+        (source,) = wrapper_kernels(offline_codegen(fn, args, target)).values()
+        sources.append(source)
+        # Two segments, 25 or 26 rows per Vector subcore. At N=3072 the
+        # last tile needs a dynamic 48-column mask even with an even row count.
+        assert "acc = T.alloc_l0c((64, 112)," in source
+        segment = source.split("segment_col = segment * 64")[1]
+        assert segment.index("T.simd.vld(") < segment.index("for ")
+        assert ("for lane in T.unroll(2):" in segment) == pair
+    assert sources[0] == sources[1]
+
+
 def scaled_outputs(a, weight, bias, residual, scale):
     product = torch.addmm(bias, a, weight.T, alpha=1.5, beta=-0.5)
     result = product + residual
@@ -306,6 +409,9 @@ def test_segmented_epilogue(offline_codegen, monkeypatch, m, n, dtype, tm, tn):
         sources.append(source)
         assert f"acc = T.alloc_l0c(({tm}, {tn})," in source
         half = (min(m, tm) + 1) // 2
+        # The scale is broadcast separately for each row.
+        assert f"for vector in T.serial({half}):" in source
+        assert "for lane in T.unroll(" not in source
         padded = half + int(tn % 64 != 0)
         assert f"acc_ub = T.alloc_shared(({padded}, {tn})," in source
         assert f"arg3_ub = T.alloc_shared(({padded}, {tn})," in source
@@ -325,6 +431,13 @@ def test_segmented_epilogue(offline_codegen, monkeypatch, m, n, dtype, tm, tn):
             bias = "arg2_ub" if dtype == torch.float32 else "bias_ub"
             assert f"{bias} = T.alloc_shared((128,)" in source
             assert f"{bias}[segment_col]" in source
+            segment = source.split("segment_col = segment * 64")[1]
+            assert (
+                segment.index("mask = T.simd.update_mask(")
+                < segment.index(f"T.simd.vld({bias}[segment_col]")
+                < segment.index("for ")
+                < segment.index("T.simd.vld(acc_flat[offset])")
+            )
             assert "arg3_ub[vector, segment_col]" in source
             if dtype == torch.float32:
                 assert source.count("[vector, segment_col],") == 2

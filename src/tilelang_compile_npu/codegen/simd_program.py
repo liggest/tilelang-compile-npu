@@ -93,7 +93,9 @@ class SimdProgram:
         )
         return lines, overwrite_x or overwrite_z
 
-    def schedule(self, *, outputs=None, unavailable=()) -> SimdSchedule:
+    def schedule(
+        self, *, outputs=None, unavailable=(), shared_vectors=()
+    ) -> SimdSchedule:
         # Pointwise stages select a separate backwards slice for each set of
         # stores. Row and matmul statements already occur in execution order.
         live = set(outputs or ())
@@ -119,7 +121,11 @@ class SimdProgram:
             else:
                 lines = (inst.expression,)
             blocks.append(lines)
+            # Keep the original operands for FMA lowering and explicit writes.
+            # Outer definitions stay live across all copies of the inner loop.
             live.update(inst.operands)
+            if shared_vectors:
+                live.difference_update(shared_vectors)
             # The conservative peak includes both source and destination.
             # Even if the compiler cannot coalesce them, unrolling stays safe.
             predicates = len(live & self.predicates)
@@ -135,6 +141,10 @@ class SimdProgram:
         for lines in reversed(blocks):
             body.writelines(lines)
         pressure = VFPressure(
-            vectors, 1 + masks, reuse_savings=vectors - tied, protected_copies=copies
+            vectors,
+            1 + masks,
+            reuse_savings=vectors - tied,
+            protected_copies=copies,
+            shared_vectors=len(shared_vectors),
         )
         return SimdSchedule(body, pressure)

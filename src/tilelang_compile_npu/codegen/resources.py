@@ -102,6 +102,7 @@ class VFPressure:
     # for scheduling and report the potential saving separately for tuning.
     reuse_savings: int = 0
     protected_copies: int = 0
+    shared_vectors: int = 0  # Defined once in the enclosing SIMD scope.
 
     def peak(
         self, copies: int, *, reduction: bool, assume_reuse: bool = False
@@ -110,7 +111,7 @@ class VFPressure:
         # accumulator and full mask are shared by all chunks of a reduction.
         vectors = self.vectors - self.reuse_savings if assume_reuse else self.vectors
         return (
-            vectors * copies + (2 if reduction else 0),
+            self.shared_vectors + vectors * copies + (2 if reduction else 0),
             self.masks * copies + (1 if reduction else 0),
         )
 

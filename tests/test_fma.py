@@ -11,6 +11,7 @@ from torch._inductor.virtualized import V
 
 from tilelang_compile_npu.codegen.kernel import _VectorProgram
 from tilelang_compile_npu.codegen.ops import TileLangOpsHandler
+from tilelang_compile_npu.codegen.resources import VFPressure
 from tilelang_compile_npu.codegen.simd_program import SimdProgram
 from tilelang_compile_npu.compiler import compile_kernel
 
@@ -146,9 +147,27 @@ def test_explicit_fma_selects_addend_in_real_graphs(offline_codegen, target):
         assert " = fma(" not in source
 
 
+def test_unrolled_rows_reserve_invariant_registers_once():
+    outer = SimdProgram("bias")
+    bias = outer.emit("T.simd.vld(bias_ub[0])")
+    row = SimdProgram("row")
+    ops = TileLangOpsHandler(emit=row.emit, record=row.record, load=None, store=None)
+    x, y = (ops.load_vector(v, torch.float32) for v in ("x", "y"))
+    z = ops.fma(x, y, bias)
+    row.write(f"T.simd.vsts(out[0], {z}, mask)", z)
+    row.write(f"T.simd.vsts(other[0], {bias}, mask)", bias)
+    plan = row.schedule(shared_vectors=outer.definitions)
+    assert plan.pressure.vectors == 3  # Two local operands and the result.
+    assert plan.pressure.peak(2, reduction=False) == (7, 2)
+    assert "T.simd.vmadd(" in plan.body.getvalue()
+    assert VFPressure(15, 4, shared_vectors=2).allows_unroll(2, reduction=False)
+    assert not VFPressure(15, 4, shared_vectors=3).allows_unroll(2, reduction=False)
+    assert not VFPressure(1, 5).allows_unroll(2, reduction=False)
+
+
 def fma_around_matmul(x, w, scale, bias):
-    # The prologue hoists scale across rows. The epilogue reloads bias
-    # inside its vector loop. The two identical FMA patterns differ here.
+    # Both addends survive the entire row loop. Neither can be overwritten
+    # by vmula, even when this row no longer needs the addend.
     weight = torch.ops.prims.fma.default(w, w, scale) - w
     mm = torch.mm(x, weight.T)
     return torch.ops.prims.fma.default(mm, mm, bias) - mm
@@ -156,19 +175,30 @@ def fma_around_matmul(x, w, scale, bias):
 
 @pytest.mark.parametrize("target", ["ascend", "pto"])
 def test_fma_respects_matmul_loop_scopes(offline_codegen, target):
-    args = (torch.empty(32, 64), torch.empty(32, 64), torch.empty(64), torch.empty(32))
+    args = (
+        torch.empty(256, 64),
+        torch.empty(1024, 64),
+        torch.empty(64),
+        torch.empty(1024),
+    )
     source = single_kernel_source(offline_codegen(fma_around_matmul, args, target))
     assert "T.simd.vmadd(pre1_reg" in source
-    assert "T.simd.vmula(post_reg" in source
+    assert "T.simd.vmadd(post_reg" in source
+    assert "T.simd.vmula(post_reg" not in source
+    post = source.split("acc_flat = T.reshape(acc_ub")[1]
+    assert (
+        post.index("T.simd.vld(") < post.index("for ") < post.index("acc_flat[offset]")
+    )
 
 
 @pytest.mark.npu
-def test_fma_around_matmul_on_device(tmp_path, monkeypatch):
+@pytest.mark.parametrize("m,n", [(32, 32), (256, 1024)])
+def test_fma_around_matmul_on_device(tmp_path, monkeypatch, m, n):
     # Exact small integers make the reference independent of Cube rounding.
     rng = torch.Generator().manual_seed(38)
     args = tuple(
         torch.randint(-2, 3, shape, generator=rng).float()
-        for shape in ((32, 64), (32, 64), (64,), (32,))
+        for shape in ((m, 64), (n, 64), (64,), (n,))
     )
     check_both_targets(fma_around_matmul, args, tmp_path, monkeypatch)
 
