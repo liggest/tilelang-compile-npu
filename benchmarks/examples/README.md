@@ -1,6 +1,6 @@
 # 样例模型基准
 
-[cases.py](cases.py) 复用 [examples/](../../examples/README.md) 中的模型函数。每个测例在各后端使用相同的输入。
+[cases.py](cases.py) 复用 [examples/](../../examples/README.md) 中的 37 个模型函数，共 46 个测例。每个测例在各后端使用相同的输入。
 
 | 样例 | 测量内容 |
 | --- | --- |

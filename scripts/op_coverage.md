@@ -4,18 +4,18 @@ PyTorch 2.14.0+cpu · target `ascend` · `comprehensive_padding=True`
 
 | 指标 | 覆盖项 | 总数 | 覆盖率 |
 | --- | ---: | ---: | ---: |
-| Loop IR 显式实现的接口 | 53 | 155 | 34.2% |
-| Core ATen 仅生成 TileLang 调用的重载 | 86 | 193 | 44.6% |
+| Loop IR 显式实现的接口 | 60 | 155 | 38.7% |
+| Core ATen 仅生成 TileLang 调用的重载 | 105 | 193 | 54.4% |
 
 每个 Core ATen 重载使用一组固定参数，以 NPU FakeTensor 离线生成源码。结果仅适用于这些样例，设备编译和数值正确性需另行验证。
 
 ## Loop IR 接口
 
-按 Inductor 的 `OP_NAMES` 统计，多个处理器实现的同名方法只计一次。归约类型共用 `reduction` 接口，当前支持 `max`、`min`、`sum`。
+按 Inductor 的 `OP_NAMES` 统计，多个处理器实现的同名方法只计一次。归约类型共用 `reduction` 接口，当前支持 `any`、`argmax`、`argmax_with_value`、`argmin`、`argmin_with_value`、`max`、`min`、`prod`、`sum`。
 
 | 显式实现 | 数量 | 接口 |
 | --- | ---: | --- |
-| TileLangOpsHandler | 45 | `abs`、`add`、`and_`、`bitwise_and`、`bitwise_left_shift`、`bitwise_not`、`bitwise_or`、`bitwise_right_shift`、`bitwise_xor`、`constant`、`eq`、`erf`、`exp`、`expm1`、`floordiv`、`fma`、`ge`、`gt`、`isinf`、`isnan`、`le`、`log`、`log1p`、`logical_and`、`logical_not`、`logical_or`、`logical_xor`、`lt`、`masked`、`maximum`、`minimum`、`ne`、`neg`、`or_`、`reciprocal`、`relu`、`rsqrt`、`sigmoid`、`sqrt`、`square`、`sub`、`tanh`、`truediv`、`truncdiv`、`where` |
+| TileLangOpsHandler | 52 | `abs`、`add`、`and_`、`bitwise_and`、`bitwise_left_shift`、`bitwise_not`、`bitwise_or`、`bitwise_right_shift`、`bitwise_xor`、`ceil`、`constant`、`eq`、`erf`、`exp`、`expm1`、`floor`、`floordiv`、`fma`、`fmod`、`ge`、`gt`、`isinf`、`isnan`、`le`、`log`、`log1p`、`logical_and`、`logical_not`、`logical_or`、`logical_xor`、`lt`、`masked`、`maximum`、`minimum`、`ne`、`neg`、`or_`、`reciprocal`、`relu`、`remainder`、`round`、`rsqrt`、`sigmoid`、`sign`、`sqrt`、`square`、`sub`、`tanh`、`truediv`、`trunc`、`truncdiv`、`where` |
 | TileLangOpsHandler, IndirectReads | 3 | `index_expr`、`mul`、`to_dtype` |
 | IndirectReads | 1 | `indirect_indexing` |
 | TileLangOpsHandler, IndirectReads, RowPhase | 1 | `load` |
@@ -23,19 +23,18 @@ PyTorch 2.14.0+cpu · target `ascend` · `comprehensive_padding=True`
 | TileLangOpsHandler, RowPhase | 1 | `store` |
 
 <details>
-<summary>未显式实现的接口（102）</summary>
+<summary>未显式实现的接口（95）</summary>
 
 - `acos`、`acosh`、`airy_ai`、`asin`、`asinh`、`atan`、`atan2`、`atanh`、`bessel_j0`、`bessel_j1`
-- `bessel_y0`、`bessel_y1`、`bucketize`、`ceil`、`ceil_to_int`、`chebyshev_polynomial_t`、`chebyshev_polynomial_u`、`chebyshev_polynomial_v`、`chebyshev_polynomial_w`、`check_bounds`
-- `copysign`、`cos`、`cosh`、`device_assert_async`、`digamma`、`div_rn`、`dot`、`erfc`、`erfcx`、`erfinv`
-- `exp2`、`floor`、`floor_to_int`、`fmaximum`、`fmod`、`frexp`、`gammainc`、`gammaincc`、`halide_clamp`、`hermite_polynomial_h`
-- `hermite_polynomial_he`、`hypot`、`i0`、`i0e`、`i1`、`i1e`、`identity`、`igamma`、`igammac`、`inline_asm_elementwise`
-- `int_truediv`、`laguerre_polynomial_l`、`ldexp`、`legendre_polynomial_p`、`lgamma`、`load_seed`、`log10`、`log2`、`log_ndtr`、`lshift`
-- `mod`、`modified_bessel_i0`、`modified_bessel_i1`、`modified_bessel_k0`、`modified_bessel_k1`、`mul_rn`、`ndtr`、`ndtri`、`nextafter`、`output`
-- `partial_accumulate`、`placeholder`、`polygamma`、`pow`、`rand`、`rand_eager`、`randint64`、`randn`、`remainder`、`round`
-- `round_to_int`、`rshift`、`scaled_modified_bessel_k0`、`scaled_modified_bessel_k1`、`scan`、`shifted_chebyshev_polynomial_t`、`shifted_chebyshev_polynomial_u`、`shifted_chebyshev_polynomial_v`、`shifted_chebyshev_polynomial_w`、`sign`
-- `signbit`、`sin`、`sinh`、`sort`、`spherical_bessel_j0`、`tan`、`to_dtype_bitcast`、`trunc`、`trunc_to_int`、`value_expr`
-- `xor`、`zeta`
+- `bessel_y0`、`bessel_y1`、`bucketize`、`ceil_to_int`、`chebyshev_polynomial_t`、`chebyshev_polynomial_u`、`chebyshev_polynomial_v`、`chebyshev_polynomial_w`、`check_bounds`、`copysign`
+- `cos`、`cosh`、`device_assert_async`、`digamma`、`div_rn`、`dot`、`erfc`、`erfcx`、`erfinv`、`exp2`
+- `floor_to_int`、`fmaximum`、`frexp`、`gammainc`、`gammaincc`、`halide_clamp`、`hermite_polynomial_h`、`hermite_polynomial_he`、`hypot`、`i0`
+- `i0e`、`i1`、`i1e`、`identity`、`igamma`、`igammac`、`inline_asm_elementwise`、`int_truediv`、`laguerre_polynomial_l`、`ldexp`
+- `legendre_polynomial_p`、`lgamma`、`load_seed`、`log10`、`log2`、`log_ndtr`、`lshift`、`mod`、`modified_bessel_i0`、`modified_bessel_i1`
+- `modified_bessel_k0`、`modified_bessel_k1`、`mul_rn`、`ndtr`、`ndtri`、`nextafter`、`output`、`partial_accumulate`、`placeholder`、`polygamma`
+- `pow`、`rand`、`rand_eager`、`randint64`、`randn`、`round_to_int`、`rshift`、`scaled_modified_bessel_k0`、`scaled_modified_bessel_k1`、`scan`
+- `shifted_chebyshev_polynomial_t`、`shifted_chebyshev_polynomial_u`、`shifted_chebyshev_polynomial_v`、`shifted_chebyshev_polynomial_w`、`signbit`、`sin`、`sinh`、`sort`、`spherical_bessel_j0`、`tan`
+- `to_dtype_bitcast`、`trunc_to_int`、`value_expr`、`xor`、`zeta`
 
 </details>
 
@@ -45,15 +44,15 @@ PyTorch 2.14.0+cpu · target `ascend` · `comprehensive_padding=True`
 
 | 状态 | 数量 | 占比 | 含义 |
 | --- | ---: | ---: | --- |
-| `tilelang` | 86 | 44.6% | 仅调用 TileLang kernel |
-| `external` | 20 | 10.4% | 调用外部算子 |
-| `mixed` | 0 | 0.0% | 同时调用 TileLang 和外部算子 |
+| `tilelang` | 105 | 54.4% | 仅调用 TileLang kernel |
+| `external` | 19 | 9.8% | 调用外部算子 |
+| `mixed` | 1 | 0.5% | 同时调用 TileLang 和外部算子 |
 | `wrapper_only` | 20 | 10.4% | 仅生成 wrapper，如视图或形状查询 |
-| `not_implemented` | 67 | 34.7% | 样例触发 NotImplementedError |
+| `not_implemented` | 48 | 24.9% | 样例触发 NotImplementedError |
 | `error` | 0 | 0.0% | 跟踪、lowering 或代码生成异常 |
 | `unprobed` | 0 | 0.0% | 缺少样例参数 |
 
-### 仅调用 TileLang kernel（86）
+### 仅调用 TileLang kernel（105）
 
 - `aten._log_softmax.default`
 - `aten._native_batch_norm_legit.default`
@@ -66,7 +65,12 @@ PyTorch 2.14.0+cpu · target `ascend` · `comprehensive_padding=True`
 - `aten.addmm.default`
 - `aten.amax.default`
 - `aten.amin.default`
+- `aten.any.default`
+- `aten.any.dim`
+- `aten.any.dims`
 - `aten.arange.start_step`
+- `aten.argmax.default`
+- `aten.argmin.default`
 - `aten.bitwise_and.Scalar`
 - `aten.bitwise_and.Tensor`
 - `aten.bitwise_not.default`
@@ -75,6 +79,7 @@ PyTorch 2.14.0+cpu · target `ascend` · `comprehensive_padding=True`
 - `aten.bitwise_xor.Scalar`
 - `aten.bitwise_xor.Tensor`
 - `aten.bmm.default`
+- `aten.ceil.default`
 - `aten.clamp.default`
 - `aten.clamp.Tensor`
 - `aten.clone.default`
@@ -89,6 +94,9 @@ PyTorch 2.14.0+cpu · target `ascend` · `comprehensive_padding=True`
 - `aten.exp.default`
 - `aten.expm1.default`
 - `aten.fill.Scalar`
+- `aten.floor.default`
+- `aten.fmod.Scalar`
+- `aten.fmod.Tensor`
 - `aten.full.default`
 - `aten.full_like.default`
 - `aten.gather.default`
@@ -111,38 +119,48 @@ PyTorch 2.14.0+cpu · target `ascend` · `comprehensive_padding=True`
 - `aten.logical_xor.default`
 - `aten.lt.Scalar`
 - `aten.lt.Tensor`
+- `aten.max.dim`
 - `aten.maximum.default`
 - `aten.mean.default`
 - `aten.mean.dim`
+- `aten.min.dim`
 - `aten.minimum.default`
 - `aten.mm.default`
 - `aten.mul.Scalar`
 - `aten.mul.Tensor`
+- `aten.native_group_norm.default`
 - `aten.native_layer_norm.default`
 - `aten.ne.Scalar`
 - `aten.ne.Tensor`
 - `aten.neg.default`
 - `aten.pow.Tensor_Scalar`
+- `aten.prod.default`
+- `aten.prod.dim_int`
 - `aten.reciprocal.default`
 - `aten.relu.default`
+- `aten.remainder.Scalar`
+- `aten.remainder.Tensor`
 - `aten.repeat.default`
+- `aten.round.default`
 - `aten.rsqrt.default`
 - `aten.scalar_tensor.default`
 - `aten.select_scatter.default`
 - `aten.sigmoid.default`
+- `aten.sign.default`
 - `aten.slice_scatter.default`
 - `aten.sqrt.default`
 - `aten.sub.Scalar`
 - `aten.sub.Tensor`
 - `aten.sum.dim_IntList`
 - `aten.tanh.default`
+- `aten.trunc.default`
 - `aten.upsample_bilinear2d.vec`
 - `aten.upsample_nearest2d.vec`
 - `aten.var.correction`
 - `aten.var.dim`
 - `aten.where.self`
 
-### 调用外部算子（20）
+### 调用外部算子（19）
 
 | 外部调用 | 数量 | ATen 重载 |
 | --- | ---: | --- |
@@ -155,7 +173,6 @@ PyTorch 2.14.0+cpu · target `ascend` · `comprehensive_padding=True`
 | `torch.ops.aten._fft_r2c.default` | 1 | `aten._fft_r2c.default` |
 | `torch.ops.aten._pdist_forward.default` | 1 | `aten._pdist_forward.default` |
 | `torch.ops.aten.cat.default` | 1 | `aten.cat.default` |
-| `torch.ops.aten.ceil.default` | 1 | `aten.ceil.default` |
 | `torch.ops.aten.cumsum.default` | 1 | `aten.cumsum.default` |
 | `torch.ops.aten.embedding.default` | 1 | `aten.embedding.default` |
 | `torch.ops.aten.log2.default` | 1 | `aten.log2.default` |
@@ -165,6 +182,12 @@ PyTorch 2.14.0+cpu · target `ascend` · `comprehensive_padding=True`
 | `torch.ops.aten.resize_.default` | 1 | `aten.resize_.default` |
 | `torch.ops.aten.sort.stable` | 1 | `aten.sort.default` |
 | `torch.ops.aten.topk.default` | 1 | `aten.topk.default` |
+
+### 同时调用 TileLang 和外部算子（1）
+
+| 外部调用 | 数量 | ATen 重载 |
+| --- | ---: | --- |
+| `torch.ops.aten.var_mean.correction` | 1 | `aten._native_batch_norm_legit.no_stats` |
 
 ### 仅生成 wrapper，如视图或形状查询（20）
 
@@ -189,20 +212,16 @@ PyTorch 2.14.0+cpu · target `ascend` · `comprehensive_padding=True`
 - `aten.unsqueeze.default`
 - `aten.view.default`
 
-### 样例触发 NotImplementedError（67）
+### 样例触发 NotImplementedError（48）
 
 | 原因 | 数量 | ATen 重载 |
 | --- | ---: | --- |
 | `TileLang unsupported index or broadcast` | 15 | `aten._adaptive_avg_pool2d.default`、`aten.adaptive_avg_pool1d.default`、`aten.avg_pool1d.default`、`aten.avg_pool2d.default`、`aten.avg_pool2d_backward.default`、`aten.avg_pool3d.default`、`aten.flip.default`、`aten.grid_sampler_2d.default`、`aten.max_pool2d_with_indices.default`、`aten.max_pool3d_with_indices.default`、`aten.reflection_pad1d.default`、`aten.reflection_pad2d.default`、`aten.reflection_pad3d.default`、`aten.replication_pad2d.default`、`aten.replication_pad3d.default` |
-| `TileLang requires an independent sum, max or min by row` | 10 | `aten.any.default`、`aten.any.dim`、`aten.any.dims`、`aten.argmax.default`、`aten.argmin.default`、`aten.max.dim`、`aten.min.dim`、`aten.native_group_norm.default`、`aten.prod.default`、`aten.prod.dim_int` |
 | `TileLang SIMD does not implement ops.load_seed` | 3 | `aten.native_dropout.default`、`aten.rand.default`、`aten.randn.default` |
 | `TileLang does not implement store mode atomic_add` | 3 | `aten.embedding_dense_backward.default`、`aten.scatter_add.default`、`aten.scatter_reduce.two` |
+| `TileLang row kernel requires same-row dense accesses` | 3 | `aten.convolution_backward.default`、`aten.native_group_norm_backward.default`、`aten.native_layer_norm_backward.default` |
 | `TileLang SIMD does not implement ops.atan2` | 2 | `aten.atan2.default`、`aten.atan2.out` |
 | `TileLang SIMD does not implement ops.div_rn` | 2 | `aten.div.Scalar_mode`、`aten.div.Tensor_mode` |
-| `TileLang SIMD does not implement ops.fmod` | 2 | `aten.fmod.Scalar`、`aten.fmod.Tensor` |
-| `TileLang SIMD does not implement ops.remainder` | 2 | `aten.remainder.Scalar`、`aten.remainder.Tensor` |
-| `TileLang row kernel requires one reduction axis` | 2 | `aten._native_batch_norm_legit.no_stats`、`aten.convolution_backward.default` |
-| `TileLang row kernel requires same-row dense accesses` | 2 | `aten.native_group_norm_backward.default`、`aten.native_layer_norm_backward.default` |
 | `TileLang unsupported index: buf0[coord0 + 64*((tilelang_index//64))]` | 2 | `aten.scatter.src`、`aten.scatter.value` |
 | `TileLang SIMD does not implement ops.acos` | 1 | `aten.acos.default` |
 | `TileLang SIMD does not implement ops.acosh` | 1 | `aten.acosh.default` |
@@ -214,15 +233,11 @@ PyTorch 2.14.0+cpu · target `ascend` · `comprehensive_padding=True`
 | `TileLang SIMD does not implement ops.cos` | 1 | `aten.cos.default` |
 | `TileLang SIMD does not implement ops.cosh` | 1 | `aten.cosh.default` |
 | `TileLang SIMD does not implement ops.exp2` | 1 | `aten.pow.Scalar` |
-| `TileLang SIMD does not implement ops.floor` | 1 | `aten.floor.default` |
 | `TileLang SIMD does not implement ops.log10` | 1 | `aten.log10.default` |
 | `TileLang SIMD does not implement ops.pow` | 1 | `aten.pow.Tensor_Tensor` |
-| `TileLang SIMD does not implement ops.round` | 1 | `aten.round.default` |
-| `TileLang SIMD does not implement ops.sign` | 1 | `aten.sign.default` |
 | `TileLang SIMD does not implement ops.sin` | 1 | `aten.sin.default` |
 | `TileLang SIMD does not implement ops.sinh` | 1 | `aten.sinh.default` |
 | `TileLang SIMD does not implement ops.tan` | 1 | `aten.tan.default` |
-| `TileLang SIMD does not implement ops.trunc` | 1 | `aten.trunc.default` |
 | `TileLang indirect indices must be dense inputs` | 1 | `aten.index_put.default` |
 | `TileLang requires contiguous buffers: buf0 (2, 4, 8, 8) (256, 1, 32, 4)` | 1 | `aten.convolution.default` |
 | `TileLang requires one common pointwise domain` | 1 | `aten.max_pool2d_with_indices_backward.default` |
