@@ -594,6 +594,7 @@ def check_operand_wrapper(wrapper, fn, args):
     assert "T.dual_copy(acc[" in source
     assert "T.copy(acc[" not in source
     post = source[source.index("T.dual_copy(acc[") :]
+    assert "T.fill(" not in post
     dtype = str(args[0].dtype).removeprefix("torch.")
     first_op = "T.simd.vmul(" if fn is scale_rows else "T.simd.vadd("
     assert post.index(f', "{dtype}", mask=mask, sat=False)') < post.index(first_op)

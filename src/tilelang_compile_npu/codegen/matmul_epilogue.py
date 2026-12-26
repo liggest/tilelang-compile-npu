@@ -25,13 +25,14 @@ class MatmulEpilogue:
         self.tile_n = plan.tile_n
         self.n_tail = plan.has_n_tail
         self.valid_n = "valid_n" if self.n_tail else min(plan.n, plan.tile_n)
-        self.clear_residual = plan.has_m_tail or self.valid_n != self.tile_n
         self.valid_rows = min(plan.m, plan.tile_m)
         self.m_tail = plan.has_m_tail
         self.half_rows = (self.valid_rows + 1) // 2
         self.cube_rows = 2 * self.half_rows
         # Both FP32 vld and UNPK_B16 read LANES elements per segment.
         # Keep the compact row pitch for dual_copy and pad only the end.
+        # All operations are lane-local. The mask bounds column stores and
+        # the final GM copy drops padded rows, so padding needs no fill.
         self.read_width = ceildiv(self.tile_n, LANES) * LANES
         self.ub_rows = self.half_rows - 1 + ceildiv(self.read_width, self.tile_n)
         self.segment_col = "segment_col" if self.tile_n > LANES else 0
@@ -99,10 +100,6 @@ class MatmulEpilogue:
         tile = f"{param}_ub"
         n = self.valid_n
         self.allocations.append((tile, (self.read_width,), dtype))
-        if self.n_tail:
-            self.loads.writeline(f"T.fill({tile}, 0)")
-        elif n < self.read_width:
-            self.loads.writeline(f"T.fill({tile}[{n}:], 0)")
         self.loads.writeline(f"T.copy({param}[col:col + {n}], {tile}[:{n}])")
         return self.ops.load_vector(f"{tile}[{self.segment_col}]", dtype)
 
@@ -117,11 +114,7 @@ class MatmulEpilogue:
         # Both Vector subcores can reuse these few scalars from the same M tile.
         self.allocations.append((tile, (self.cube_rows,), dtype))
         rows = "valid_m" if self.m_tail else self.valid_rows
-        if self.m_tail:
-            self.loads.writeline(f"T.fill({tile}, 0)")
         self.loads.writeline(f"T.copy({param}[row:row + {rows}, 0], {tile}[:{rows}])")
-        if self.valid_rows < self.cube_rows:
-            self.loads.writeline(f"T.fill({tile}[{self.valid_rows}:], 0)")
         pointer = f"{tile}[sid * {self.half_rows} + vector]"
         if dtype == torch.float32:
             return self.ops.load_vector(pointer, dtype, fp32_dist="BRC_B32")
@@ -134,13 +127,10 @@ class MatmulEpilogue:
         columns = ":" if n == self.tile_n else f":{n}"
         for param in self.residuals:
             tile = f"{param}_ub"
-            if rows:
-                source.writeline(
-                    f"T.copy({param}[{row}:{row} + {rows}, col:col + {n}], "
-                    f"{tile}[:{rows}, {columns}])"
-                )
-            if not self.clear_residual and rows < self.ub_rows:
-                source.writeline(f"T.fill({tile}[{rows}:, :], 0)")
+            source.writeline(
+                f"T.copy({param}[{row}:{row} + {rows}, col:col + {n}], "
+                f"{tile}[:{rows}, {columns}])"
+            )
 
     def addmm(self, dtype, bias, alpha, beta):
         shape = tuple(bias.get_size()) if bias is not None else None
@@ -230,8 +220,6 @@ class MatmulEpilogue:
         source.writeline(
             f"T.dual_copy(acc[:{self.cube_rows}, :], acc_ub[:{self.half_rows}, :])"
         )
-        if self.ub_rows > self.half_rows:
-            source.writeline(f"T.fill(acc_ub[{self.half_rows}:, :], 0)")
         source.splice(self.loads)
         if self.m_tail:
             # Keep both subcores in dual_copy, even if only one has valid rows.
@@ -240,9 +228,6 @@ class MatmulEpilogue:
                 f"valid_rows = T.min({self.half_rows}, {self.shape[0]} - out_row)"
             )
         if self.residuals:
-            if self.clear_residual:
-                for param in self.residuals:
-                    source.writeline(f"T.fill({param}_ub, 0)")
             if self.m_tail:
                 source.writeline("if valid_rows > 0:")
                 with source.indent():
@@ -254,12 +239,13 @@ class MatmulEpilogue:
                 source.writeline("if sid == 0:")
                 with source.indent():
                     self._emit_residual_loads(source, "row", self.half_rows)
-                source.writeline("else:")
-                with source.indent():
-                    source.writeline(f"residual_row = row + {self.half_rows}")
-                    self._emit_residual_loads(
-                        source, "residual_row", self.valid_rows - self.half_rows
-                    )
+                if self.valid_rows > self.half_rows:
+                    source.writeline("else:")
+                    with source.indent():
+                        source.writeline(f"residual_row = row + {self.half_rows}")
+                        self._emit_residual_loads(
+                            source, "residual_row", self.valid_rows - self.half_rows
+                        )
         source.writeline("")
         source.writeline("with T.SimdVF():")
         with source.indent():

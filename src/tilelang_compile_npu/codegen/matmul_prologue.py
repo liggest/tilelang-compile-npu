@@ -7,7 +7,7 @@ import torch
 from torch._inductor.virtualized import V
 
 from .fusion import _pointwise_domain
-from .indexing import FLOAT_DTYPES, loop_indices, plan_access
+from .indexing import loop_indices, plan_access
 from .ops import TileLangOpsHandler
 from .resources import CUBE_BLOCK, DMA_ALIGNMENT, LANES, UBAllocation
 from .simd_program import SimdProgram
@@ -219,19 +219,9 @@ class MatmulPrologue:
             source.writeline(
                 f"{width} = T.min({self.width}, {self.shape[1]} - ({col}))"
             )
-        # T.fill lowers to scalar UB stores here. Clear whole vectors, then
-        # store only valid lanes so bias or NaN cannot change the padding.
-        size = self.half_rows * self.width
-        lanes = LANES * torch.float32.itemsize // self.dtype.itemsize
-        assert size % lanes == 0
-        source.splice(f"""
-            with T.SimdVF():
-                flat = T.reshape({self.staged}, ({size},))
-                full = T.simd.update_mask({lanes}, {self.dtype.itemsize * 8})
-                zero = T.simd.vdup(0.0, "{FLOAT_DTYPES[self.dtype]}", full)
-                for z in T.serial({size // lanes}):
-                    T.simd.vsts(flat[z * {lanes}], zero, full)
-        """)
+        # dual_copy moves the physical tile. MAD uses only the valid K
+        # extent, and padded M/N positions belong to discarded outputs.
+        # Keep the handoff unconditional even if this AIV has no work.
         source.writeline(f"if T.min({rows}, {width}) > 0:")
         with source.indent():
             self._emit_compute(source, row, col, rows, width, dual=False)

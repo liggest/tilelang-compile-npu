@@ -570,15 +570,23 @@ def test_extended_prologue_source(
                 end = main.index(f"T.dual_copy(pre{slot}_staged,", start)
                 full, edge = main[start:end].split("else:")
                 assert "T.dual_copy(arg" in full and "T.simd.vdup(" not in full
-                assert "T.simd.vdup(" in edge and "T.copy(arg" in edge
+                assert "T.simd.vdup(" not in edge and "T.copy(arg" in edge
         if remainder:
+            # The handoff is full-sized but MAD must ignore the unused K
+            # positions for either physical layout of the right operand.
+            width = remainder if peeled or k < tile_k else "valid_k"
+            rhs = (
+                f"b_l0[:{width}, :]"
+                if case.endswith("contiguous") or case == "ordinary"
+                else f"b_l0[:, :{width}]"
+            )
+            assert f":{width}], {rhs}," in partial
+            assert "T.simd.vsts(flat[" not in partial
             for slot in slots:
                 staged = f"pre{slot}_staged"
-                flat = partial.index(f"T.reshape({staged},")
-                clear = partial.index("T.simd.vsts(flat[", flat)
-                store = partial.index(f"T.simd.vsts({staged}", clear)
+                store = partial.index(f"T.simd.vsts({staged}")
                 copy = partial.index(f"T.dual_copy({staged},", store)
-                assert clear < store < copy < partial.index("T.gemm(")
+                assert store < copy < partial.index("T.gemm(")
         if wide_k:
             stages = (
                 2
