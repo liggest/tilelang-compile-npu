@@ -82,6 +82,15 @@ def row_inputs(rows, dtype, *, generator, device, width=129, weighted=False):
     return (x,)
 
 
+def outlier_inputs(*, generator, device):
+    import torch
+
+    x = torch.randn((225, 65), generator=generator).clamp_(-6, 6)
+    x[::3, -1] = -7
+    x[1::3, 0] = 7
+    return (x.to(device),)
+
+
 def matmul_bias_inputs(m, n, k, *, generator, device):
     import torch
 
@@ -201,6 +210,12 @@ SUITE = Suite(
             "examples.rowwise:row_min", partial(row_inputs, 13, "float32", width=3)
         ),
         "row-sum": Case("examples.rowwise:row_sum", partial(row_inputs, 13, "float32")),
+        "top1": Case(
+            "examples.rowwise:top1",
+            partial(row_inputs, 4096, "float32", width=256),
+            (0, 0),
+        ),
+        "has-outlier": Case("examples.rowwise:has_outlier", outlier_inputs, (0, 0)),
         "layer-norm": Case(
             "examples.rowwise:layer_norm", normal_inputs((1, 50, 768), (768,), (768,))
         ),
