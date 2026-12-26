@@ -23,6 +23,16 @@ def quick_gelu(x):
     return x * torch.sigmoid(1.702 * x)
 
 
+def fake_quant(x):
+    # Model a symmetric int8 grid with a scale of 1/32. Keep the output floating.
+    return (x * 32).round().clamp(-127, 127) / 32
+
+
+def wrap_phase(x):
+    # On negative angles only remainder wraps into [0, 360).
+    return x.fmod(360.0), x.remainder(360.0)
+
+
 def masked_sqrt(x, enabled):
     valid = enabled & (x >= 0) & ~torch.isinf(x)
     return torch.where(valid, x, 0.0).sqrt(), valid
@@ -49,6 +59,16 @@ def make_case(op, width, dtype=torch.float32):
         return model, (x, values(width), values(x.numel()))
 
     shape = (2, 3, width)
+    if op in ("fake-quant", "wrap-phase"):
+        if op == "fake-quant":
+            # Include both rounding ties and values outside the grid.
+            values = [-8, -2.5 / 32, -1.5 / 32, 0.5 / 32, 1.5 / 32, 8]
+            model = fake_quant
+        else:
+            values = [-721, -360, -45, 45, 360, 721]
+            model = wrap_phase
+        x = torch.tensor(values, dtype=dtype).repeat(width).view(shape)
+        return model, (x,)
     a = torch.randn(shape, dtype=dtype)
     if op == "quick-gelu":
         return quick_gelu, (a,)
@@ -73,6 +93,8 @@ def main():
             "affine",
             "silu",
             "quick-gelu",
+            "fake-quant",
+            "wrap-phase",
             "masked-sqrt",
             "flatten",
             "flatten-only",
@@ -111,7 +133,8 @@ def main():
         output = compiled(*device_inputs)
         rtol, atol = (
             (0, 0)
-            if precise or args.op in ("flatten", "flatten-only")
+            if precise
+            or args.op in ("flatten", "flatten-only", "fake-quant", "wrap-phase")
             else (1e-5, 1e-6)
         )
         torch.testing.assert_close(
