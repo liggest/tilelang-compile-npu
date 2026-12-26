@@ -15,6 +15,13 @@ def pointwise_inputs(width, *, generator, device):
     return (*inputs, torch.tensor(0.25, dtype=torch.float32, device=device))
 
 
+def phase_inputs(*, generator, device):
+    import torch
+
+    angles = torch.randn(262145, generator=generator) * 720
+    return (angles.to(device),)
+
+
 def masked_sqrt_inputs(*, generator, device):
     import torch
 
@@ -167,6 +174,10 @@ SUITE = Suite(
             normal_inputs((1, 50, 3072)),
             FP32_TOLERANCE,
         ),
+        "fake-quant": Case(
+            "examples.pointwise:fake_quant", normal_inputs((1048576,)), (0, 0)
+        ),
+        "wrap-phase": Case("examples.pointwise:wrap_phase", phase_inputs, (0, 0)),
         "masked-sqrt": Case(
             "examples.pointwise:masked_sqrt", masked_sqrt_inputs, FP32_TOLERANCE
         ),

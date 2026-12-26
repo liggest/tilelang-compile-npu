@@ -1,11 +1,11 @@
 # 样例模型基准
 
-[cases.py](cases.py) 复用 [examples/](../../examples/README.md) 中的 33 个模型函数，共 42 个测例。每个测例在各后端使用相同的输入。
+[cases.py](cases.py) 复用 [examples/](../../examples/README.md) 中的模型函数。每个测例在各后端使用相同的输入。
 
 | 样例 | 测量内容 |
 | --- | --- |
 | [minimal_add](../../examples/minimal_add.py) | 1024、1025 和 1,048,576 个元素的向量加法 |
-| [pointwise](../../examples/pointwise.py) | 广播与 ReLU、SiLU、QuickGELU、掩码平方根，以及展平后缩放的单输出和双输出版本 |
+| [pointwise](../../examples/pointwise.py) | 广播与 ReLU、SiLU、QuickGELU、对称伪量化、角度取余、掩码平方根，以及展平后缩放的单输出和双输出版本 |
 | [mixed_type](../../examples/mixed_type.py) | int32 移位和整除后用掩码选择 expm1 结果，以及 int64 索引生成、gather、常量填充与 GELU 的组合 |
 | [rowwise](../../examples/rowwise.py) | 按行求和、最小值、分组绝对值最大值、RMSNorm、LayerNorm、softmax、log_softmax，以及同时返回最大值和分母的 32,769 列 softmax |
 | [transpose](../../examples/transpose.py) | BF16 三维张量转置、转置后合并注意力头 |
