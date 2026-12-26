@@ -15,6 +15,74 @@ SOURCE = 'def main(x):\n    return T.reinterpret(x, "int64x32")\n'
 ASSERT_SOURCE = "def main(x):\n    T.device_assert(x, no_stack_info=True)\n"
 
 
+def _fill_source(dtype="bfloat16", start=64, count=64):
+    return f"""
+import tilelang.ascend.language as T
+
+@T.prim_func
+def main(x: T.Tensor((1152,), "{dtype}"), y: T.Tensor((1152,), "{dtype}")):
+    with T.Kernel(1):
+        a = T.alloc_shared((1152,), "{dtype}")
+        T.copy(x, a)
+        with T.SimdVF():
+            T.fill(a[{start}:{start + count}], 0.0)
+        T.copy(a, y)
+"""
+
+
+def test_simd_fill_patch_is_local_to_pto_compilation(monkeypatch):
+    import tilelang
+    from torch._inductor.codecache import PyCodeCache
+
+    source = _fill_source()
+    original = PyCodeCache.load(source).main
+    before = original.script()
+    monkeypatch.setattr(tilelang, "compile", lambda func, **opts: func)
+    for version, target, backend, expected in [
+        ("0.1.16", "pto", "tvm_ffi", True),
+        ("0.1.16", "ascend", "pto", True),
+        ("0.1.16", "ascend", "tvm_ffi", False),
+        ("0.1.17", "pto", "tvm_ffi", False),
+    ]:
+        monkeypatch.setattr(tilelang, "__version__", version)
+        func = compile_kernel(source, target=target, execution_backend=backend)
+        assert ("simd.vsts(" in func.script()) == expected
+        assert ("T.fill(" in func.script()) != expected
+        assert original.script() == before
+
+
+def test_simd_fill_leaves_other_stores_untouched():
+    from torch._inductor.codecache import PyCodeCache
+
+    for source in [
+        _fill_source("float32"),
+        _fill_source(start=1, count=128),
+        _fill_source(count=63),
+        _fill_source().replace("0.0)", "1.0)"),
+        _fill_source().replace("        with T.SimdVF():\n    ", ""),
+        _fill_source()
+        .replace("T.Kernel(1):", "T.Kernel(2) as bx:")
+        .replace("a[64:128]", "a[64:128 + bx * 64]"),
+        _fill_source()
+        .replace("(1152,)", "(9, 128)")
+        .replace("a[64:128]", "a[0:2, :64]"),
+    ]:
+        func = PyCodeCache.load(source).main
+        assert pto_patches._fix_simd_zero_fill(func).script() == func.script()
+
+
+@pytest.mark.npu
+@pytest.mark.parametrize("dtype", ["float16", "bfloat16"])
+@pytest.mark.parametrize("start,count", [(64, 64), (16, 128), (0, 1024)])
+def test_pto_simd_fill_preserves_neighbors(dtype, start, count):
+    kernel = compile_kernel(_fill_source(dtype, start, count), target="pto")
+    x = torch.full((1152,), -3.25, dtype=getattr(torch, dtype))
+    y = torch.full_like(x, 6.25, device="npu")
+    kernel(x.npu(), y)
+    x[start : start + count] = 0
+    torch.testing.assert_close(y.cpu(), x, rtol=0, atol=0)
+
+
 def test_l0c_patch_only_matches_compact_m_splits():
     from tilelang import tvm
     from tvm import tirx

@@ -5,6 +5,79 @@ from contextlib import ExitStack, contextmanager
 from threading import RLock, get_ident
 
 
+def _fix_simd_zero_fill(func):
+    """Lower compact 16-bit UB zero fills before PTO loses the fill region."""
+    from tilelang.ascend.language import simd
+    from tvm import tirx
+
+    def lower(stmt):
+        call = stmt.value
+        if (
+            not isinstance(call, tirx.Call)
+            or getattr(call.op, "name", None) != "tl.tileop.fill"
+        ):
+            return None
+        region, value = call.args
+        if (
+            not isinstance(value, (tirx.FloatImm, tirx.IntImm))
+            or value.value != 0
+            or not isinstance(region, tirx.Call)
+            or getattr(region.op, "name", None) != "tl.region"
+            or len(region.args) != 3
+        ):
+            return None
+        load, _, extent = region.args
+        if not isinstance(load, tirx.BufferLoad) or len(load.indices) != 1:
+            return None
+        buf, start = load.buffer, load.indices[0]
+        if (
+            buf.scope() != "shared.dyn"
+            or buf.dtype not in ("float16", "bfloat16")
+            or buf.strides
+            or load.predicate is not None
+            or not all(
+                isinstance(v, tirx.IntImm)
+                for v in (buf.elem_offset, start, extent, buf.shape[0])
+            )
+            or int(buf.elem_offset) != 0
+            or int(start) < 0
+            or int(start) % 16
+            or int(extent) <= 0
+            or int(extent) % 64
+            or int(start) + int(extent) > int(buf.shape[0])
+        ):
+            return None
+
+        # A generic <4 x half/bfloat> store in a VF fails instruction
+        # selection in bisheng. Keep the exact mask and access_ptr footprint
+        # so that scheduling and multi-buffering see the original writes.
+        lanes = 128 if int(extent) % 128 == 0 else 64
+        mask = tirx.Var("fill_mask", "boolx256")
+        zero = tirx.Var("fill_zero", f"{buf.dtype}x128")
+        i = tirx.Var("fill_i", start.dtype)
+        ptr = tirx.BufferLoad(buf, [start + i * lanes])
+        store = tirx.Evaluate(simd.vsts(ptr, zero, mask, extent=lanes))
+        return tirx.SeqStmt(
+            [
+                tirx.Bind(mask, simd.update_mask(lanes, 16)),
+                tirx.Bind(zero, simd.vdup(float(value.value), buf.dtype, mask)),
+                tirx.For(i, 0, int(extent) // lanes, tirx.ForKind.SERIAL, store),
+            ]
+        )
+
+    def visit_scope(stmt):
+        if stmt.attr_key == "tl.simdvf_scope":
+            return tirx.stmt_functor.ir_transform(
+                stmt, None, lower, only_enable=["tirx.Evaluate"]
+            )
+        return None
+
+    body = tirx.stmt_functor.ir_transform(
+        func.body, None, visit_scope, only_enable=["tirx.AttrStmt"]
+    )
+    return func.with_body(body)
+
+
 def _fix_i64_to_f32_mask(code: str) -> str:
     """Undo TileLang 0.1.16's b64 cast on the b32 mask required by vcvt."""
     # Only match the all-lane cast of reinterpreted i64 words emitted by
@@ -140,19 +213,23 @@ def _scoped_hook(key, rewrite, *, optional=False):
 
 
 @contextmanager
-def for_compile(source: str, *, target: str, execution_backend: str):
+def for_compile(source: str, *, target: str, execution_backend: str, prim_func=None):
     """Install only the patches needed for this TileLang compilation."""
     if target != "pto" and execution_backend != "pto":
-        yield
+        yield prim_func
         return
     patches = [patch for marker, patch in _PATCHES if marker in source]
     fix_split = "T.dual_copy(acc" in source
-    if fix_split:
+    fix_fill = prim_func is not None and "T.fill(" in source and "T.SimdVF(" in source
+    if fix_split or fix_fill:
         import tilelang
 
-        fix_split = tilelang.__version__ == "0.1.16"
+        affected = tilelang.__version__ == "0.1.16"
+        fix_split = fix_split and affected
+        if fix_fill and affected:
+            prim_func = _fix_simd_zero_fill(prim_func)
     if not patches and not fix_split:
-        yield
+        yield prim_func
         return
 
     def postproc(code):
@@ -174,4 +251,4 @@ def for_compile(source: str, *, target: str, execution_backend: str):
                     "tilelang_callback_ascend_postproc", postproc, optional=True
                 )
             )
-        yield
+        yield prim_func

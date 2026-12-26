@@ -51,8 +51,8 @@ def compile_kernel(
     if kernel_symbol is not None:
         prim_func = prim_func.with_attr("global_symbol", kernel_symbol)
     with pto_patches.for_compile(
-        source, target=target, execution_backend=execution_backend
-    ):
+        source, target=target, execution_backend=execution_backend, prim_func=prim_func
+    ) as prim_func:
         kernel = tilelang.compile(
             prim_func,
             target=target,
