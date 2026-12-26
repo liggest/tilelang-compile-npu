@@ -100,6 +100,18 @@ def square_sum_keepdim(x):
     return x.square().sum(-1, keepdim=True)
 
 
+@pytest.mark.parametrize("width", [63, 64, 65, 128, 257])
+def test_packed_sum_replays_padded_rows_and_partial_batch(width):
+    x = (torch.arange(227 * width, dtype=torch.float32) % 37 - 19).view(227, width)
+    source, _, _ = emit(sum_rows, x, max_blocks=56, capacity=128 * 1024)
+    assert '"ONEPT_B32"' in source and "valid_rows = T.min(" in source
+    assert ("T.view(" in source) == (width % 64 != 0)
+    expected = sum_rows(x)
+    torch.testing.assert_close(
+        execute(source, x, expected.shape), expected, rtol=0, atol=0
+    )
+
+
 @pytest.mark.parametrize("rows", [1, 13])
 @pytest.mark.parametrize("width", [63, 64, 65, 128, 129, 256, 257, 768, 4096])
 @pytest.mark.parametrize("fn", [sum_rows, square_sum_keepdim])

@@ -25,12 +25,12 @@ aten = torch.ops.aten
 ANY_OPS = (aten.any.default, aten.any.dim, aten.any.dims)
 PROD_OPS = (aten.prod.default, aten.prod.dim_int)
 EXTREMA_OPS = (aten.max.dim, aten.min.dim)
+INDEX_OPS = (aten.argmax.default, aten.argmin.default)
 REDUCTION_OPS = (
     *ANY_OPS,
     *PROD_OPS,
     *EXTREMA_OPS,
-    aten.argmax.default,
-    aten.argmin.default,
+    *INDEX_OPS,
 )
 
 
@@ -51,9 +51,11 @@ def suffix_width(x, dim):
         dim = (dim,)
     if not dim or len(dim) > rank:
         return None
-    for d, axis in zip(dim, range(rank - len(dim), rank), strict=True):
-        if d not in (axis, axis - rank):
-            return None
+    # Only any accepts multiple axes here. Their enumeration order cannot
+    # affect the result, but repeats and out-of-range axes must stay invalid.
+    axes = sorted(d if d >= 0 else d + rank for d in dim)
+    if axes != list(range(rank - len(dim), rank)):
+        return None
     arg = V.graph.current_node.args[0]
     value = arg.meta.get("val") if isinstance(arg, torch.fx.Node) else None
     if (
@@ -101,7 +103,7 @@ def _product_order(x, width):
     # reduction or the short, gather-based variant uses a different tree,
     # which can change even an otherwise finite product into Inf or NaN.
     rows = int(prod(x.get_size())) // width
-    if (2 < width <= 16 and rows >= 32) or width > 8192:
+    if 2 < width <= 16 and rows >= 32:
         return False
     if width <= 64:
         return True
@@ -109,6 +111,8 @@ def _product_order(x, width):
     capacity = vector_ub_capacity(props.name) or OFFLINE_WIDE_UB_BYTES
     if not props.name.startswith("Ascend950"):
         return False
+    # The single-part input budget also bounds ProductTree scratch. The
+    # partition depends on both axes, including for rows wider than 8192.
     plan = plan_sum(rows, width, cores=props.vector_core_num, ub_bytes=capacity)
     return plan is not None and plan.parts == 1
 
@@ -134,11 +138,14 @@ def lower_row_reduction(op):
         dim = args[0] if args else kwargs.get("dim")
         width = suffix_width(x, dim)
         dtype = x.get_dtype()
-        if width is None or (
-            dtype != torch.float32
-            and not (op in ANY_OPS and dtype in (*FLOAT_DTYPES, torch.bool))
-        ):
-            if op in (aten.argmax.default, aten.argmin.default) and dim is None:
+        if op in ANY_OPS:
+            supported = dtype in (*FLOAT_DTYPES, torch.bool)
+        elif op in INDEX_OPS:
+            supported = dtype in FLOAT_DTYPES
+        else:
+            supported = dtype == torch.float32
+        if width is None or not supported:
+            if op in INDEX_OPS and dim is None:
                 keep = args[1] if len(args) > 1 else kwargs.get("keepdim", False)
                 if keep:
                     # Device eager drops dimensions inconsistently here.
@@ -154,6 +161,10 @@ def lower_row_reduction(op):
         if op in EXTREMA_OPS and not _extrema_order(x, width):
             return native(x, *args, **kwargs)
         prepare_row_input(x, width)
+        if op in INDEX_OPS and dtype != torch.float32:
+            # Widening preserves order, ties and NaNs. Index-only results
+            # never need a cast back to the input dtype.
+            x = lowering.to_dtype(x, torch.float32, copy=False)
         with config.patch(unroll_reductions_threshold=0):
             if op in EXTREMA_OPS:
                 # Use the paired IR even if only one projection is live. Both

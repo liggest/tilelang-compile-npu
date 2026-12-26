@@ -186,7 +186,8 @@ def test_consumers_of_index_and_bool_results():
     check(lambda x: x.any(-1).sum(), x, native="sum.default")
 
 
-def test_native_arg_keepdim_matches_aten_metadata():
+@pytest.mark.parametrize("native", [True, False])
+def test_arg_keepdim_matches_aten_metadata(native):
     def fn(x):
         return x.argmax(None, True), x.argmin(None, True)
 
@@ -195,9 +196,9 @@ def test_native_arg_keepdim_matches_aten_metadata():
 
     check(
         fn,
-        torch.randn(7, 33, dtype=torch.float16),
-        kernels=0,
-        native="argmax.default",
+        torch.randint(-4, 5, (7, 33), dtype=torch.int32 if native else torch.float16),
+        kernels=0 if native else 1,
+        native="argmax.default" if native else None,
         reference=reference,
     )
 
@@ -211,3 +212,68 @@ def test_group_norm_checks_inlined_reads_before_grouping():
         lambda x, y: normalize(x + y), x, torch.randn(1, 8, 1), kernels=2, exact=False
     )
     check(lambda x: normalize(x.float()), x.int(), kernels=2, exact=False)
+
+
+@pytest.mark.parametrize("kind", ["any", "max", "min", "argmin", "prod", "amax"])
+def test_compact_result_tail_keeps_rows_independent(kind):
+    x = torch.randn((225, 256), generator=torch.Generator().manual_seed(813))
+    if kind == "prod":
+        x = 1 + x / 100
+        x[1, [0, 128, 1, 129]] = torch.tensor([2.0**90, 2.0**90, 2.0**-90, 2.0**-90])
+        x[2, -1] = -0.0
+    else:
+        x[::3] = 0
+        x[1::5, -1] = torch.nan
+        x[2::7, [0, -1]] = torch.inf
+    x[-1] = 0
+    x[-1, -1] = 1
+    check(lambda t: getattr(t, kind)(-1), x)
+
+
+@pytest.mark.parametrize("dtype", [torch.bool, torch.float16, torch.bfloat16])
+def test_any_permuted_suffix_and_tail_batch(dtype):
+    x = torch.zeros((225, 7, 11), dtype=dtype)
+    x[1::3, 0, 0] = True
+    x[-1, -1, -1] = True
+    check(lambda t: t.any((-1, 1), keepdim=True), x)
+
+
+@pytest.mark.parametrize("kind,width", [("any", 65), ("max", 129), ("prod", 257)])
+def test_padded_input_does_not_read_neighbouring_rows(kind, width):
+    x = torch.ones(225, width) if kind == "prod" else torch.zeros(225, width)
+    x[1::3, 0] = -1.0
+    x[2::3, -1] = 9.0
+    x[4::7, -1] = torch.nan
+    x[-1, -1] = 2.0
+    check(lambda t: getattr(t, kind)(-1), x)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+@pytest.mark.parametrize("width", [65, 65537])
+def test_low_precision_index_only_extrema(dtype, width):
+    x = torch.zeros(3 if width > 4096 else 225, width, dtype=dtype)
+    x[::3, -1] = torch.finfo(dtype).tiny / 4
+    x[1::3, [1, -1]] = torch.nan
+    x[2::3, [2, -1]] = torch.inf
+    x[2::3, [0, 1]] = -torch.inf
+    check(lambda t: t.argmax(-1), x)
+    check(lambda t: t.argmin(-1), x)
+
+
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16])
+def test_index_extremum_observes_inlined_input_precision(dtype):
+    x = torch.zeros(225, 65, dtype=dtype)
+    x[:, -1] = torch.finfo(dtype).eps / 4
+    check(lambda t: (t + 1).argmax(-1), x)
+
+
+@pytest.mark.parametrize("rows,width", [(96, 8193), (224, 12288)])
+def test_single_partition_product_beyond_8192(rows, width):
+    x = (
+        1
+        + torch.randn((rows, width), generator=torch.Generator().manual_seed(89)) / 1024
+    )
+    x[0, [0, 64, 128, -1]] = torch.tensor([2.0**90, 2.0**90, 2.0**-90, 2.0**-90])
+    x[1, -1] = -0.0
+    x[2, [1, -1]] = torch.tensor([0.0, torch.inf])
+    check(lambda t: t.prod(-1), x)

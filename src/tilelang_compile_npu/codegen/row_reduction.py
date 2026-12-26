@@ -1,5 +1,6 @@
 """Typed lane accumulators for whole rows and ordered, 64-aligned segments."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import torch
@@ -7,6 +8,59 @@ from torch._inductor.utils import ceildiv
 
 from .indexing import TILE_DTYPES
 from .resources import LANES, UBAllocation
+
+
+@contextmanager
+def row_vf(source, batched):
+    """Emit a distinct VF per dependency barrier, optionally over a batch."""
+    source.writeline("with T.SimdVF():")
+    if batched:
+        with source.indent():
+            source.writeline("for local_row in T.serial(valid_rows):")
+    with source.indent(2 if batched else 1):
+        yield
+
+
+@dataclass(frozen=True)
+class ReductionStore:
+    """A padded register address or a dense array of terminal row results."""
+
+    target: str
+    packed: bool
+
+    def value(self, source):
+        if self.packed:
+            source.writeline(
+                f'T.simd.vsts({self.target}[local_row], total, out_mask, "ONEPT_B32")'
+            )
+        else:
+            source.writeline(f"T.simd.vsts({self.target}, total, out_mask)")
+
+    def boolean(self, source):
+        if self.packed:
+            # ONEPT_B8 addresses bytes and requires a byte predicate.
+            source.writeline("byte_mask = T.simd.update_mask(1, 8)")
+            source.writeline(
+                f'T.simd.vsts({self.target}[local_row], T.reinterpret(bits, "uint8x256"), byte_mask, "ONEPT_B8")'
+            )
+        else:
+            source.writeline(f'T.simd.vsts({self.target}, bits, out_mask, "PK4_B32")')
+
+    def index(self, source):
+        # Columns fit signed int32. Write one low word and a zero high word.
+        source.writeline('zero = T.simd.vdup(0, "int32", full_mask)')
+        if self.packed:
+            source.splice(f"""
+                T.simd.vsts({self.target}_words[local_row * 2], first, out_mask, "ONEPT_B32")
+                T.simd.vsts({self.target}_words[local_row * 2 + 1], zero, out_mask, "ONEPT_B32")
+            """)
+        else:
+            source.splice(f"""
+                pair = T.simd.vintlv(first, zero)
+                words = T.simd.pair_get(pair, 0)
+                two = T.simd.update_mask(2, 32)
+                T.simd.vsts({self.target}, words, two)
+            """)
 
 
 @dataclass(frozen=True)
@@ -81,13 +135,11 @@ class ScalarReduction(ReductionSpec):
     def store_total(self, source, destinations):
         source.writeline("out_mask = T.simd.update_mask(1, 32)")
         if self.src_dtype == torch.bool:
-            dest = destinations[torch.bool]
             source.writeline('truth = T.simd.vcmps(total, 0.0, out_mask, op="ne")')
             source.writeline('bits = T.simd.vdup(1, "uint32", truth)')
-            source.writeline(f'T.simd.vsts({dest}, bits, out_mask, "PK4_B32")')
+            destinations[torch.bool].boolean(source)
         else:
-            dest = destinations[torch.float32]
-            source.writeline(f"T.simd.vsts({dest}, total, out_mask)")
+            destinations[torch.float32].value(source)
 
 
 def _product(source, width):
@@ -126,27 +178,27 @@ class ProductTree:
             "product_data", ceildiv(self.width, LANES) * LANES, torch.float32
         )
 
-    def render(self, source, destinations):
+    def render(self, source, destinations, *, batched=False):
         # Fold the high tail first, then successive halves. Separate VFs
         # synchronize each read-after-write without a GM workspace.
         vectors = ceildiv(self.width, LANES)
         stride = 1 << ((vectors - 1).bit_length() - 1)
+        start = f"local_row * {self.scratch().elements}" if batched else "0"
         while stride:
-            source.splice(f"""
-                with T.SimdVF():
+            with row_vf(source, batched):
+                source.splice(f"""
                     full = T.simd.pset(32)
                     for pair in T.serial({vectors - stride}):
-                        base = pair * {LANES}
+                        base = {start} + pair * {LANES}
                         left = T.simd.vld(product_data[base])
                         right = T.simd.vld(product_data[base + {stride * LANES}])
                         folded = T.simd.vmul(left, right, full)
                         T.simd.vsts(product_data[base], folded, full)
-            """)
+                """)
             vectors, stride = stride, stride // 2
-        source.writeline("with T.SimdVF():")
-        with source.indent():
+        with row_vf(source, batched):
             source.writeline("full_mask = T.simd.pset(32)")
-            source.writeline("accumulator = T.simd.vld(product_data[0])")
+            source.writeline(f"accumulator = T.simd.vld(product_data[{start}])")
             REDUCTIONS["prod"].finish(source, destinations, width=self.width)
 
 
@@ -203,26 +255,16 @@ class ArgExtremum(ReductionSpec):
         if torch.float32 in destinations:
             # Gather-based eager kernels preserve the first zero's sign.
             # Other rows preserve the horizontal operation's signed zero.
-            dest = destinations[torch.float32]
             source.splice(f"""
                 chosen = T.simd.vdupv(first, full_mask)
                 low = T.simd.vdup({LANES - 1}, "int32", full_mask)
                 winner = T.simd.vand(chosen, low, full_mask)
                 original = T.simd.vselr(accumulator, winner)
                 total = {"original" if indexed_value else "T.simd.vsel(original, best, found_nan)"}
-                T.simd.vsts({dest}, total, out_mask)
             """)
+            destinations[torch.float32].value(source)
         if torch.int64 in destinations:
-            # Columns fit signed int32. Interleave a zero high word and store
-            # exactly one int64 through the tile's int32 view.
-            dest = destinations[torch.int64]
-            source.splice(f"""
-                zero = T.simd.vdup(0, "int32", full_mask)
-                pair = T.simd.vintlv(first, zero)
-                words = T.simd.pair_get(pair, 0)
-                two = T.simd.update_mask(2, 32)
-                T.simd.vsts({dest}, words, two)
-            """)
+            destinations[torch.int64].index(source)
 
 
 def _scalar(initial, combine, horizontal, dtype=torch.float32):

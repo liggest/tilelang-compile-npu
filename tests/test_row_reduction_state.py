@@ -94,3 +94,61 @@ def test_real_suffix_any_flattens_only_the_reduced_domain():
     assert (plan.rows, plan.width) == (5, 77)
     assert plan.output_tiles[0].buffer.shape == (5, 1, 1)
     assert 'bits, out_mask, "PK4_B32"' in source
+
+
+@pytest.mark.parametrize(
+    "kind,width,rows",
+    [("any", 64, 32), ("max", 64, 16), ("argmin", 1024, 8), ("amax", 256, 32)],
+)
+def test_terminal_row_stores_are_compact(kind, width, rows):
+    plan, src = build(
+        lambda x: getattr(x, kind)(-1), torch.empty(225, width), capacity=128 * 1024
+    )
+    assert plan.tile_rows == rows and plan.rounds == 1
+    assert f"valid_rows = T.min({rows}, 225 - row)" in src
+    assert f"[:{width} * valid_rows]" in src
+    assert src.count("[:1 * valid_rows]") == len(plan.output_tiles)
+    assert all(t.elements == 64 for t in plan.ub.allocations[1:])
+    if kind == "any":
+        assert 'byte_mask, "ONEPT_B8"' in src
+    else:
+        assert '"ONEPT_B32"' in src
+    if kind in ("max", "argmin"):
+        assert "_words[local_row * 2 + 1]" in src
+
+
+def test_terminal_product_scratch_is_per_row_and_fits_ub():
+    budget = (2 * 256 * 3 + 64) * 4
+    x = torch.empty(225, 256)
+    plan, source = build(lambda x: x.prod(-1), x, capacity=budget)
+    assert plan.tile_rows == 3 and plan.ub.total_bytes == budget
+    assert "column = local_row * 256 + offset" in source
+    assert "base = local_row * 256 + pair * 64" in source
+    assert "T.simd.vld(product_data[local_row * 256])" in source
+    assert build(lambda x: x.prod(-1), x, capacity=budget - 1)[0].tile_rows == 2
+    assert build(lambda x: x.prod(-1), x, capacity=2 * 256 * 4 + 256)[0].tile_rows == 1
+
+
+def test_unaligned_row_copy_has_a_padded_stride_and_a_dense_result():
+    plan, src = build(lambda x: x.any(-1), torch.empty(225, 65), capacity=128 * 1024)
+    assert plan.ub.total_bytes == 32 * 128 * 4 + 64
+    assert 'tile0_pad = T.alloc_shared((32, 128), "float32")' in src
+    assert (
+        "T.copy(tile0_gm[row:row + valid_rows, :65], tile0_pad[:valid_rows, :65])"
+        in src
+    )
+    assert "tile0[local_row * 128 + offset]" in src
+    assert "T.copy(tile1[:1 * valid_rows]" in src
+
+
+@pytest.mark.parametrize(
+    "kind,op", [("any", "vcmax"), ("amax", "vcmax"), ("sum", "vcadd")]
+)
+def test_one_vector_uses_input_mask_for_packed_store(kind, op):
+    _, src = build(
+        lambda x: getattr(x, kind)(-1), torch.empty(225, 63), capacity=128 * 1024
+    )
+    assert f"T.simd.{op}(" in src
+    assert ", mask)" in src.split(f"T.simd.{op}(", 1)[1].splitlines()[0]
+    assert "accumulator" not in src
+    assert "ONEPT_B" in src

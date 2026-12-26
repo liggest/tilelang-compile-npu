@@ -10,6 +10,7 @@ from torch._inductor.virtualized import V
 from tilelang_compile_npu.lowering.group_norm import _group_norm
 from tilelang_compile_npu.lowering.row_reduction import (
     _extrema_order,
+    _product_order,
     lower_row_reduction,
     suffix_width,
 )
@@ -39,11 +40,14 @@ def inputs(value):
         ([-2, -1], 12),
         ([1, 1], None),
         ([0, 2], None),
-        ([2, 1], None),
+        ([2, 1], 12),
+        ([-1, 1], 12),
+        ([1, -2], None),
+        ([-4, 2], None),
         ([2, 3], None),
     ],
 )
-def test_suffix_only_accepts_an_ordered_contiguous_domain(dim, expected):
+def test_suffix_checks_the_axis_set_not_its_order(dim, expected):
     graph, x = inputs(torch.empty(2, 3, 4))
     with V.set_graph_handler(graph):
         assert suffix_width(x, dim) == expected
@@ -64,7 +68,6 @@ def test_row_lowerings_preserve_native_promotion_layout_and_empty_semantics(
         (aten.any.dim, torch.empty(3, 7, dtype=torch.uint8), {}),
         (aten.any.dim, torch.empty(65536, 65536, device="meta"), {}),
         (aten.prod.dim_int, torch.empty(32, 7), {}),
-        (aten.prod.dim_int, torch.empty(3, 8193), {}),
         (aten.prod.dim_int, torch.empty(3, 7), {"dtype": torch.float64}),
         (aten.prod.dim_int, torch.empty(3, 7, dtype=torch.int32), {}),
         (aten.argmax.default, torch.empty(3, 7).T, {}),
@@ -140,3 +143,32 @@ def test_group_norm_retains_native_epsilon_checks(eps):
     graph, x = inputs(torch.ones(2, 8, 35))
     with V.set_graph_handler(graph):
         assert _group_norm(x, None, None, 2, 8, 35, 4, eps) is None
+
+
+@pytest.mark.parametrize(
+    "rows,width,eligible",
+    [
+        (31, 7, True),
+        (32, 7, False),
+        (128, 1024, False),
+        (224, 1024, True),
+        (96, 8192, False),
+        (96, 8193, True),
+        (224, 12288, True),
+        (96, 16384, False),
+    ],
+)
+def test_product_uses_partition_instead_of_a_width_cutoff(
+    monkeypatch, rows, width, eligible
+):
+    monkeypatch.setattr(
+        torch.npu,
+        "get_device_properties",
+        lambda _: SimpleNamespace(name="Ascend950PR", vector_core_num=56),
+    )
+    monkeypatch.setattr(
+        "tilelang_compile_npu.lowering.row_reduction.vector_ub_capacity",
+        lambda _: 253952,
+    )
+    _, x = inputs(torch.empty(rows, width))
+    assert _product_order(x, width) is eligible

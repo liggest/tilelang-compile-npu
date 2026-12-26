@@ -75,13 +75,19 @@ def _group_norm(x, weight, bias, n, c, hw, groups, eps):
     variance = average(lowering.square(centered))
     rstd = lowering.rsqrt(lowering.add(variance, eps))
     rstd.realize()
-    output = lowering.view(lowering.mul(centered, rstd), shape)
-    affine = (1, c) + (1,) * (len(shape) - 2)
+    # Parameters are constant across the entire spatial suffix. Expose a
+    # contiguous channel to the pointwise tiler even for narrow images.
+    output = lowering.view(lowering.mul(centered, rstd), (n, c, hw))
+    affine = (1, c, 1)
     if weight is not None:
         output = lowering.mul(output, lowering.view(weight, affine))
     if bias is not None:
         output = lowering.add(output, lowering.view(bias, affine))
-    return output, lowering.view(mean, (n, groups)), lowering.view(rstd, (n, groups))
+    return (
+        lowering.view(output, shape),
+        lowering.view(mean, (n, groups)),
+        lowering.view(rstd, (n, groups)),
+    )
 
 
 def register_group_norm_lowering():

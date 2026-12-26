@@ -63,7 +63,10 @@ def make_kernel(
 
 
 class SharedTile:
-    def __init__(self, shape, dtype):
+    def __init__(self, shape, dtype, *, data=None):
+        if data is not None:
+            self.data = data.view(getattr(torch, dtype)).view(shape)
+            return
         self.data = torch.empty(shape, dtype=getattr(torch, dtype))
         if self.data.is_floating_point():
             self.data.fill_(torch.nan)
@@ -118,7 +121,10 @@ class CpuTileLang:
 
     @staticmethod
     def store(pointer, value, mask, dist=None, extent=64):
-        if dist is not None:
+        if dist == "ONEPT_B32":
+            assert value.element_size() == 4
+            extent = 1
+        elif dist is not None:
             assert dist == "PK_B32" and value.shape == (128,)
             value = value[::2]
         assert pointer.dtype == value.dtype
@@ -130,6 +136,11 @@ class CpuTileLang:
         if data is not None:
             return data.view(getattr(torch, dtype)).view(shape)
         return shape, dtype
+
+    @staticmethod
+    def view(tile, shape, dtype):
+        # The padded DMA destination and the flat SIMD view share storage.
+        return SharedTile(shape, dtype, data=tile.data)
 
     @staticmethod
     def prim_func(fn):
