@@ -65,6 +65,8 @@ def make_kernel(
 class SharedTile:
     def __init__(self, shape, dtype):
         self.data = torch.empty(shape, dtype=getattr(torch, dtype))
+        if self.data.is_floating_point():
+            self.data.fill_(torch.nan)
 
     def __getitem__(self, key):
         return self.data[key:] if isinstance(key, int) else self.data[key]
@@ -76,12 +78,12 @@ class CpuTileLang:
     def __init__(self):
         self.block = self.grid = 0
         self.simd = SimpleNamespace(
-            update_mask=lambda valid, bits: torch.arange(64) < valid,
+            update_mask=lambda valid, bits: torch.arange(2048 // bits) < valid,
             vld=self.load,
             vcvt=self.convert,
-            vdup=lambda value, dtype, mask: torch.where(
-                mask, torch.full((64,), value), 0.0
-            ),
+            vdup=lambda value, dtype, mask: torch.full(
+                mask.shape, value, dtype=getattr(torch, dtype)
+            ).masked_fill_(~mask, 0),
             vdupv=lambda value, mask: torch.where(mask, value[0].expand(64), 0.0),
             vadd=lambda a, b, mask: torch.where(mask, a + b, 0.0),
             vadds=lambda a, b, mask: torch.where(mask, a + b, 0.0),
@@ -120,6 +122,7 @@ class CpuTileLang:
             assert dist == "PK_B32" and value.shape == (128,)
             value = value[::2]
         assert pointer.dtype == value.dtype
+        assert not mask[extent:].any()
         pointer[:extent][mask[:extent]] = value[:extent][mask[:extent]]
 
     @staticmethod
@@ -356,6 +359,29 @@ def test_constant_output_uses_handler_broadcast_without_input_parameters():
     execute(kernel, graph, {"result": result})
     assert kernel.call_args == ["result"]
     torch.testing.assert_close(result, torch.full_like(result, 3.0), rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("tail", [1, 63, 64, 65, 128, 1023])
+def test_mixed_dense_tail_needs_no_initialization(tail):
+    size = 2**20 + tail
+    x = torch.empty(size, dtype=torch.bfloat16)
+    y = torch.empty(size, dtype=torch.float32)
+    with native_graph(lambda x, y: x.float() + y, (x, y), realize=False) as (
+        _,
+        scheduler,
+    ):
+        (node,) = scheduler.nodes
+        kernel = TileLangKernel(node, max_blocks=56)
+        source = kernel.codegen()
+        plan = kernel.plan()
+
+    assert (plan.tile_size, plan.rounds) == (1024, 19)
+    assert "T.fill(" not in source
+    assert "if valid <" not in source
+    assert "T.simd.vdup(" not in source
+    assert source.count("with T.SimdVF():") == 1
+    assert source.count("T.simd.update_mask(") == 1
+    assert "T.copy(out_ptr0_ub[:valid]" in source
 
 
 @pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16))

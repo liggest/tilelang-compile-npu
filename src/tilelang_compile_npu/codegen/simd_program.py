@@ -3,9 +3,27 @@
 from dataclasses import dataclass
 from itertools import count
 
+import torch
 from torch._inductor.utils import IndentedBuffer
 
-from .resources import VFPressure
+from .indexing import FLOAT_DTYPES
+from .resources import LANES, VFPressure
+
+
+def emit_ub_zero(source, tile: str, dtype: torch.dtype, start: int, count: int):
+    """Clear an aligned span of a flat floating-point UB tile."""
+    assert count > 0 and start % LANES == count % LANES == 0
+    # SimdVF T.fill requires whole 256-byte registers on Ascend. An explicit
+    # mask also covers 64-element B16 tiles and avoids short stores on PTO.
+    register = LANES * torch.float32.itemsize // dtype.itemsize
+    lanes = register if count % register == 0 else LANES
+    source.splice(f"""
+        with T.SimdVF():
+            zero_mask = T.simd.update_mask({lanes}, {dtype.itemsize * 8})
+            zero = T.simd.vdup(0.0, "{FLOAT_DTYPES[dtype]}", zero_mask)
+            for z in T.serial({count // lanes}):
+                T.simd.vsts({tile}[{start} + z * {lanes}], zero, zero_mask, extent={lanes})
+    """)
 
 
 @dataclass

@@ -40,7 +40,7 @@ from .pointwise_plan import (
 )
 from .reads import IndirectAccess, IndirectReads
 from .resources import LANES
-from .simd_program import SimdProgram
+from .simd_program import SimdProgram, emit_ub_zero
 
 
 class _VectorProgram(SimdProgram):
@@ -87,7 +87,6 @@ class TileLangKernel:
         self.removed_buffers = set()
         self.allocations = IndentedBuffer()
         self.prologue = IndentedBuffer()
-        self.initializations = IndentedBuffer()
         self.loads = IndentedBuffer()
         self.indirect_loads = IndentedBuffer()
         self.program = _VectorProgram()
@@ -246,7 +245,12 @@ class TileLangKernel:
         if access.kind == "masked":
             start = f"({access.row_slice.render_start()}) + column"
             if access.dtype in FLOAT_DTYPES:
-                self.loads.writeline(f"T.fill({tile}, 0.0)")
+                # The guarded DMA may be clipped or skipped even for a full tile.
+                self.loads.writeline(
+                    f"if {start} < 0 or {start} > {access.numel} - valid:"
+                )
+                with self.loads.indent():
+                    emit_ub_zero(self.loads, tile, access.dtype, 0, plan.tile_size)
             self.loads.writeline(f"if 0 <= {start} and {start} < {access.numel}:")
             with self.loads.indent():
                 length = f"T.min(valid, {access.numel} - ({start}))"
@@ -257,14 +261,10 @@ class TileLangKernel:
         if access.kind == "bias" and plan.pack_bias_rows:
             self._load_packed_bias(flat, access, tile)
             return
+        # Direct loads cover every live lane, even in a split tile. Vector
+        # reads stay within the rounded UB allocation, and only the valid
+        # prefix is stored. Broadcasts only consume the first loaded element.
         scalar = scalar_load(access)
-        # Inactive integer lanes are masked or discarded at the final DMA.
-        # The unsigned byte buffers used for booleans cannot use T.fill.
-        if access.dtype in FLOAT_DTYPES and (
-            not invariant or scalar or access.numel < plan.tile_size
-        ):
-            init = self.prologue if invariant else self.initializations
-            init.writeline(f"T.fill({tile}, 0.0)")
         starts = {
             "dense": "base",
             "bias": "column",
@@ -600,14 +600,6 @@ class TileLangKernel:
                 self._render_vectors(source, plan)
 
     def _render_vectors(self, source, plan):
-        if self.initializations.getvalue() and (
-            plan.width % plan.tile_step
-            or plan.tile_step < plan.tile_size
-            or any(item.access.kind == "masked" for item in plan.inputs)
-        ):
-            source.writeline(f"if valid < {plan.tile_size}:")
-            with source.indent():
-                source.splice(self.initializations)
         source.splice(self.loads)
         if self.pre_read is not None:
             self._render_simd(source, plan, self.pre_read)

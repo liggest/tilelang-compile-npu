@@ -328,6 +328,26 @@ def test_pad_broadcast_inputs_and_consumer(target, padding):
 
 @pytest.mark.npu
 @pytest.mark.parametrize("target", ["ascend", "pto"])
+def test_masked_low_precision_tile_can_skip_or_clip_dma(target):
+    def model(x, after):
+        return torch.nn.functional.pad(x, (3, 5), value=-0.25) + after
+
+    # The output width is aligned, but the first row has a split before
+    # source index zero and the last row runs past the source allocation.
+    x = torch.randn(129, 1016, dtype=torch.bfloat16, device="npu")
+    after = torch.randn(129, 1024, dtype=torch.bfloat16, device="npu")
+    with torch.inference_mode(), config.patch(force_disable_caches=True):
+        actual, (wrapper,) = run_and_get_code(_compile(model, target), x, after)
+        (source,) = wrapper_kernels(wrapper).values()
+        assert "T.fill(" not in source
+        assert source.count("T.simd.update_mask(128, 16)") == 1
+        assert " < 0 or " in source and f" > {x.numel()} - valid:" in source
+        assert "if 0 <=" in source and "T.min(valid," in source
+        torch.testing.assert_close(actual, model(x, after), rtol=0, atol=0)
+
+
+@pytest.mark.npu
+@pytest.mark.parametrize("target", ["ascend", "pto"])
 def test_masked_raw_indices_and_pipelined_tiles(target):
     def model(x, ids):
         return torch.nn.functional.pad(torch.gather(x, -1, ids), (3, 5), value=-1.25)

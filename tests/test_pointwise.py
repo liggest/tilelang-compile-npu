@@ -146,6 +146,14 @@ def test_add_boundaries(target, numel, tmp_path):
 
 
 @pytest.mark.parametrize("target", TARGETS)
+@pytest.mark.parametrize("numel", (65, 2**20 + 64, 2**20 + 65))
+def test_mixed_dense_tail(target, numel, tmp_path):
+    shape = (numel,)
+    inputs = _tensor(shape, torch.bfloat16), _tensor(shape)
+    _check(lambda x, y: x.float() + y, inputs, target, tmp_path, exact=True)
+
+
+@pytest.mark.parametrize("target", TARGETS)
 @pytest.mark.parametrize("dtype", (torch.float16, torch.bfloat16))
 @pytest.mark.parametrize("length", (7, 127, 128, 129))
 def test_low_precision_add_boundaries(target, dtype, length, tmp_path):
@@ -435,7 +443,7 @@ def test_bias_reuse_across_pipelined_rows(target, width, tmp_path):
     cores = torch.npu.get_device_properties(torch.npu.current_device()).vector_core_num
     shape = (2 * cores + 1, width)
     # Reuse a full or padded bias tile over multiple rows on each core.
-    # Per-row tail initialization must not erase the invariant bias values.
+    # Only the valid prefix of a padded bias participates in the result.
     inputs = (
         _tensor(shape),
         _tensor(shape),

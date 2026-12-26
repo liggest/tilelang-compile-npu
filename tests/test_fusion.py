@@ -149,14 +149,16 @@ def test_native_scheduler_fuses_three_distinct_loop_bodies():
 
 
 @pytest.mark.parametrize(
-    "model, nodes, indirect",
+    "model, nodes, indirect, masked",
     [
-        (lambda x, i: x + (i ^ 3).float(), 3, False),
-        (lambda x, i: torch.gather(x, 1, i).relu(), 2, True),
-        (lambda x, i: torch.nn.functional.pad(x, (2, 1)) + 0.5, 2, False),
+        (lambda x, i: x + (i ^ 3).float(), 3, False, False),
+        (lambda x, i: torch.gather(x, 1, i).relu(), 2, True, False),
+        (lambda x, i: torch.nn.functional.pad(x, (2, 1)) + 0.5, 2, False, True),
     ],
 )
-def test_typed_pointwise_scheduler_eliminates_intermediates(model, nodes, indirect):
+def test_typed_pointwise_scheduler_eliminates_intermediates(
+    model, nodes, indirect, masked
+):
     inputs = [torch.randn(5, 67), torch.randint(0, 67, (5, 67))]
     # Force distinct LoopBodies so this test cannot pass from FX inlining.
     with native_graph(model, inputs, fuse=True, scheduling=TileLangScheduling) as (
@@ -172,7 +174,8 @@ def test_typed_pointwise_scheduler_eliminates_intermediates(model, nodes, indire
         source = kernel.codegen()
         assert len(kernel.removed_buffers) == nodes - 1
         assert kernel.removed_buffers.isdisjoint(kernel.call_args)
-        assert source.count("T.SimdVF(") == 1
+        assert source.count("T.SimdVF(") == 1 + masked
+        assert source.count("for vector in T.serial(") == 1
         assert source.count("T.SimtVF(") == int(indirect)
 
 
