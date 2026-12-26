@@ -21,10 +21,28 @@ def _layer_norm(input, normalized_shape, weight, bias, eps):
     return decomposition._native_layer_norm(input, normalized_shape, weight, bias, eps)
 
 
+def _keep_decimal_round(x, *, decimals=0):
+    # Inductor registers int_noop(x) for the whole round packet. It cannot
+    # accept decimals= and must not erase a native decimal round mid-graph.
+    return False
+
+
+def _protect_decimal_round():
+    from torch._inductor.fx_passes import post_grad
+
+    op = aten.round.decimals
+    if post_grad.noop_registry.get(op) == (post_grad.int_noop, 0):
+        post_grad.noop_registry[op] = (
+            _TileLangDecomposition(_keep_decimal_round, post_grad.int_noop),
+            0,
+        )
+
+
 def _tilelang_rules():
     from torch._decomp.decompositions import matmul
 
     return {
+        aten.round.decimals: None,
         aten.gelu.default: decomposition.inductor_decompositions[aten.gelu.default],
         # Preserve the op for SIMD lowering. Triton's exp(x) - 1 loses small x.
         aten.expm1.default: None,
@@ -62,9 +80,14 @@ def register_tilelang_decompositions():
     table = decomposition.decompositions
     for op, rule in _tilelang_rules().items():
         current = table.get(op)
+        # Scaling before round changes half-way results and overflows FP16.
+        if op is aten.round.decimals and current is decomposition.round_dec:
+            _protect_decimal_round()
+            table[op] = _TileLangDecomposition(rule, current)
+            continue
         if current is rule:
             continue
-        # Only LayerNorm needs to specialize an existing upstream rule.
+        # Keep normalization boundaries until we know the device and layout.
         upstream_norm = (
             op is aten.native_layer_norm.default
             and current is decomposition._native_layer_norm

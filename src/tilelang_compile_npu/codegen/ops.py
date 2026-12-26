@@ -10,7 +10,7 @@ from dataclasses import dataclass
 import torch
 from torch._inductor.ops_handler import DefaultHandler
 
-from . import integer, simd_math
+from . import integer, simd_math, simd_rounding
 from .indexing import FLOAT_DTYPES, INTEGER_DTYPES, SIMD_DTYPES
 from .integer import IntegerLiteral, IntegerValue, IntegerVector
 
@@ -270,6 +270,36 @@ class TileLangOpsHandler(DefaultHandler):
 
     def truncdiv(self, left, right):
         return integer.divide(self._emit, left, right, floor=False)
+
+    def floor(self, value):
+        return simd_rounding.rounded(self, value, "ROUND_F")
+
+    def ceil(self, value):
+        return simd_rounding.rounded(self, value, "ROUND_C")
+
+    def round(self, value):
+        return simd_rounding.rounded(self, value, "ROUND_R")
+
+    def trunc(self, value):
+        return simd_rounding.rounded(self, value, "ROUND_Z")
+
+    def sign(self, value):
+        positive, negative = self.gt(value, 0), self.lt(value, 0)
+        dtype = value.dtype if isinstance(value, IntegerValue) else torch.float32
+        return self.sub(self.to_dtype(positive, dtype), self.to_dtype(negative, dtype))
+
+    def fmod(self, left, right):
+        if isinstance(left, IntegerValue) or isinstance(right, IntegerValue):
+            raise NotImplementedError(
+                "TileLang SIMD fmod requires floating-point inputs"
+            )
+        return simd_rounding.fmod(self, left, right)
+
+    def remainder(self, left, right):
+        r = self.fmod(left, right)
+        opposite = self.logical_xor(self.lt(r, 0.0), self.lt(right, 0.0))
+        adjust = self.logical_and(self.ne(r, 0.0), opposite)
+        return self.where(adjust, self.add(r, right), r)
 
     def reciprocal(self, value):
         return self.truediv(1.0, value)

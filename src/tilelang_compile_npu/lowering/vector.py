@@ -2,9 +2,48 @@
 
 import torch
 
-from ..codegen.indexing import FLOAT_DTYPES
+from ..codegen.indexing import FLOAT_DTYPES, SIMD_DTYPES, static_sizes
 from ..codegen.row import MAX_WIDTH
 from .row_sum import SUM_OPS, last_axis_width, row_reduction
+
+
+def _supported_inputs(*tensors):
+    """Check input metadata before an unsupported layout reaches a fused VF."""
+    from torch._inductor import ir
+    from torch._inductor.virtualized import V
+
+    try:
+        shapes = [static_sizes(t.get_size()) for t in tensors]
+    except NotImplementedError:
+        return False
+    # select(0, 0) can be contiguous with offset zero while its base
+    # buffer still holds a full vector, not a broadcastable scalar.
+    for t, shape in zip(tensors, shapes, strict=True):
+        if (
+            not shape
+            and isinstance(t.data, ir.BaseView)
+            and t.data.unwrap_view().get_numel() != 1
+        ):
+            return False
+    for arg in V.graph.current_node.args:
+        if isinstance(arg, torch.fx.Node):
+            value = arg.meta.get("val")
+            if isinstance(value, torch.Tensor) and (
+                not value.is_contiguous() or value.storage_offset()
+            ):
+                return False
+    # Dense input, scalar, last-dimension bias and per-row broadcast.
+    output = torch.broadcast_shapes(*shapes)
+    for shape in shapes:
+        padded = (1,) * (len(output) - len(shape)) + shape
+        if not (
+            padded == output
+            or all(s == 1 for s in padded)
+            or (padded[-1] == output[-1] and all(s == 1 for s in padded[:-1]))
+            or (padded[:-1] == output[:-1] and padded[-1] == 1)
+        ):
+            return False
+    return True
 
 
 def register_vector_lowerings():
@@ -20,19 +59,15 @@ def register_vector_lowerings():
 
     def lower_convert(x, dtype):
         source = x.get_dtype()
+        # Scale encoding and decoding use unsigned exponent bytes, including
+        # raw E8M0 views. There is no uint8 arithmetic in the SIMD handler.
         if (source, dtype) in (
             (torch.float8_e4m3fn, torch.float32),
             (torch.float32, torch.float8_e4m3fn),
+            (torch.uint8, torch.float32),
+            (torch.float32, torch.uint8),
         ):
             return native_copy(x, dtype=dtype)
-        # Preserve the unsigned exponent in a raw E8M0 byte view.
-        if source == torch.uint8 and dtype == torch.float32:
-            view = x.data
-            if (
-                isinstance(view, (ir.DtypeView, ir.ReinterpretView))
-                and view.data.get_dtype() == torch.float8_e8m0fnu
-            ):
-                return native_copy(x, dtype=dtype)
         return default_convert(x, dtype)
 
     def lower_fp32_unary(op):
@@ -80,33 +115,135 @@ def register_vector_lowerings():
     for op in div_ops:
         lowering.lowerings[op] = lower_div(op)
 
-    # Keep the eager implementations for exponent selection near log2/ceil
+    # Keep the eager implementations for exponent selection near log2
     # boundaries and for exact powers of two in scale decoding.
-    scale_ops = (aten.log2.default, aten.ceil.default, aten.exp2.default)
+    scale_ops = (aten.log2.default, aten.exp2.default)
     lowering.lowerings[convert] = lower_convert
     for op in scale_ops:
         lowering.lowerings[op] = lower_fp32_unary(op)
 
-    def lower_sqrt(op):
+    sqrt_ops = (aten.sqrt.default, torch.ops.prims.sqrt.default)
+
+    def native_math(op):
+        from torch._inductor.virtualized import V
+
+        def lower(*args, **kwargs):
+            # FakeTensor preserves a transpose here. The native NPU kernels
+            # return contiguous storage, except for integer identity copies.
+            result = ir.FallbackKernel.create(op, *args, **kwargs)
+            layout = result.get_layout()
+            if layout.device.type != "npu":
+                return result.wrap_for_lowering()
+            identity = (
+                op in (aten.trunc.default, aten.round.default)
+                and not layout.dtype.is_floating_point
+            )
+            if not identity and not layout.is_contiguous():
+                result.layout = ir.FixedLayout(layout.device, layout.dtype, layout.size)
+            # A previous fallback can already have corrected this layout,
+            # while the user-visible FX stride still describes the transpose.
+            node = V.graph.current_node
+            if any(user.op == "output" for user in node.users):
+                V.graph.user_visible_output_strides[node] = tuple(result.get_stride())
+            return result.wrap_for_lowering()
+
+        return lower
+
+    def lower_unary(op):
         default = lowering.lowerings[op]
+        native = native_math(op)
+        unary = getattr(ops, op.overloadpacket.__name__)
 
         def lower(x):
             dtype = x.get_dtype()
+            if op not in sqrt_ops and isinstance(x, ir.TensorBox):
+                if dtype not in SIMD_DTYPES or not _supported_inputs(x):
+                    return native(x)
+                if dtype == torch.bool and op.overloadpacket.__name__ == "sign":
+                    # Preserve sign's fresh output even for a bool input.
+                    return lowering.clone(x)
             if dtype not in (torch.float16, torch.bfloat16):
                 return default(x)
-            # An inlined producer may still be an FP32 register. Preserve the
-            # input dtype that selects the NPU sqrt algorithm, even in a fusion.
+            # An inlined low-precision producer can still be FP32. Preserve the
+            # declared precision at discontinuities and for the sqrt algorithm.
             return lowering.make_pointwise(
-                lambda value: ops.sqrt(
-                    ops.to_dtype(value, dtype, use_compute_types=False)
-                )
+                lambda value: unary(ops.to_dtype(value, dtype, use_compute_types=False))
             )(x)
 
         return lower
 
-    sqrt_ops = (aten.sqrt.default, torch.ops.prims.sqrt.default)
-    for op in sqrt_ops:
-        lowering.lowerings[op] = lower_sqrt(op)
+    unary_ops = (
+        *sqrt_ops,
+        aten.floor.default,
+        aten.ceil.default,
+        aten.round.default,
+        aten.trunc.default,
+        aten.sign.default,
+        torch.ops.prims.ceil.default,
+        torch.ops.prims.sign.default,
+    )
+    for op in unary_ops:
+        lowering.lowerings[op] = lower_unary(op)
+
+    def lower_residue(op):
+        default = lowering.lowerings[op]
+        native = native_math(op)
+
+        def lower(x, y):
+            dtype = x.get_dtype()
+            scalar = type(y) in (int, float)
+            if dtype not in FLOAT_DTYPES or (
+                not scalar
+                and (
+                    not isinstance(y, ir.TensorBox)
+                    or y.get_dtype() != dtype
+                    or y.get_device() != x.get_device()
+                )
+            ):
+                return native(x, y)
+            # NPU fmod.Scalar handles FP32 subnormals differently from
+            # fmod.Tensor, even for an exactly representable divisor.
+            if (
+                op is aten.fmod.Scalar
+                and scalar
+                and 0 < abs(y) < torch.finfo(torch.float32).tiny
+            ):
+                return native(x, y)
+            tensors = (x,) if scalar else (x, y)
+            if not _supported_inputs(*tensors):
+                return native(x, y)
+            if dtype == torch.float32:
+                return default(x, y)
+            binary = ops.remainder if op.overloadpacket == aten.remainder else ops.fmod
+
+            def compute(a, b):
+                a = ops.to_dtype(a, dtype, use_compute_types=False)
+                b = ops.to_dtype(b, dtype, use_compute_types=False)
+                return ops.to_dtype(binary(a, b), dtype, use_compute_types=False)
+
+            # Round Python divisors before building IR. A same-dtype cast
+            # on a symbolic constant can be removed by Inductor.
+            inputs = (
+                lowering.promote_constants((x, y), round_scalar_constants=True)
+                if scalar
+                else lowering.broadcast_tensors(x, y)
+            )
+            return lowering.make_pointwise(compute)(*inputs)
+
+        return lower
+
+    residue_ops = (
+        aten.fmod.Scalar,
+        aten.fmod.Tensor,
+        torch.ops.prims.fmod.default,
+        aten.remainder.Scalar,
+        aten.remainder.Tensor,
+    )
+    for op in residue_ops:
+        lowering.lowerings[op] = lower_residue(op)
+    native_ops = (aten.round.decimals, aten.remainder.Scalar_Tensor)
+    for op in native_ops:
+        lowering.lowerings[op] = native_math(op)
 
     for op in SUM_OPS:
         lowering.lowerings[op] = row_reduction(op)
@@ -156,5 +293,14 @@ def register_vector_lowerings():
     for op in variance_ops:
         lowering.lowerings[op] = lower_variance(op)
     install_device_lowering_dispatch(
-        (convert, *div_ops, *scale_ops, *sqrt_ops, *row_ops, *variance_ops)
+        (
+            convert,
+            *div_ops,
+            *scale_ops,
+            *native_ops,
+            *unary_ops,
+            *residue_ops,
+            *row_ops,
+            *variance_ops,
+        )
     )

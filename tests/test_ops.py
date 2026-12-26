@@ -133,8 +133,28 @@ class CpuSimd:
         return torch.where(mask, fn(vector, scalar), 0.0)
 
     def vdiv(self, left, right, mask, *, precision=None):
-        assert precision in (None, "exact")
+        assert precision in (None, "exact", "ftz_true")
+        if precision == "ftz_true":
+            tiny = torch.finfo(torch.float32).tiny
+            assert torch.all(right[mask].abs() >= tiny)
+            left = torch.where(left.abs() < tiny, 0.0, left)
         return self.binary(torch.div, left, right, mask)
+
+    def vcvt(self, value, dtype, mask, *, round=None):
+        self.active(mask)
+        if dtype == "int32":
+            self.vector(value)
+            fn = {
+                "ROUND_R": torch.round,
+                "ROUND_Z": torch.trunc,
+                "ROUND_C": torch.ceil,
+                "ROUND_F": torch.floor,
+            }[round]
+            converted = fn(value).int()
+        else:
+            assert dtype == "float32" and value.dtype == torch.int32 and round is None
+            converted = value.float()
+        return torch.where(mask, converted, 0)
 
     def vabs(self, value, mask):
         self.active(mask)
