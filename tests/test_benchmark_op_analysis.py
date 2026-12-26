@@ -383,6 +383,8 @@ def test_offline_cli_no_torch_or_npu_and_deterministic_replay(tmp_path):
     assert "加速比" in rendered and "| 2.000 | -4.000 | 3.00× |" in rendered
     saved = (tmp_path / "op_analysis.json").read_bytes()
     table = (tmp_path / "op_table.md").read_text()
+    assert "[常规性能报告](report.md)" in table
+    assert "[详细报告](op_analysis.md)" in table
     assert "单算子汇总" not in table
     assert "| Eager | `same` | 6.000 | 1.00x |" in table
     assert render_table(json.loads(saved)) == table

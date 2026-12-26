@@ -1,5 +1,7 @@
 # 算子分析表格 · ACLGraph
 
+[ACLGraph 性能报告](report_npugraph.md)
+
 总表和分组均取诊断采集的每次 forward 均值。算子个数按 kernel 执行次数统计。组号沿用[详细报告](op_analysis_npugraph.md)，省略无设备任务的组。
 
 加速比 = 同一测例或组内的 Eager kernel 总耗时 / 该后端 kernel 总耗时。耗时先汇总再取三位小数。
