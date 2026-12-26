@@ -4,7 +4,7 @@ import ast
 
 import pytest
 import torch
-from test_codegen import CpuTileLang, SharedTile
+from test_codegen import CpuTileLang
 from test_fusion import upstream_cpu_lowering
 from torch._inductor import config
 from torch._inductor.debug import DebugContext
@@ -71,12 +71,6 @@ class CpuReduction(CpuTileLang):
         result[0] = value[mask].amin()
         return result
 
-    @staticmethod
-    def alloc_shared(shape, dtype):
-        tile = SharedTile(shape, dtype)
-        tile.data.fill_(torch.nan)
-        return tile
-
     unroll = staticmethod(range)
     float32 = staticmethod(float)
 
@@ -107,7 +101,7 @@ def square_sum_keepdim(x):
 
 
 @pytest.mark.parametrize("rows", [1, 13])
-@pytest.mark.parametrize("width", [64, 128, 129, 256, 257, 768, 4096])
+@pytest.mark.parametrize("width", [63, 64, 65, 128, 129, 256, 257, 768, 4096])
 @pytest.mark.parametrize("fn", [sum_rows, square_sum_keepdim])
 def test_row_sum_replays_reduction_and_has_no_tail_or_row_overrun(rows, width, fn):
     x = (torch.arange(rows * width, dtype=torch.float32) % 37 - 19).view(rows, width)
@@ -118,6 +112,35 @@ def test_row_sum_replays_reduction_and_has_no_tail_or_row_overrun(rows, width, f
     assert "T.simd.vcadd" in source and "T.simd.vsts" in source
     loop = "unroll" if width <= 256 else "serial"
     assert f"for chunk in T.{loop}({(width + 63) // 64}):" in source
+    expected = fn(x)
+    torch.testing.assert_close(
+        execute(source, x, expected.shape), expected, rtol=0, atol=0
+    )
+
+
+@pytest.mark.parametrize("width", [31, 64, 65])
+@pytest.mark.parametrize(
+    "fn, finish, identity",
+    [
+        (sum_rows, "vcadd", "0.0"),
+        (lambda x: x.amax(-1), "vcmax", 'float("-inf")'),
+        (lambda x: x.amin(-1), "vcmin", 'float("inf")'),
+    ],
+)
+def test_row_reduction_masks_only_the_current_input(width, fn, finish, identity):
+    # Poison the unread UB suffix in CpuReduction. A zero-filled suffix
+    # would hide errors for sums and for extrema of the wrong sign.
+    x = torch.ones(7, width)
+    x[1::2].neg_()
+    source, _, _ = emit(fn, x)
+    if width <= 64:
+        assert f"T.simd.{finish}(" in source
+        assert ", mask)" in source.split(f"T.simd.{finish}(", 1)[1].splitlines()[0]
+        assert "accumulator" not in source and "identity" not in source
+    else:
+        assert f"identity = T.simd.vdup({identity}," in source
+        assert ", identity, mask)" in source
+        assert f"T.simd.{finish}(accumulator, full_mask)" in source
     expected = fn(x)
     torch.testing.assert_close(
         execute(source, x, expected.shape), expected, rtol=0, atol=0
@@ -215,7 +238,9 @@ def test_real_row_sum_lowers_without_device_compilation(
 @pytest.mark.npu
 @pytest.mark.parametrize("target", ["ascend", "pto"])
 @pytest.mark.parametrize("fn", [sum_rows, square_sum_keepdim])
-@pytest.mark.parametrize("shape", [(1, 64), (13, 129), (57, 257), (3, 4096)])
+@pytest.mark.parametrize(
+    "shape", [(1, 64), (13, 63), (13, 65), (13, 129), (57, 257), (3, 4096)]
+)
 def test_compiled_row_sum_launches_one_kernel(target, fn, shape, tmp_path, monkeypatch):
     tlcn.install()
     monkeypatch.setenv("TORCHINDUCTOR_CACHE_DIR", str(tmp_path))

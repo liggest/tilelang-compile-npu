@@ -138,7 +138,13 @@ class RowPhase(WrapperHandler):
         if self.tree:
             self.program.write(self.tree.store(value), value)
             return
-        _, combine, _ = REDUCTIONS[self.reduction_kind]
+        _, combine, finish = REDUCTIONS[self.reduction_kind]
+        if self.elements <= LANES:
+            self.program.write(f"total = T.simd.{finish}({value}, mask)", value)
+            self.program.write("out_mask = T.simd.update_mask(1, 32)")
+            self.program.write(f"T.simd.vsts({{{self.result.name}}}, total, out_mask)")
+            return
+        # Mask this chunk's input, preserving partial results in every lane.
         valid = self.program.emit(f"T.simd.vsel({value}, identity, mask)")
         self.program.record(valid, (value,))
         self.program.write(
@@ -207,8 +213,9 @@ class RowPhasePlan:
         if batched:
             with source.indent():
                 source.writeline("for local_row in T.serial(valid_rows):")
+        accumulate = self.reduction_kind and self.chunks > 1
         with source.indent(2 if batched else 1):
-            if self.reduction_kind:
+            if accumulate:
                 identity, _, finish = self.reduction_ops
                 source.writeline("full_mask = T.simd.pset(32)")
                 source.writeline(
@@ -231,7 +238,7 @@ class RowPhasePlan:
                     f"mask = T.simd.update_mask(T.min({LANES}, {extent} - offset), 32)"
                 )
                 source.splice(self.body_template.format_map(addresses))
-            if self.reduction_kind:
+            if accumulate:
                 dest = addresses[self.output.name]
                 if segmented:
                     source.writeline(f"T.simd.vsts({dest}, accumulator, full_mask)")
