@@ -105,6 +105,10 @@ def test_only_ordered_sums_use_the_tree_and_account_for_padding(device_props):
         source = fused.codegen()
         assert source.count("T.simd.vsts(tree_data[offset]") == 1
         assert source.count("accumulator = identity") == 1
-        assert "T.fill(tree_data[1024:1216], 0)" in source
+        assert "for z in T.serial(3):" in source
+        assert (
+            "T.simd.vsts(tree_data[1024 + z * 64], zero, zero_mask, extent=64)"
+            in source
+        )
         with pytest.raises(UBBudgetExceeded):
             kernel(budget - 1).plan()

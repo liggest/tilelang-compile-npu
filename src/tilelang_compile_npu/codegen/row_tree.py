@@ -8,6 +8,7 @@ from torch._inductor.utils import ceildiv
 
 from ..sum_plan import SumPartition
 from .resources import LANES, UBAllocation
+from .simd_program import emit_ub_zero
 
 _BLOCK = 8  # FP32 values in a 32-byte data block
 _LOCAL = 16  # Vectors folded together by Ascend C ReduceSum AR
@@ -65,11 +66,13 @@ class SumTree:
         plan = self.partition
         if plan.parts * plan.span > self.width or self.width <= 3 * _BLOCK:
             start = self.width // LANES * LANES
-            source.writeline(f"T.fill(tree_data[{start}:{self.staging_size}], 0)")
+            emit_ub_zero(
+                source, "tree_data", torch.float32, start, self.staging_size - start
+            )
         if self.slots > 1 and (
             self.groups & (self.groups - 1) or plan.parts % plan.parts_per_core
         ):
-            source.writeline("T.fill(tree_parts, 0)")
+            emit_ub_zero(source, "tree_parts", torch.float32, 0, LANES)
 
     def render(self, source, body, dest):
         # Evaluate any fused producer once, in its original aligned order.
