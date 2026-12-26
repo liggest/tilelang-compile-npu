@@ -200,7 +200,11 @@ def test_rank_four_abs_amax_replays_contiguous_rows(input_shape):
         (sum_rows, torch.empty((129, 13)).T, "requires contiguous buffers"),
         (sum_rows, torch.empty((14, 129))[1:], "zero storage offset"),
         (lambda x: x.sum(0), torch.empty((13, 129)), "same-row dense accesses"),
-        (lambda x: x.prod(-1), torch.empty((13, 129)), "sum, max or min by row"),
+        (
+            lambda x: x.prod(-1),
+            torch.empty((13, 129), dtype=torch.float16),
+            "requires an FP32 sum",
+        ),
         (sum_rows, torch.empty((13, 129), dtype=torch.float16), "requires an FP32 sum"),
         (
             lambda x: x.float().sum(-1),

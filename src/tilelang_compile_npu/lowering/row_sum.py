@@ -77,6 +77,10 @@ def ordered_sum(x, dim, keepdim=False, *, dtype=None):
     if tree.partition.parts == 1 and 24 < tree.width <= 2 * LANES:
         return lowering.sum_(x, dim, keepdim, dtype=torch.float32)
 
+    return grouped_sum(x, dim, keepdim, tree)
+
+
+def grouped_sum(x, dim, keepdim, tree):
     # Reduction.create can split or unroll a sum before the scheduler sees
     # it. Keep a single reduction node and let normal row fusion handle it.
     args = lowering._make_reduction_inner(
@@ -120,6 +124,17 @@ def row_reduction(op):
 
     def lower(x, dim=None, keepdim=False, *, dtype=None):
         args = (x,) if all_axes else (x, dim, keepdim)
+        # Arg reductions produce int64 indices. The default sum of a bool
+        # result from any also promotes to int64, which Row cannot reduce.
+        if (
+            not is_mean
+            and isinstance(x, ir.TensorBox)
+            and (
+                x.get_dtype() == torch.int64
+                or (x.get_dtype() == torch.bool and dtype in (None, torch.int64))
+            )
+        ):
+            return native(*args, dtype=dtype)
         # An all-axis reduction is a row reduction only for a vector.
         if not dim and isinstance(x, ir.TensorBox) and len(x.get_size()) == 1:
             dim = [-1]

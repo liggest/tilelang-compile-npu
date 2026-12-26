@@ -47,6 +47,7 @@ def _tilelang_rules():
         # Preserve the op for SIMD lowering. Triton's exp(x) - 1 loses small x.
         aten.expm1.default: None,
         aten.native_layer_norm.default: _layer_norm,
+        aten.native_group_norm.default: None,
         aten.addmm.default: decomposition.addmm,
         aten.matmul.default: matmul,
     }
@@ -91,6 +92,9 @@ def register_tilelang_decompositions():
         upstream_norm = (
             op is aten.native_layer_norm.default
             and current is decomposition._native_layer_norm
+        ) or (
+            op is aten.native_group_norm.default
+            and current is torch._refs.native_group_norm
         )
         if current is None or upstream_norm or _triton_owned(current):
             table[op] = _TileLangDecomposition(rule, current)

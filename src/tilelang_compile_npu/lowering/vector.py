@@ -4,6 +4,7 @@ import torch
 
 from ..codegen.indexing import FLOAT_DTYPES, SIMD_DTYPES, static_sizes
 from ..codegen.row import MAX_WIDTH
+from .row_reduction import REDUCTION_OPS, lower_row_reduction
 from .row_sum import SUM_OPS, last_axis_width, row_reduction
 
 
@@ -245,6 +246,9 @@ def register_vector_lowerings():
     for op in native_ops:
         lowering.lowerings[op] = native_math(op)
 
+    for op in REDUCTION_OPS:
+        lowering.lowerings[op] = lower_row_reduction(op)
+
     for op in SUM_OPS:
         lowering.lowerings[op] = row_reduction(op)
 
@@ -260,21 +264,33 @@ def register_vector_lowerings():
             lowering.lowerings[op]
         )
 
+    row_ops = (*row_ops, *REDUCTION_OPS)
+
     def lower_variance(op):
         default = lowering.lowerings[op]
         return_mean = op == aten.var_mean.correction
+        native = lowering.fallback_handler(op, add_to_fallback_set=False)
 
         def lower(x, dim=None, *, correction=None, keepdim=False):
             # Inductor decomposes LayerNorm to var_mean. With a resident row,
             # both passes of its centered variance can share the same UB tile.
             width = last_axis_width(x, dim)
             dtype = x.get_dtype()
+            multi = isinstance(dim, (list, tuple)) and len(dim) > 1
             if (
                 dtype not in FLOAT_DTYPES
                 or width is None
                 or not 2 <= width <= MAX_WIDTH
                 or correction not in (None, 0, 1)
             ):
+                if (
+                    multi
+                    and isinstance(x, ir.TensorBox)
+                    and not lowering.use_two_step_variance(x, dim, keepdim, dtype)
+                ):
+                    # A decomposed GroupNorm can reach this point without
+                    # the original ATen call. Keep unsupported Welford native.
+                    return native(x, dim, correction=correction, keepdim=keepdim)
                 return default(x, dim, correction=correction, keepdim=keepdim)
             with config.patch(unroll_reductions_threshold=0):
                 values = lowering.var_mean_sum_(
