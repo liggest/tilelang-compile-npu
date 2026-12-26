@@ -34,12 +34,21 @@ def rounded(ops, value, mode):
     return ops.where(small, _signed(ops, result, x), x)
 
 
+def _subtract_multiple(ops, r, q, divisor):
+    # |q| <= 2**22. Adding 1.5 * 2**23 puts q in the unit-spaced
+    # FP32 interval [2**23, 2**24], rounding ties to even. Subtract in
+    # reverse order to fold the negation into the exact difference.
+    bias = 1.5 * 2.0**23
+    negative = ops.sub(bias, ops.add(q, bias))
+    return ops.fma(negative, divisor, r)
+
+
 def _step(ops, r, divisor, *, scaled=False):
     q = ops._emit("T.simd.vdiv", r, divisor, "mask", 'precision="ftz_true"')
     if scaled:
         # Overflowing a scale yields q=0. Prevent 0 * inf in the FMA.
         divisor = ops.minimum(divisor, float.fromhex("0x1.fffffep127"))
-    return ops.fma(ops.neg(_integral(ops, q, "ROUND_R")), divisor, r)
+    return _subtract_multiple(ops, r, q, divisor)
 
 
 def _residue(ops, r, b):
@@ -70,6 +79,24 @@ def _residue(ops, r, b):
     return ops.where(tiny, ops.mul(r, 2.0**-24), r)
 
 
+def _scalar_residue(ops, r, b):
+    # The greatest possible exponent of |x| is 127. Start at the smallest
+    # multiple of 22 that keeps |x| / d < 2**22. Each scale is exact.
+    # A normal FP32 reciprocal contributes < 1/4 absolute error to q,
+    # and the product rounds with <= 1/8 extra error below 2**22.
+    # Nearest-integer rounding thus leaves |r| < d, as in _residue.
+    exponent = math.frexp(b)[1] - 1
+    for i in range((127 - exponent) // 22, -1, -1):
+        d = math.ldexp(b, 22 * i)
+        # Keep the reciprocal normal even for a divisor close to FP32 max.
+        if d > 2.0**126:
+            q = ops.mul(ops.mul(r, 0.25), 4.0 / d)
+        else:
+            q = ops.mul(r, 1.0 / d)
+        r = _subtract_multiple(ops, r, q, d)
+    return ops.where(ops.lt(r, 0.0), ops.add(r, b), r)
+
+
 def fmod(ops, left, right):
     x = ops.as_fp32(left)
     a = ops.abs(x)
@@ -82,6 +109,12 @@ def fmod(ops, left, right):
             q = _integral(ops, ops.mul(safe, 1.0 / magnitude), "ROUND_Z")
             r = ops.fma(q, -magnitude, safe)
             return ops.where(ops.lt(a, math.inf), _signed(ops, r, x), math.nan)
+
+        if 2.0**-125 <= magnitude < math.inf:
+            valid = ops.lt(a, math.inf)
+            needed = ops.logical_and(valid, ops.ge(a, magnitude))
+            r = _scalar_residue(ops, ops.where(needed, a, 0.0), magnitude)
+            return ops.where(valid, ops.where(needed, _signed(ops, r, x), x), math.nan)
 
     b = ops.abs(right)
     # Non-finite dividends and zero or NaN divisors produce NaN. A finite

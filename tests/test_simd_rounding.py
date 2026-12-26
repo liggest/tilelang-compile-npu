@@ -390,3 +390,58 @@ def test_low_precision_residue_overloads(target, dtype):
     a = torch.tensor([1.0, 1.0, -1.0, -1.0], dtype=dtype).repeat(18)
     b = torch.full_like(a, torch.finfo(dtype).eps / 8)
     _check(target, fused, a, b)
+
+
+@pytest.mark.parametrize("target", TARGETS)
+def test_scalar_scale_pruning_and_bounded_rounding(offline_codegen, target):
+    x = torch.empty(65)
+    src = single_kernel_source(
+        offline_codegen(lambda x: residues(x, 3.0), (x,), target)
+    )
+    assert "T.simd.vdiv(" not in src and "T.simd.vcvt(" not in src
+    assert src.count("T.simd.vmadd(") + src.count("T.simd.vmula(") == 6
+    assert "12582912.0" in src
+
+
+def test_scalar_reciprocal_across_exponents():
+    from tilelang_compile_npu.codegen.simd_rounding import _scalar_residue
+
+    # Exercise both sides of transitions in the number of scales, the
+    # subnormal reciprocal case, and values immediately around a multiple.
+    maximum = torch.finfo(torch.float32).max
+    for exponent in (-125, -94, -93, -92, -6, -5, -4, 0, 104, 105, 106, 126, 127):
+        b = math.ldexp(1.5, exponent)
+        values = torch.tensor([maximum, b, 2.5 * b, 3.5 * b, (2**22 - 0.5) * b])
+        values = torch.cat(
+            (
+                values,
+                values.nextafter(torch.full_like(values, math.inf)),
+                values.nextafter(torch.zeros_like(values)),
+            )
+        )
+        values = values[values.isfinite() & (values >= b)]
+        h = OpsHarness()
+        result = _scalar_residue(h.ops, h.load("a", None), b)
+        actual, _ = execute(
+            h,
+            {"a": torch.nn.functional.pad(values, (0, 64 - len(values)))},
+            result=result,
+            valid=len(values),
+        )
+        expected = torch.tensor([math.fmod(v, b) for v in values.tolist()])
+        assert torch.equal(actual[: len(values)], expected)
+
+
+@pytest.mark.npu
+@pytest.mark.parametrize("target", TARGETS)
+def test_scalar_residue_extremes_on_npu(target):
+    def fn(x):
+        return (
+            x.fmod(3.0),
+            x.remainder(-360.0),
+            x.fmod(1.5 * 2.0**-125),
+            x.remainder(1.5 * 2.0**126),
+        )
+
+    x, _ = _samples(torch.float32)
+    single_kernel_source(_check(target, fn, x))
