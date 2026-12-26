@@ -432,6 +432,17 @@ class TileLangKernel:
             ub_capacity_bytes=self.ub_capacity_bytes,
         )
 
+    def _owns_pointwise_buffers(self) -> bool:
+        """Only resize tiles when the SIMD loop controls all input and output DMAs."""
+        if self.has_aliased_input or self.mutation_target is not None:
+            return False
+        if self.args.inplace_buffers or self.pre_read is not None:
+            return False
+        return all(
+            isinstance(n.node.get_layout(), (ir.FixedLayout, ir.FlexibleLayout))
+            for n in self.node.get_nodes()
+        )
+
     def plan(self) -> PointwisePlan | TransposePlan:
         if self._plan is None:
             if not self._replayed:
@@ -454,6 +465,9 @@ class TileLangKernel:
                 preserve_rows=self.preserve_rows,
                 staged=tuple(self.staged.values()),
                 ub_capacity_bytes=self.ub_capacity_bytes,
+                # Count the interned SIMD body once, excluding input loads.
+                vector_ops=len(self.program.instructions) - len(self.loaded),
+                allow_large_tiles=self._owns_pointwise_buffers(),
             )
         return self._plan
 
