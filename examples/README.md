@@ -47,11 +47,15 @@ python examples/mixed_type.py --target pto
 
 [rowwise.py](rowwise.py) 将输入的最后一维视为一行，各行独立计算。`sum` 和 `amin` 分别求每行的和与最小值，`rmsnorm`、`layer-norm`、`softmax` 和 `log-softmax` 保留每行的长度。`softmax-stats` 还会返回每行的最大值和归一化分母。
 
+`top1` 模拟从每行 logits 选取最高分及对应的 int64 索引。示例在首列和尾列设置并列最大值，检查是否返回最早的索引。`has-outlier` 检查每行是否出现绝对值超过 6 的激活，交替包含无越界值和仅尾列越界的行。
+
 `group-amax` 的输入形状为 `[rows, 2, width]`。每个 token 的两组数据共用一个缩放值，每组独立加权、缩放，再求绝对值的最大值。
 
 ```bash
 python examples/rowwise.py --op sum --width 129 --target ascend
 python examples/rowwise.py --op amin --width 3 --target ascend
+python examples/rowwise.py --op top1 --rows 96 --width 4097 --target ascend
+python examples/rowwise.py --op has-outlier --width 129 --dtype bfloat16 --target pto
 python examples/rowwise.py --op group-amax --width 32 --target ascend
 python examples/rowwise.py --op rmsnorm --rows 2048 --width 128 --dtype bfloat16 --target pto
 python examples/rowwise.py --op layer-norm --width 768 --dtype bfloat16 --target ascend
@@ -60,7 +64,7 @@ python examples/rowwise.py --op softmax-stats --width 32769 --target ascend
 python examples/rowwise.py --op log-softmax --target pto
 ```
 
-`--rows` 指定行数，在 `group-amax` 中指定 token 数。`--width` 指定行宽，通常为 2 至 4096。输入类型可选 `float32`、`float16` 和 `bfloat16`，其中 `group-amax` 仅支持 `float32`。FP32 的 `sum`、`amin`、`softmax` 和 `softmax-stats` 还支持更宽的行。
+`--rows` 指定行数，在 `group-amax` 中指定 token 数。`--width` 指定行宽，通常为 2 至 4096。输入类型可选 `float32`、`float16` 和 `bfloat16`，其中 `group-amax` 仅支持 `float32`。FP32 的 `sum`、`amin`、`top1`、`has-outlier`、`softmax` 和 `softmax-stats` 还支持更宽的行。超宽或跨核分区的 `top1` 可能调用原生算子以保留零的符号。
 
 ## 转置与合并注意力头
 

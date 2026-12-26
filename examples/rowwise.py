@@ -16,6 +16,15 @@ def row_min(x):
     return x.float().amin(dim=-1)
 
 
+def top1(logits):
+    # Keep both projections of the same reduction.
+    return logits.float().max(dim=-1)
+
+
+def has_outlier(x):
+    return (x.abs() > 6.0).any(dim=-1)
+
+
 def group_amax(x, weight, token_scale):
     return (x * weight * token_scale).abs().amax(dim=-1, keepdim=True)
 
@@ -56,6 +65,13 @@ def make_inputs(op, rows, width, dtype):
 
     generator = torch.Generator().manual_seed(42)
     shape = (rows, width)
+    if op in ("top1", "has-outlier"):
+        x = torch.randint(-16, 17, shape, generator=generator).to(dtype) / 4
+        # Last-column winners exercise the tail. For top1 a tie selects index 0.
+        x[::2, -1] = 8
+        if op == "top1":
+            x[::4, 0] = 8
+        return (x,)
     if op == "sum":
         # Exact binary fractions avoid cancellation noise on very wide rows.
         x = torch.randint(-32, 33, shape, generator=generator).to(dtype) / 16
@@ -73,6 +89,8 @@ def main():
     models = {
         "sum": row_sum,
         "amin": row_min,
+        "top1": top1,
+        "has-outlier": has_outlier,
         "group-amax": group_amax,
         "rmsnorm": rmsnorm,
         "layer-norm": layer_norm,
@@ -106,7 +124,9 @@ def main():
         args.dtype != "float32"
         or args.op in ("group-amax", "rmsnorm", "layer-norm", "log-softmax")
     ):
-        parser.error("above 4096 columns use FP32 sum, amin, softmax or softmax-stats")
+        parser.error(
+            "above 4096 columns use FP32 sum, amin, top1, has-outlier, softmax or softmax-stats"
+        )
 
     tlcn.install()
     model = models[args.op]
@@ -129,7 +149,11 @@ def main():
         device_inputs = tuple(value.npu() for value in inputs)
         expected = model(*(device_inputs if precise_norm else inputs))
         output = compiled(*device_inputs)
-        if precise_norm:
+        if args.op in ("top1", "has-outlier"):
+            torch.testing.assert_close(
+                output, expected, check_device=False, rtol=0, atol=0
+            )
+        elif precise_norm:
             torch.testing.assert_close(output, expected, rtol=0, atol=0)
         elif args.op == "group-amax":
             torch.testing.assert_close(output.cpu(), expected, rtol=0, atol=0)
