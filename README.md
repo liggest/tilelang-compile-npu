@@ -69,10 +69,10 @@ TileLang 的编译参数统一放在 `tilelang_options` 中，例如 `target`、
 ```bash
 python examples/minimal_add.py --target ascend
 python examples/pointwise.py --target pto --width 65
-python examples/horizontal_fusion.py --op row-stats --width 129 --target ascend
 python examples/rowwise.py --op rmsnorm --target pto --dtype bfloat16
 python examples/matmul.py --target ascend
 python examples/matmul_fusion.py --op addmm --target pto
+python examples/horizontal_fusion.py --op row-stats --width 129 --target ascend
 ```
 
 更多样例及参数见 [examples/README.md](examples/README.md)。含 Triton 的环境还需注意 [C++20 启动方式](scripts/README.md#triton-对照环境)。
@@ -105,32 +105,35 @@ python -m pytest -q -m npu
 
 ## 实现状态与限制
 
-- 支持固定输入形状的 FP32、FP16、BF16 逐元素推理，包括算术、neg、sqrt、log、ReLU 和 SiLU 等组合表达式。输入须连续存储，且 `storage_offset() == 0`。
-- 支持比较、where、isnan、isinf、布尔张量读写和逻辑运算。[SIMD 数学函数](src/tilelang_compile_npu/codegen/simd_math.py) 支持 `erf`、`tanh`、`expm1`、`log1p`，以及通过这些算子分解的 GELU、ELU。`erf` 和默认 GELU 的分段多项式使用显式 FP32 融合乘加（`ops.fma`）。[SIMD 调度器](src/tilelang_compile_npu/codegen/simd_program.py)按各阶段的最后一次使用选择 `vmadd`（写回乘数）或 `vmula`（写回加数）。复用仅限阶段内的向量寄存器。普通乘加和 GELU 的 `approximate="tanh"` 路径保持原有计算顺序。数学函数按浮点误差容差验证。
-- 静态连续的 int32、int64 与浮点逐元素运算共享 SIMD 分块和融合规划。支持整数加减乘、取负、绝对值、比较、最值、位运算、标量和逐元素移位、部分广播和单轴仿射 `arange`。整数支持互转、与 FP32 互转以及用整数条件选择浮点结果。int64 使用两个寄存器保存高低字，转 FP32 时两个目标共用原生 `vcvt`。[PTO 补丁模块](src/tilelang_compile_npu/pto_patches.py)在编译期间修正 TileLang 0.1.16 生成的错误掩码，直接调用该版本的 `tilelang.compile` 编译导出的源码时仍可能遇到这个问题。通用混合类型归约仍有限制。
-- 整数 `torch.div` 指定 `rounding_mode="trunc"` 时，int32 支持逐元素除数和非零常量除数。`floor` 只在除数为非零常量时走 SIMD。int64 的这两种整除仅支持正二次幂常量。其余这些整除场景保留原生 `aten.div`，普通 `/` 返回浮点结果。
-- 常量填充、裁剪和部分 `slice_scatter`、`select_scatter` 按连续行搬运，使用 SIMD 掩码选择结果。单层掩码内可以包含逐元素生产者。静态连续、零偏移、非空的 FP32、FP16、BF16 张量可走该路径。
-- `gather` 和部分最近邻缩放将离散读取放在同一 kernel 的 SIMT 阶段，结果经 UB 交给 SIMD 阶段，支持融合后续逐元素计算。`gather` 接受同秩的 int32、int64 索引，收窄前检查边界。逐元素生成的索引可以在 UB 交给 SIMT。[索引生成、末轴 gather、非负末轴填充和 GELU](examples/mixed_type.py) 可以合成一个 kernel。数据源仍需物化，裁剪时先检查原始 gather 的全部索引。嵌套掩码、间接写入、冲突写入和通用原子归约未支持。详见[固定样例覆盖率](scripts/op_coverage.md)。
-- 支持 Python 数值常量、零维 Tensor 和末维一维 bias 广播；支持空输出和不足一个 tile 的尾块。
-- 支持逐元素计算链融合和多输出。连续 reshape 前后按相同顺序读写的逐元素操作也可以融合。
-- 支持连续输入上宽度 2 至 4096 的末轴 FP32 求和、最大值和最小值归约，可融合 RMSNorm、LayerNorm、softmax 和 log_softmax 的同行计算。宽度超过 4096 时，支持单个连续 FP32 输入的末轴求和、最大值、最小值和部分 softmax 计算。
-- `var` 和 `var_mean` 支持沿最后一维计算方差，宽度为 2 至 4096。每行有 N 个元素时，先用 FP32 求行均值，再累加每个元素与均值之差的平方。`correction=0` 时除以 N（LayerNorm 使用），`correction=1` 时除以 N−1（PyTorch 默认值）。
-- 共享输入的多个同形状逐元素分支或多个同行归约可以融合。部分共享同行数据的逐元素计算与末轴归约也可以一起执行。
-- 在 `torch.compile` 的 `options` 中设置 `emulate_precision_casts=True` 可以保留低精度算子间的舍入。此时，连续的 FP16、BF16 LayerNorm 支持每组归一化 1 至 4096 个元素。
-- 启用上述选项后，Ascend 950 上的末轴 FP32 `sum` 和 `mean` 在默认推理模式下按 eager 的顺序求和，支持静态连续、存储偏移为零且行宽为 2 至 4096 的输入。分组由形状、向量核数和 UB 容量决定。需要特殊求和顺序但无法确定分组时保留原生调用。
-- EmbeddingBag 支持只读取主输出的无加权 `sum` 和 `mean`。FP32、FP16、BF16 表均用 FP32 累加，结果转回表的类型。要求一维索引和 offsets 同为 int32 或同为 int64，支持变长和空袋。相邻且相互独立的 FP32 `sum` 在规格兼容时可将 2 至 4 张表合为一次调用，表的行数可以不同。二维等长输入、`max`、指定 padding 行、逐样本加权和读取辅助输出等情形保留原生调用。
-- 支持部分静态 FP16、BF16、FP32 `mm`，左矩阵连续，右矩阵连续或由连续权重转置。`mm` 支持非对齐 M、N、K。`addmm` 支持 M 和 K 尾块，非对齐 N 仅支持能在一个 Vector 块内补齐的情况。模板范围外的矩阵乘由 PyTorch/torch_npu 执行。
-- 融合输入缩放等前处理时，完整块可直接搬运，尾块按两个 Vector 子核各自的有效行列处理。若 K 方向有至少两个完整块，最后一个不足整块的 K 步单独累加。部分 BF16 矩阵乘在 M、N 均可整分时使用两级 K 流水。有 K 尾块时，至少有 8 个完整 K 步才启用两级流水。
-- `bmm` 支持非对齐 M、N、K 和右矩阵末两维转置。大批量的极小 FP32 矩阵可走 SIMT。要求批次连续、零偏移。
-- `mm`、`addmm` 和 `bmm` 的 Cube 路径共用流水深度规划。对部分未融合的 BF16 `A @ W.T`，编译器会联合选择 K 分块、L1 搬运宽度和流水深度。计算 `A @ A.transpose(-2, -1)` 时，若两个输入分块完全重合，可复用同一份 L1 数据。
-- FP16 和 BF16 矩阵乘可以融合输入缩放、输出 bias、逐行缩放、残差和 ReLU。符合模板条件的 `addmm` 也支持非默认的 `alpha` 和 `beta`。[矩阵乘融合示例](examples/README.md#cube-与-vector-融合)
-- 开启 `emulate_precision_casts` 后，FP16、BF16 行偏置 `addmm`（`alpha=beta=1`）在没有融合时调用原生算子。融合前后处理时，TileLang 先用偏置初始化 FP32 累加器，以保留偏置与矩阵乘的累加顺序。
-- 支持在静态推理中使用 [ACLGraph 回放](examples/README.md#aclgraph-和-custom-op)。
-- 使用 TileLang 0.1.16 的 `pto` target 时，部分 `mm` 和 `bmm` 在以 FP32 累加并直接输出 FP16 时会编译失败。BF16 输出不受此限制。见 [TileLang #4132](https://github.com/tile-ai/tilelang/issues/4132)。
-- 当前范围限于静态推理。任意广播、通用非连续布局、其它 dtype 和更通用的归约在编译时可能报告不支持。
-- 真机测试使用单张 NPU 和 `execution_backend="tvm_ffi"`。后端注册和代码生成依赖 PyTorch 与 torch_npu 的内部接口，升级后需复测。
+### 主要特性
 
-性能数据和测试命令见 [benchmarks/README.md](benchmarks/README.md)。
+- **编译后端与运行时**\
+  通过 TorchInductor 接入 `torch.compile`，为昇腾 NPU 生成并执行 TileLang kernel。可选择 `ascend` 或 `pto` 编译目标，在同一张图中混用 TileLang 和原生 NPU 算子，也可启用 [ACLGraph 图捕获与回放](examples/README.md#aclgraph-和-custom-op)。
+
+- **算子调度与融合**\
+  支持连续算子的纵向融合、[共享输入分支的水平融合](examples/README.md#水平融合)、跨连续 `reshape` 的逐元素融合，以及逐元素计算与归约的融合。还支持 Cube-Vector 融合和 SIMD-SIMT 混合融合。调度器根据片上存储容量规划分块，并根据寄存器压力控制循环展开。
+
+- **逐元素计算（Vector）**\
+  支持浮点、整数、布尔及部分混合类型计算，涵盖算术、数学函数、激活函数、比较与条件选择、位运算和类型转换等。支持自动分块和广播数据复用。FP16 / BF16 算子融合时，可保留各算子的舍入行为。
+
+- **归约与归一化（Reduction）**\
+  支持求和、求最值及其索引、计算方差等归约操作，以及 Softmax、RMSNorm、LayerNorm 和 GroupNorm。可批量处理多行数据，将同一行的多步计算融合，也可对超宽的行分段归约。
+
+- **矩阵乘（Cube）**\
+  支持 `mm`、`addmm` 和 `bmm`，可处理部分非对齐形状和转置权重。矩阵乘可与输入缩放、加偏置、残差相加或激活函数等[前后处理融合](examples/README.md#cube-与-vector-融合)。编译器根据矩阵形状和硬件资源优化分块方式、流水深度和数据复用。
+
+- **索引与稀疏计算**\
+  支持转置、拼接、填充、`gather` 等数据访问与重排操作，以及 EmbeddingBag 等稀疏计算。可将[索引生成、间接读取与后续逐元素计算](examples/README.md#整数掩码与间接读取)融合到同一个 kernel 中，也可合并多张表的 EmbeddingBag 求和计算。
+
+- **模型与应用示例**\
+  [编译示例](examples/README.md)从单算子扩展到线性层等模型子图。[模型基准](benchmarks/README.md#测例和套件)覆盖残差计算、三层 MLP 分类器、DLRM 推荐模型、CLIP 视觉编码器层和 Qwen3 解码器层。
+
+- **调试与性能分析**\
+  可[导出编译图、调度 IR 和生成的 kernel 源码](scripts/README.md#导出编译产物)，查看[固定样例的算子覆盖率](scripts/op_coverage.md)。[性能基准](benchmarks/README.md)对比 Eager、Triton-Ascend、TileLang-Ascend 和 TileLang-PTO，并提供算子耗时和硬件流水线分析。
+
+### 使用限制
+
+当前原型面向单卡、固定输入形状的推理，主要在 Ascend 950PR 上验证，暂未覆盖训练和动态形状场景。算子支持和融合范围受数据类型、形状及内存布局限制，部分计算会调用原生算子，其他未支持的场景可能编译失败。
 
 ## 参与开发
 
