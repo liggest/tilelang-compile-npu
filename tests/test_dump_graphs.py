@@ -96,9 +96,13 @@ def test_report_keeps_frames_and_matches_scheduler_ir_by_wrapper(tmp_path, layou
         output
     ).as_posix() in index.read_text()
     assert not list(output.glob("graphs-*"))
-    with pytest.raises(ValueError, match="A report already exists"):
-        with dump_graphs.report_folder(output):
-            pytest.fail("Existing report was reserved again")
+    (output / "notes.txt").write_text("keep this file")
+    stale = output / "graph-stale"
+    stale.mkdir()
+    with dump_graphs.report_folder(output) as report:
+        dump_graphs.write_report(debug, report)
+    assert (output / "notes.txt").read_text() == "keep this file"
+    assert not stale.exists()
     assert (first / "dynamo.py").read_text() == dynamo
 
 

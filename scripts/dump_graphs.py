@@ -120,18 +120,25 @@ def add_codegen(report, source, wrapper_reports, sections):
 
 @contextmanager
 def report_folder(output):
-    """Reserve the destination and publish completed report files directly in it."""
+    """Reserve the destination and publish a refreshed report into it."""
     output.mkdir(parents=True, exist_ok=True)
     staging = output / ".dump-graphs"
     staging.mkdir()
     try:
-        index = output / "index.md"
-        if index.exists() or index.is_symlink():
-            raise ValueError(
-                f"A report already exists in {output}; choose another --output-dir"
-            )
         yield staging
         entries = sorted(staging.iterdir(), key=lambda path: path.name == "index.md")
+        index = output / "index.md"
+        if index.exists() or index.is_symlink():
+            for entry in output.iterdir():
+                if entry == staging:
+                    continue
+                if entry.name == "index.md" or entry.name == "codegen" or entry.name.startswith(
+                    ("graph-", "scheduler-")
+                ):
+                    if entry.is_dir() and not entry.is_symlink():
+                        shutil.rmtree(entry)
+                    else:
+                        entry.unlink()
         for entry in entries:
             destination = output / entry.name
             if destination.exists() or destination.is_symlink():
