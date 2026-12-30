@@ -128,7 +128,7 @@ python examples/horizontal_fusion.py --op row-stats --width 129 --target ascend
 
 ## 参与开发
 
-架构和编译流程见[架构与编译流程](docs/ARCHITECTURE.md)，扩展算子、调度和运行时能力见[扩展 Demo 能力](docs/EXTENDING.md)。
+架构和编译流程见[架构与编译流程](docs/ARCHITECTURE.md)，扩展算子、调度和运行时能力见[扩展编译能力](docs/EXTENDING.md)。
 
 ### 运行测试
 
