@@ -48,7 +48,7 @@ python -m benchmarks.run --suite pointwise --suite residual --device 0
 - `report.json` 保存原始端到端样本、按 kernel 名和核类型汇总的设备时间、输入规格和环境版本。各后端日志在 `workers/`。
 - `artifacts/<suite>/<case>/<backend>/kernel_details.csv` 保存原始设备任务记录。开启 `--trace` 后，同目录会保留 `trace_view.json`，可用 MindStudio Insight 或 Perfetto 打开。
 
-查找 TileLang 源码时，从 CSV 的 `Name` 列复制 `tl_..._kernel`，在对应测例和后端的 dump 中搜索同名 wrapper 调用和源码文件。 [导出和查看编译产物](../examples/DEBUG.md#从-wrapper-找到对应的-kernel)
+从 CSV 的 `Name` 列复制 `tl_..._kernel`，在对应测例和后端导出的 `wrapper.py` 中搜索该名称，即可[找到对应的 kernel 源码](../docs/DEBUG.md#从运算找到-kernel-源码)。
 
 在 trace 里搜索 `benchmark.forward` 可以定位一次模型调用，这是 benchmark 加在 CPU 时间线上的标记。Host→Device 箭头从 CPU 提交 kernel 的事件指向 NPU 执行该 kernel 的事件。TileLang 直接派发时，CANN 有时缺少画箭头所需的配对信息。设备执行记录仍可在 NPU 轨道和 `kernel_details.csv` 查看。
 

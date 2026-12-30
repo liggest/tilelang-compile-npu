@@ -1,6 +1,7 @@
 # Local planning, reviews, and experiments
 /.dev/
 /tmp/
+/debug/
 run_*/
 
 # Python virtual environments

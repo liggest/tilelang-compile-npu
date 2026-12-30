@@ -93,23 +93,24 @@ bash scripts/with_triton_compiler.sh python scripts/check_kernels.py \
 
 ## 导出编译产物
 
-用 `dump_graphs.py` 包住原来的模型命令。`--` 后面的命令仍在当前工作目录执行，模型沿用原来的 `torch.compile` 配置。脚本会打开 PyTorch 调试跟踪并关闭 Inductor 缓存，让中间产物重新生成。
+用 `dump_graphs.py` 包住原来的模型命令。`--` 后面的命令仍在当前工作目录执行，模型沿用原来的 `torch.compile` 配置。
 
 ```bash
-python scripts/dump_graphs.py --output-dir tmp/inductor-graphs -- \
+python scripts/dump_graphs.py --output-dir debug/linear-rms -- \
   python examples/linear.py --op rms-scaled-linear --target ascend
 ```
 
-从脚本打印的 `tmp/inductor-graphs/index.md` 开始看。脚本自动收集 TileLang 源码，并把能唯一配对的 wrapper 放进对应的 `graph-NN/codegen/`。显式设置 `TLCN_DUMP_DIR` 或 `options["tilelang_dump_dir"]` 可以将源码单独导出到指定目录。空的 `TLCN_DUMP_DIR` 可以关闭脚本默认开启的源码导出。目标目录已有报告时，换一个 `--output-dir` 即可保留两次结果。
-
-有 PyTorch 的原始调试产物时，用 `--from-dir` 离线整理。它可以指向包含 `torch_compile_debug/` 的父目录，也可以直接指向 `torch_compile_debug/`。脚本读取其中 `tlparse/` 的结构化日志、`run_*/torchinductor/` 的 IR，以及与 `torch_compile_debug/` 同级的已有 `codegen/`。这个入口无需启动模型，已经整理好的 `index.md` 可以直接打开阅读。
+- `--output-dir` 是报告目录，不存在时会自动创建。已有报告时，脚本会刷新它生成的 `index.md`、`graph-*`、`scheduler-*` 和 `codegen/`，目录中的其他文件会保留。脚本完成后会打印 `index.md` 的路径。
+- `--` 后面是要运行的模型命令。脚本会自动打开 PyTorch 调试跟踪、写入 `TORCH_TRACE`，并关闭 Inductor 缓存，让中间产物重新生成。
+- 未设置 `TLCN_DUMP_DIR` 时，脚本会临时打开 TileLang 源码导出，并将能唯一配对的源码放进报告。需要把源码保存到独立目录时，设置 `TLCN_DUMP_DIR` 或 `options["tilelang_dump_dir"]`，具体用法见[调试样例](../docs/DEBUG.md#只导出-tilelang-源码)。
+- `--from-dir` 可以跳过运行模型，整理已有的 PyTorch 调试目录。它既可以指向包含 `torch_compile_debug/` 的父目录，也可以直接指向 `torch_compile_debug/`。
 
 ```bash
-python scripts/dump_graphs.py --from-dir tmp/inductor-raw/torch_compile_debug \
-  --output-dir tmp/readable-graphs
+python scripts/dump_graphs.py --from-dir debug/inductor-raw/torch_compile_debug \
+  --output-dir debug/readable-graphs
 ```
 
-目录结构和各阶段的读法见 [编译调试说明](../examples/DEBUG.md)。
+报告目录结构和阅读顺序见[调试样例](../docs/DEBUG.md)。
 
 ## 项目级算子覆盖率
 
