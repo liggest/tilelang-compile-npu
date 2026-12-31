@@ -29,9 +29,9 @@ TileLang 编译与加载
 昇腾 NPU 执行并返回结果
 ```
 
-1. AOTDispatcher 对 FX Graph 进行分解和分区，得到供 Inductor 继续处理的变换后 FX Graph。图中的节点常见 Core ATen 基础运算。
+1. AOTDispatcher 对 FX Graph 进行分解和分区，得到供 Inductor 继续处理的变换后 FX Graph。分解后的节点多为 Core ATen 基础运算。
 
-2. Inductor IR 是 lowering、调度和代码生成使用的整体内部表示，其中包括 `Pointwise`、`TemplateBuffer` 和回退节点。[算子覆盖率报告](../scripts/op_coverage.md)中的 Loop IR 指 Inductor IR 中面向循环计算的部分，具体循环体在代码中由 `LoopBody` 表示。
+2. Inductor IR 是 lowering、调度和代码生成使用的整体内部表示，其中包括 `Pointwise`、`TemplateBuffer` 和回退节点等。[算子覆盖率报告](../scripts/op_coverage.md)中的 Loop IR 指 Inductor IR 中面向循环计算的部分，具体循环体在代码中由 `LoopBody` 表示。
 
 3. 调度器将 Inductor IR 节点组成融合分组，并创建不同类型的 Kernel 和 Plan。`TileLang/Row/MatmulKernel` 分别负责逐元素、按行归约和矩阵乘，`Pointwise/Row/MatmulPlan` 保存对应的分块和布局计划。
 

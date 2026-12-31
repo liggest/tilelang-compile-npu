@@ -56,13 +56,13 @@ with torch.inference_mode():
     )
 ```
 
-`install()` 显式注册后端，导入本包不会自动注册。
+导入本包后，使用 `install()` 注册后端。
 
 TileLang 可选 `ascend` 或 `pto` target，两个 target 共享生成的 TileLang 前端代码。
 
-`target` 在 `options` 中的 `tilelang_options` 指定。此外，还可指定 `execution_backend`、`pass_configs`、`compile_flags` 等。默认使用 `target="ascend"`、`execution_backend="tvm_ffi"`。
+`target` 在 `options` 中的 `tilelang_options` 指定。此外，还可指定 `execution_backend`、`pass_configs`、`compile_flags` 等 TileLang 编译选项。默认使用 `target="ascend"`、`execution_backend="tvm_ffi"`。
 
-首次调用包含编译，后续调用复用编译结果。
+首次调用触发编译，后续调用复用编译结果。
 
 ## 运行样例
 
