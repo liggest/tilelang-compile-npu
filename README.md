@@ -19,7 +19,7 @@ source scripts/env.sh
 
 Python 依赖由 uv 管理，默认环境为 `.venv`，包含 PyTorch、torch_npu、TileLang、PTOAS 等。
 
-Triton-Ascend 是可选的对照后端，安装方式见 [scripts/README.md](scripts/README.md#triton-对照环境)。
+Triton-Ascend 是可选的对照后端，安装方式见 [Triton 对照环境](scripts/README.md#triton-对照环境)。
 
 ## 使用示例
 
@@ -77,7 +77,7 @@ python examples/matmul_fusion.py --op addmm --target pto
 python examples/horizontal_fusion.py --op row-stats --width 129 --target ascend
 ```
 
-更多样例及参数见 [examples/README.md](examples/README.md)。
+更多样例及参数见[样例说明](examples/README.md)。
 
 要查看哪些运算合在一起执行，或查找生成的源码，见[调试样例](docs/DEBUG.md)。
 
